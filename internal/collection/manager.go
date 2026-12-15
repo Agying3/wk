@@ -293,7 +293,12 @@ func (m *Manager) Submit(req Request) (Job, error) {
 				valid = true
 			}
 		}
-		if !valid || t.UID == "" || strings.ContainsAny(t.UID, "/\\\x00") {
+		uid := t.UID
+		if strings.HasPrefix(uid, "raccoon/rc_") {
+			uid = strings.TrimPrefix(uid, "raccoon/")
+			valid = valid && (t.Resource == "models" || t.Resource == "balance" || t.Resource == "credential" || t.Resource == "usage" || t.Resource == "tasks")
+		}
+		if !valid || uid == "" || strings.ContainsAny(uid, "/\\\x00") {
 			return Job{}, fmt.Errorf("无效账号或资源")
 		}
 		if !seen[t.key()] {
@@ -740,7 +745,7 @@ func (m *Manager) execute(w *work) {
 			err = &Failure{Kind: "ineligible", Message: "账号已删除或禁用，未查询", Skip: true}
 			break
 		}
-		data, err = m.run(ctx, w.target)
+		data, err = m.run(context.WithValue(ctx, includeDisabledKey{}, w.allow), w.target)
 		if err == nil {
 			break
 		}
@@ -822,6 +827,12 @@ func (m *Manager) execute(w *work) {
 	m.poke()
 }
 
+type includeDisabledKey struct{}
+
+func IncludesDisabled(ctx context.Context) bool {
+	v, _ := ctx.Value(includeDisabledKey{}).(bool)
+	return v
+}
 func (m *Manager) run(ctx context.Context, t Target) (data json.RawMessage, err error) {
 	defer func() {
 		if recover() != nil {

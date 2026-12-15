@@ -1,6 +1,7 @@
 package pool
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -17,7 +18,7 @@ import (
 )
 
 // poolMutex retains the existing pool state machine's critical sections. In
-// overlap mode every section reads and commits the same PostgreSQL authority;
+// overlap mode every section reads the same PostgreSQL authority;
 // readers are exclusive too, because they must observe one coherent revision.
 type poolMutex struct {
 	local sync.Mutex
@@ -45,15 +46,17 @@ func (m *poolMutex) RUnlock() { m.Unlock() }
 
 type sharedFailure struct{ err error }
 type sharedPool struct {
-	store  *coordination.Store
-	owner  string
-	alive  func(string) (bool, error)
-	fault  atomic.Pointer[sharedFailure]
-	tx     *coordination.Tx
-	cancel context.CancelFunc
-	state  sharedState
-	before sharedState
-	hidden map[string]*entry
+	store    *coordination.Store
+	owner    string
+	alive    func(string) (bool, error)
+	fault    atomic.Pointer[sharedFailure]
+	tx       *coordination.Tx
+	cancel   context.CancelFunc
+	state    sharedState
+	before   sharedState
+	baseline []byte
+	reaped   bool
+	hidden   map[string]*entry
 }
 
 // Lease is request-local. Only its owner may release it; the authoritative row
@@ -147,7 +150,8 @@ func (p *Pool) EnableShared(ctx context.Context, store *coordination.Store, owne
 	defer tx.Rollback()
 	s := &sharedPool{store: store, owner: owner, alive: alive}
 	raw := tx.Value()
-	if string(raw) == "null" {
+	initializing := string(raw) == "null"
+	if initializing {
 		if len(bootstrap) == 0 || !bootstrap[0] {
 			return errors.New("shared pool is not initialized by its management owner")
 		}
@@ -159,11 +163,16 @@ func (p *Pool) EnableShared(ctx context.Context, store *coordination.Store, owne
 	if s.state.Version != 1 || s.state.Accounts == nil || s.state.Leases == nil {
 		return errors.New("incompatible shared pool state")
 	}
-	encoded, err := json.Marshal(s.state)
-	if err != nil {
-		return err
+	if initializing {
+		encoded, encodeErr := json.Marshal(s.state)
+		if encodeErr != nil {
+			return encodeErr
+		}
+		err = tx.Commit(encoded)
+	} else {
+		err = tx.CommitCurrent()
 	}
-	if err = tx.Commit(encoded); err != nil {
+	if err != nil {
 		return err
 	}
 	p.mu.pool = p
@@ -214,12 +223,18 @@ func (s *sharedPool) begin(p *Pool) {
 		p.byUID = map[string]*entry{}
 		return
 	}
-	var state sharedState
-	if err = json.Unmarshal(tx.Value(), &state); err == nil && (state.Version != 1 || state.Accounts == nil || state.Leases == nil) {
+	raw := tx.Value()
+	var state, before sharedState
+	if err = json.Unmarshal(raw, &state); err == nil && (state.Version != 1 || state.Accounts == nil || state.Leases == nil) {
 		err = errors.New("incompatible shared pool state")
 	}
+	// Keep a distinct rollback snapshot: leases and queue records are mutated in place.
 	if err == nil {
-		err = s.reap(&state)
+		err = json.Unmarshal(raw, &before)
+	}
+	var reaped bool
+	if err == nil {
+		reaped, err = s.reap(&state)
 	}
 	if err != nil {
 		tx.Rollback()
@@ -232,8 +247,21 @@ func (s *sharedPool) begin(p *Pool) {
 	}
 	s.tx = tx
 	s.state = state
-	// Keep a distinct rollback snapshot: leases and queue records are mutated in place.
-	if err = json.Unmarshal(tx.Value(), &s.before); err != nil {
+	s.before = before
+	s.reaped = reaped
+	s.restore(p, state)
+	// Compare the restored representation, not PostgreSQL's JSONB encoding or
+	// a previous process-local snapshot. Reaping is tracked separately so its
+	// changes still commit even when the caller only reads the pool.
+	baseline := s.capture(p)
+	for uid, account := range baseline.Accounts {
+		// Restoring can expire model cooldowns or fill legacy credential paths.
+		// These account changes must still be written back to the authority.
+		account.State = state.Accounts[uid].State
+		account.CredentialPath = state.Accounts[uid].CredentialPath
+		baseline.Accounts[uid] = account
+	}
+	if s.baseline, err = json.Marshal(baseline); err != nil {
 		tx.Rollback()
 		cancel()
 		s.tx = nil
@@ -243,7 +271,6 @@ func (s *sharedPool) begin(p *Pool) {
 		p.byUID = map[string]*entry{}
 		return
 	}
-	s.restore(p, state)
 }
 
 func (s *sharedPool) finish(p *Pool) {
@@ -257,13 +284,22 @@ func (s *sharedPool) finish(p *Pool) {
 	}
 	tx := s.tx
 	s.tx = nil
+	// Reclaim idle expired routes during ordinary transactions, rather than
+	// retaining them until MaxSessions is reached. Running streams keep theirs.
+	p.pruneLeasesLocked(time.Now())
 	next := s.capture(p)
 	raw, err := json.Marshal(next)
 	if err == nil {
-		err = tx.Commit(raw)
+		if !s.reaped && bytes.Equal(raw, s.baseline) {
+			err = tx.CommitCurrent()
+		} else {
+			err = tx.Commit(raw)
+		}
 	} else {
 		tx.Rollback()
 	}
+	s.baseline = nil
+	s.reaped = false
 	if s.cancel != nil {
 		s.cancel()
 		s.cancel = nil
@@ -390,7 +426,8 @@ func (s *sharedPool) restore(p *Pool, r sharedState) {
 	p.idleWeightMax = r.Policy.IdleMax
 }
 
-func (s *sharedPool) reap(r *sharedState) error {
+func (s *sharedPool) reap(r *sharedState) (bool, error) {
+	changed := false
 	owners := map[string]bool{}
 	for _, lease := range r.Leases {
 		owners[lease.Owner] = false
@@ -408,13 +445,14 @@ func (s *sharedPool) reap(r *sharedState) error {
 	for owner := range owners {
 		alive, err := s.alive(owner)
 		if err != nil {
-			return err
+			return false, err
 		}
 		owners[owner] = alive
 	}
 	for id, l := range r.Leases {
 		if !owners[l.Owner] {
 			delete(r.Leases, id)
+			changed = true
 			if l.Routed {
 				if route, ok := r.Routes[l.UID][routeLeaseKey(l.Route)]; ok && route.Active > 0 {
 					route.Active--
@@ -429,6 +467,7 @@ func (s *sharedPool) reap(r *sharedState) error {
 			a.RecoveryID++
 			a.RecoveryOwner = ""
 			r.Accounts[uid] = a
+			changed = true
 		}
 	}
 	for uid, q := range r.Waiters {
@@ -438,12 +477,18 @@ func (s *sharedPool) reap(r *sharedState) error {
 				keep = append(keep, w)
 			}
 		}
-		r.Waiters[uid] = keep
+		if len(keep) != len(q) {
+			changed = true
+		}
 		if len(keep) == 0 {
+			delete(r.Waiters, uid)
 			delete(r.Turns, uid)
+			changed = true
+		} else {
+			r.Waiters[uid] = keep
 		}
 	}
-	return nil
+	return changed, nil
 }
 
 // AcquireShared selects and reserves with one authority transaction. It never

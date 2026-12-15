@@ -79,7 +79,7 @@ func TestErrorCapturePreservesEarlierErrorAfterSuccessfulRetry(t *testing.T) {
 	h := captureTestHandler(t, func(string) (int, string, bool) {
 		calls++
 		if calls == 1 {
-			return 403, `{"code":11140,"msg":"request illegal"}`, false
+			return 403, `{"code":11140,"msg":"content review failed"}`, false
 		}
 		return 200, routingSSE, true
 	}, 2)

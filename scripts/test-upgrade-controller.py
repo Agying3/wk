@@ -115,21 +115,23 @@ class ControllerTest(unittest.TestCase):
         self.assertFalse(states["old"])
         self.assertNotIn(("old.sock", "resume"), events)
 
-    def simulate_overlap(self, failure=None):
+    def simulate_overlap(self, failure=None, management_preheld=False, initial_management_held=None):
         with tempfile.TemporaryDirectory() as tmp:
             args = SimpleNamespace(old_container="old", new_container="new", check_container="check",
                 old_release="a", new_release="b", old_control="old.sock", new_control="new.sock",
                 gateway_control="gateway.sock", new_target="http://127.0.0.1:7865",
-                journal=str(Path(tmp) / "overlap.json"), mode="overlap", drain_seconds=0.01, start_seconds=0.02)
+                journal=str(Path(tmp) / "overlap.json"), mode="overlap", drain_seconds=0.01, start_seconds=0.02,
+                management_preheld=management_preheld)
             running = {"old": True, "new": False, "check": False}
-            gateway = {"release": "a", "management_release": "a", "held": False, "management_held": False,
+            initial_management_held = management_preheld if initial_management_held is None else initial_management_held
+            gateway = {"release": "a", "management_release": "a", "held": False, "management_held": initial_management_held,
                        "recovery_required": False, "wait_seconds": 90, "mode": "overlap", "overlap_protocol": 1}
             releases = {"a": {"relay_active": 1 if failure == "busy" else 0, "management_active": 0}}
             owners = {"a": True, "b": False}
             events = []
 
             def inspect(name):
-                return {"State": {"Running": running[name], "ExitCode": 0}}
+                return {"State": {"Running": running[name], "ExitCode": 1 if failure == "preflight" and name == "check" else 0}}
 
             def docker(action, name):
                 events.append((name, action))
@@ -144,13 +146,17 @@ class ControllerTest(unittest.TestCase):
                         state["releases"] = dict(releases)
                         return state
                     if action == "switch-live":
+                        if gateway["management_held"]:
+                            raise RuntimeError("gateway refuses switch-live while management held")
                         gateway["release"] = "b"
                         releases["b"] = {"relay_active": 0, "management_active": 0}
                         if failure == "lost_switch": raise OSError("injected lost live-switch reply")
                     elif action == "rollback-live": gateway["release"] = "a"
                     elif action == "hold-management": gateway["management_held"] = True
                     elif action == "switch-management": gateway["management_release"] = params["next"]
-                    elif action == "resume-management": gateway["management_held"] = False
+                    elif action == "resume-management":
+                        gateway["management_held"] = False
+                        if failure == "lost_resume": raise OSError("injected lost management-resume reply")
                     elif action == "retire": del releases[params["release"]]
                     return None
                 release = "a" if path == "old.sock" else "b"
@@ -163,6 +169,8 @@ class ControllerTest(unittest.TestCase):
                     running["old" if release == "a" else "new"] = False
                     owners[release] = False
                     if failure == "lost_stop" and release == "a": raise OSError("injected lost stop reply")
+                elif action == "activate-management" and failure == "lost_activate":
+                    raise OSError("injected lost management-activation reply")
                 elif action == "activate-background": owners[release] = True
                 return None
 
@@ -172,10 +180,11 @@ class ControllerTest(unittest.TestCase):
             with patch.object(upgrade, "validate_containers"), patch.object(upgrade, "inspect", inspect), \
                  patch.object(upgrade, "docker", docker), patch.object(upgrade, "call", call), \
                  patch.object(upgrade.urllib.request, "build_opener", return_value=Opener()):
-                if failure:
+                if failure or initial_management_held != management_preheld:
                     with self.assertRaises((TimeoutError, OSError, RuntimeError)): upgrade.release(args)
                 else: upgrade.release(args)
-            return json.loads(Path(args.journal).read_text())["phase"], events, running, gateway
+            phase = json.loads(Path(args.journal).read_text())["phase"] if Path(args.journal).exists() else None
+            return phase, events, running, gateway
 
     def test_overlap_switches_before_old_stop_without_global_hold(self):
         phase, events, running, gateway = self.simulate_overlap()
@@ -211,6 +220,59 @@ class ControllerTest(unittest.TestCase):
         self.assertFalse(running["new"])
         self.assertEqual(gateway["release"], "a")
         self.assertNotIn(("gateway.sock", "switch-live"), events)
+
+    def test_management_preheld_requires_overlap_cli_before_work(self):
+        argv = ["upgrade", "--management-preheld"]
+        for name in ("old-container", "new-container", "check-container", "old-release", "new-release",
+                     "old-control", "new-control", "gateway-control", "new-target", "journal"):
+            argv.extend(["--" + name, "unused-" + name])
+        with patch.object(sys, "argv", argv), patch.object(sys, "stderr", io.StringIO()) as stderr, \
+             patch.object(upgrade, "release") as release:
+            with self.assertRaises(SystemExit): upgrade.main()
+            self.assertIn("--management-preheld requires --mode overlap", stderr.getvalue())
+            release.assert_not_called()
+
+    def test_overlap_preheld_resumes_management_only_after_standby_ready(self):
+        phase, events, running, gateway = self.simulate_overlap(management_preheld=True)
+        self.assertEqual(phase, "serving")
+        self.assertTrue(running["new"])
+        self.assertFalse(running["old"])
+        self.assertEqual(gateway["management_release"], "b")
+        self.assertFalse(gateway["management_held"])
+        resume = events.index(("gateway.sock", "resume-management"))
+        self.assertLess(events.index(("new.sock", "status")), resume)
+        self.assertLess(resume, events.index(("old.sock", "pause-background")))
+        self.assertLess(events.index(("old.sock", "pause-background")), events.index(("gateway.sock", "switch-live")))
+        self.assertLess(events.index(("gateway.sock", "switch-live")), events.index(("old.sock", "stop")))
+        self.assertNotIn(("gateway.sock", "hold"), events)
+
+    def test_overlap_management_hold_must_match_explicit_flag(self):
+        for management_preheld, initial_held in [(True, False), (False, True)]:
+            with self.subTest(management_preheld=management_preheld):
+                phase, events, running, _ = self.simulate_overlap(
+                    management_preheld=management_preheld, initial_management_held=initial_held)
+                self.assertEqual(phase, "recovery_required" if management_preheld else None)
+                self.assertTrue(running["old"])
+                self.assertFalse(running["new"])
+                self.assertNotIn(("check", "start"), events)
+                self.assertNotIn(("new", "start"), events)
+                self.assertNotIn(("gateway.sock", "resume-management"), events)
+
+    def test_overlap_preheld_failures_leave_recovery_to_wrapper(self):
+        for failure in ["preflight", "domain", "lost_resume", "busy", "lost_switch", "lost_stop", "lost_activate"]:
+            with self.subTest(failure=failure):
+                phase, events, _, _ = self.simulate_overlap(failure, management_preheld=True)
+                self.assertEqual(phase, "recovery_required")
+                self.assertNotIn(("old.sock", "resume"), events)
+                self.assertNotIn(("gateway.sock", "rollback-live"), events)
+                self.assertNotIn(("new.sock", "stop"), events)
+                self.assertLessEqual(events.count(("gateway.sock", "resume-management")), 1)
+                self.assertLessEqual(events.count(("new.sock", "activate-management")), 1)
+                if failure in ("preflight", "domain"):
+                    self.assertNotIn(("gateway.sock", "resume-management"), events)
+                if failure == "lost_resume":
+                    self.assertNotIn(("old.sock", "pause-background"), events)
+                    self.assertNotIn(("gateway.sock", "switch-live"), events)
 
 
 if __name__ == "__main__":

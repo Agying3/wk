@@ -3,6 +3,8 @@ export const ACCOUNT_CREDENTIAL_MAX_BYTES = 64 * 1024;
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const nonEmptyString = value => typeof value === 'string' && value.trim().length > 0;
+const credentialUID = credential => Object.hasOwn(credential, 'auth') ? credential.account?.uid : credential.uid;
+const credentialNickname = credential => Object.hasOwn(credential, 'auth') ? credential.account?.nickname : credential.nickname;
 
 export function validTransferPassword(password) {
   const length = new TextEncoder().encode(password).length;
@@ -16,11 +18,17 @@ export function identifyAccountImport(content) {
     }
     return { kind: 'encrypted', bundle: content };
   }
-  if (isObject(content) && isObject(content.auth) && isObject(content.account)
-      && nonEmptyString(content.auth.accessToken) && nonEmptyString(content.account.uid)) {
+  if (isObject(content) && Object.hasOwn(content, 'auth')) {
+    if (isObject(content.auth) && isObject(content.account)
+        && nonEmptyString(content.auth.accessToken) && nonEmptyString(content.account.uid)) {
+      return { kind: 'credential', credential: content };
+    }
+    throw new Error('请选择 WorkBuddy2API 加密迁移文件或官方嵌套/扁平凭据 JSON 文件');
+  }
+  if (isObject(content) && nonEmptyString(content.accessToken) && nonEmptyString(content.uid)) {
     return { kind: 'credential', credential: content };
   }
-  throw new Error('请选择 WorkBuddy2API 加密迁移文件或单个官方 auth/account 凭据 JSON 文件');
+  throw new Error('请选择 WorkBuddy2API 加密迁移文件或官方嵌套/扁平凭据 JSON 文件');
 }
 
 export function normalizeAccountImportOptions(options, singleAccount) {
@@ -80,9 +88,44 @@ function combineAccountImportSources(sources) {
     throw new Error('批量导入仅支持官方凭据；加密迁移文件请单独选择');
   }
   if (flattened.length > 1000) throw new Error('每批最多导入 1000 个账号，请分批选择');
-  const uids = flattened.map(source => source.credential.account.uid.trim());
+  const uids = flattened.map(source => credentialUID(source.credential).trim());
   if (new Set(uids).size !== uids.length) throw new Error('所选文件包含重复账号 UID，请检查后重新选择');
   return { kind: 'credentials', sources: flattened };
+}
+
+// Merged exports repeat identity and token fields alongside raw login data.
+// Only send the fields used by WorkBuddy, never the full profile or session.
+function mergedAccountSource(row, index) {
+  const fail = reason => { throw new Error(`第 ${index + 1} 条账号${reason}`); };
+  if (!isObject(row) || !isObject(row.auth_raw) || !isObject(row.profile_raw)
+      || Object.hasOwn(row, 'auth') || Object.hasOwn(row, 'accessToken') || Object.hasOwn(row, 'format')) {
+    fail('须为含 auth_raw 和 profile_raw 的 WorkBuddy 合并导出记录');
+  }
+  const { auth_raw: raw, profile_raw: profile, uid, access_token: accessToken, expires_at: expiresAt } = row;
+  if (!nonEmptyString(uid) || uid.trim() !== uid || !nonEmptyString(accessToken)
+      || !Number.isSafeInteger(expiresAt) || expiresAt <= 0) {
+    fail('的 uid、access_token 或 expires_at 无效');
+  }
+  if ((profile.uid != null && profile.uid !== uid) || (raw.accessToken != null && raw.accessToken !== accessToken)
+      || (row.refresh_token != null && raw.refreshToken != null && row.refresh_token !== raw.refreshToken)) {
+    fail('的 UID 或令牌与原始记录不一致');
+  }
+  const auth = {
+    accessToken, expiresAt, refreshToken: row.refresh_token ?? raw.refreshToken,
+    domain: raw.domain, tokenType: row.token_type ?? raw.tokenType,
+  };
+  const account = {
+    uid, nickname: row.nickname ?? profile.nickname, enterpriseId: profile.enterpriseId,
+    type: profile.type, oneidAccountId: profile.oneidAccountId, idp: profile.idp,
+    departmentFullName: profile.departmentFullName,
+  };
+  for (const value of [auth.refreshToken, auth.domain, auth.tokenType, ...Object.values(account)]) {
+    if (value != null && typeof value !== 'string') fail('的凭据或账号字段类型无效');
+  }
+  const credential = { auth, account };
+  const credentialJSON = JSON.stringify(credential);
+  if (new TextEncoder().encode(credentialJSON).length > ACCOUNT_CREDENTIAL_MAX_BYTES) fail('的凭据超过 64 KiB');
+  return { kind: 'credential', credential, credentialJSON };
 }
 
 function parseAccountImportText(rawText) {
@@ -112,6 +155,10 @@ function parseAccountImportText(rawText) {
       return { ...source, credentialJSON: line };
     });
     return combineAccountImportSources(sources);
+  }
+  if (Array.isArray(content)) {
+    if (!content.length || content.length > 1000) throw new Error('合并 JSON 须包含 1–1000 个账号');
+    return combineAccountImportSources(content.map(mergedAccountSource));
   }
   const source = identifyAccountImport(content);
   if (source.kind === 'credential') source.credentialJSON = text;
@@ -168,13 +215,13 @@ export async function runMultiAccountImport(post, sources, options, selected, ca
   const frozenOptions = normalizeAccountImportOptions(options, false);
   const preview = selected === undefined;
   const wanted = new Set(selected || []);
-  const targets = preview ? sources : sources.filter(source => wanted.has(source.credential.account.uid));
+  const targets = preview ? sources : sources.filter(source => wanted.has(credentialUID(source.credential)));
   const rows = [];
   let stopped = false;
   let completed = 0;
   onProgress({ completed, total: targets.length });
   for (const source of targets) {
-    const uid = source.credential.account.uid;
+    const uid = credentialUID(source.credential);
     if (cancelled() || stopped) {
       stopped = true;
       if (!preview) rows.push({ uid, ok: false, cancelled: true, detail: '未提交，请重新预览' });
@@ -194,7 +241,7 @@ export async function runMultiAccountImport(post, sources, options, selected, ca
     } catch (error) {
       if (preview) {
         if (!error.status || error.status >= 500 || [401, 403, 429].includes(error.status)) throw error;
-        const nickname = source.credential.account.nickname;
+        const nickname = credentialNickname(source.credential);
         rows.push({ uid, nickname: typeof nickname === 'string' ? nickname : '', issue: error.message || '预览失败' });
       } else {
         rows.push({ uid, ok: false, detail: `${error.message || '导入请求失败'}；请刷新账号列表核对状态` });
@@ -241,11 +288,12 @@ export function importGrowthJobView(snapshot) {
     ok: item.ok === true, skipped: item.skipped === true, claimed: item.claimed === true,
   }));
   const partialFailure = results.some(item => !item.ok);
+  const recoveryError = growthText(snapshot?.recovery_error);
   return {
     phase, active: phase === 'running' || phase === 'queued', total, done,
     percent: total > 0 ? Math.min(100, Math.floor(done * 100 / total)) : 0,
     label: { queued: '排队中', running: '执行中', done: partialFailure ? '已结束，部分任务失败' : '已结束', failed: '任务失败', cancelled: '任务已取消', unknown: '状态未知' }[phase],
-    severity: phase === 'failed' || partialFailure ? 'warning' : phase === 'done' ? 'success' : 'info',
-    current: growthText(snapshot?.current), error: growthText(snapshot?.error), results,
+    severity: phase === 'failed' || partialFailure || recoveryError ? 'warning' : phase === 'done' ? 'success' : 'info',
+    current: growthText(snapshot?.current), error: growthText(snapshot?.error), recoveryError, results,
   };
 }

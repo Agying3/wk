@@ -66,3 +66,44 @@ func TestSummaryEmptyHistoryHasNoFalseCoverageWarning(t *testing.T) {
 		t.Fatalf("empty history=%+v coverage=%+v", summary, summary.Coverage)
 	}
 }
+
+func TestRaccoonPointSummarySeparateUnits(t *testing.T) {
+	s, e := Open(filepath.Join(t.TempDir(), "units.db"), Retention{})
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer s.Close()
+	for i, model := range []string{"demo", "raccoon/demo", "raccoon/demo"} {
+		source := "upstream"
+		if i == 2 {
+			source = "estimated"
+		}
+		if e = s.RecordRequest(RequestRecord{CreatedAt: time.Now().Unix(), Model: model, Status: 200, CreditsConsumed: float64(i + 1), CreditSource: source}); e != nil {
+			t.Fatal(e)
+		}
+	}
+	r, e := s.SummarizeRequests(RequestFilter{})
+	if e != nil || r.CreditsConsumed != 1 || r.CreditsUpstream != 1 || r.RaccoonPointsUpstream != 2 || r.RaccoonPointsEstimated != 3 || r.RaccoonKnownRequests != 2 {
+		t.Fatal(r, e)
+	}
+}
+
+func TestWorkBuddyReconciliationSkipsRaccoon(t *testing.T) {
+	s, e := Open(filepath.Join(t.TempDir(), "collision.db"), Retention{})
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer s.Close()
+	for _, model := range []string{"demo", "raccoon/demo"} {
+		if e = s.RecordRequest(RequestRecord{ID: "collision", CreatedAt: time.Now().Unix(), Model: model, Status: 200, CreditSource: "unknown"}); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if e = s.ReconcileRequestCredit("collision", 9); e != nil {
+		t.Fatal(e)
+	}
+	r, e := s.SummarizeRequests(RequestFilter{})
+	if e != nil || r.CreditsUpstream != 9 || r.RaccoonKnownRequests != 0 {
+		t.Fatal(r, e)
+	}
+}

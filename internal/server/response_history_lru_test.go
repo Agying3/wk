@@ -46,7 +46,7 @@ func TestResponseHistoryConversationCapacityReported(t *testing.T) {
 					t.Fatal("generated output was lost")
 				}
 			}
-			if _, _, ok := h.loadResponseHistory("capacity-2"); !ok {
+			if _, _, ok := h.loadResponseHistory("capacity-2", h.testHistoryOwner()); !ok {
 				t.Fatal("capacity rejection destroyed the existing chain")
 			}
 			if _, ok := s.LoadResponse("capacity-3"); ok {
@@ -66,13 +66,13 @@ func TestResponseHistoryConversationProtectedThroughoutRequest(t *testing.T) {
 	defer s.Close()
 	peer := newTestHandler(t, Config{ResponseStore: s, ResponseHistory: p})
 	for _, item := range []struct{ id, parent string }{{"a", ""}, {"a1", "a"}, {"b", ""}} {
-		if err := peer.storeResponse(item.id, historyMessages(item.id), "route", item.parent); err != nil {
+		if err := peer.storeResponse(item.id, historyMessages(item.id), "route", item.parent, peer.testHistoryOwner()); err != nil {
 			t.Fatal(err)
 		}
 	}
 	up := newFakeUpstream(t, func(string) (int, string, bool) {
 		// Simulate another instance writing while the upstream request is active.
-		if err := peer.storeResponse("c", historyMessages("competitor"), "other-route", ""); err != nil {
+		if err := peer.storeResponse("c", historyMessages("competitor"), "other-route", "", peer.testHistoryOwner()); err != nil {
 			t.Error(err)
 		}
 		if _, ok := s.LoadResponse("a"); !ok {
@@ -88,7 +88,7 @@ func TestResponseHistoryConversationProtectedThroughoutRequest(t *testing.T) {
 	if rec.Code != 200 || strings.Contains(rec.Body.String(), "history_error") {
 		t.Fatalf("continuation: %d %s", rec.Code, rec.Body)
 	}
-	if messages, _, ok := h.loadResponseHistory("a2"); !ok || len(messages) != 6 {
+	if messages, _, ok := h.loadResponseHistory("a2", h.testHistoryOwner()); !ok || len(messages) != 6 {
 		t.Fatal("active conversation did not survive competing writes")
 	}
 	if _, ok := s.LoadResponse("c"); ok {
@@ -107,9 +107,9 @@ func TestResponseHistoryDeletedConversationRejectsBeforeUpstream(t *testing.T) {
 	calls := 0
 	up := newFakeUpstream(t, func(string) (int, string, bool) { calls++; return 200, sseOK, true })
 	h := newTestHandler(t, Config{Pool: testPoolWith(&auth.Auth{UID: "u1", AccessToken: "fake", ExpiresAt: 9999999999}), Upstream: up, ResponseStore: s, ResponseHistory: p})
-	h.storeResponse("old", historyMessages("old"), "old-route", "")
+	h.storeResponse("old", historyMessages("old"), "old-route", "", h.testHistoryOwner())
 	time.Sleep(time.Millisecond)
-	h.storeResponse("new", historyMessages("new"), "new-route", "")
+	h.storeResponse("new", historyMessages("new"), "new-route", "", h.testHistoryOwner())
 	rec := doResponsesRequest(h, `{"model":"glm-5.2","input":"continue","previous_response_id":"old"}`)
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "previous_response_not_found") || calls != 0 {
 		t.Fatalf("deleted continuation: %d, upstream calls=%d", rec.Code, calls)
@@ -125,20 +125,20 @@ func TestResponseHistoryIdleTTLDoesNotExpireActiveAncestors(t *testing.T) {
 	defer s.Close()
 	now := time.Now()
 	created := now.Add(-30 * time.Minute)
-	old := storedResponseWire{Messages: historyMessages("old ancestor"), RouteKey: "route", CreatedAt: created.UnixMilli(), ExpiresAt: created.Add(time.Hour).UnixMilli()}
+	old := storedResponseWire{Owner: newTestHandler(t, Config{}).testHistoryOwner(), Messages: historyMessages("old ancestor"), RouteKey: "route", CreatedAt: created.UnixMilli(), ExpiresAt: created.Add(time.Hour).UnixMilli()}
 	raw, _ := json.Marshal(old)
 	if ok, err := s.PersistResponse("old-root", raw, time.Hour); !ok || err != nil {
 		t.Fatalf("old root: %v %v", ok, err)
 	}
 	h := newTestHandler(t, Config{ResponseStore: s})
-	if err := h.storeResponse("active-child", historyMessages("recent continuation"), "route", "old-root"); err != nil {
+	if err := h.storeResponse("active-child", historyMessages("recent continuation"), "route", "old-root", h.testHistoryOwner()); err != nil {
 		t.Fatal(err)
 	}
 	p.TTLSeconds = 60
 	if !h.setResponseHistoryPolicy(p) {
 		t.Fatal("idle TTL update failed")
 	}
-	got, _, ok := h.loadResponseHistory("active-child")
+	got, _, ok := h.loadResponseHistory("active-child", h.testHistoryOwner())
 	if !ok || len(got) != 4 || got[0]["content"] != "old ancestor" {
 		t.Fatal("per-turn timestamp overrode the active conversation deadline")
 	}

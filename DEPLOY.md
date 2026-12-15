@@ -45,6 +45,8 @@ source /srv/build-server/env/workbuddy2api.sh
 ```
 
 4. 使用当前宿主机构建脚本/经核对的发布任务生成 binary、前端、完整 `source.tar.gz`、LICENSE、NOTICE、LICENSES。Docker 只复制宿主机产物。前端构建的 `--emptyOutDir` 会清空旧资源：应在源码归档及 Go 编译之前合入上一版仍会被旧页面引用的带 hash 资源，不能只保留新 index。归档与实际 binary 必须来自同一最终源码快照，排除生产配置、凭据和业务数据。
+
+   `scripts/build-release.sh` 现在先在 staging 构建新前端，再合并工作树 `frontend/assets` 中已有的不可变 JS/CSS，最后归档和复制发行文件。发布任务须在构建前提供上一版资产；同名 hash 内容不同会拒绝打包。`GO_BUILD_PARALLELISM` 默认 1，统一串行验证时不覆盖此值。源码归档和镜像复制边界显式设置读取/执行权限，不依赖构建用户的 umask。
 5. 按变更运行 Go 回归，真实临时 PG 的 pool/coordination、必要 race，以及 `test-upgrade-controller.py`、`test-seamless-upgrade.py`、`test-overlap-server.py`。涉及共享 pool/采集/启动路径时，加 41 级别假账号、ready 后**立即** 4 路 SSE + health/status、真实 PG Routes/Leases/释放及至少 180 秒覆盖；不先预热 `/status`，不延长原超时掩盖问题。测试 DSN 仅指向本机临时库。
 6. 校验完整产物和传输 SHA256，记录字节数、构建主机和不可变 image ID。`dogyun` 使用 `scp -O`；Windows 不用文本管道传二进制。增量包只能在断言 base image ID 后 COPY 新 binary、配套 source 和许可文件；不现场编译，不顺带替换未变 gateway。
 7. 写入生产前在线备份 PG、必要 SQLite、config/auths/data、入口/容器/systemd/发布元数据。备份加密，验证可解密及格式可读；密钥使用既有受控机制，不写明文。记录当次账号集合摘要、凭据文档可读性/数量、关键状态及当前权威域；41 是本次历史值，下次应从线上取得基线。
@@ -102,6 +104,9 @@ nsenter -t "$INGRESS_PID" -n python3 "$CONTROLLER" --mode overlap \
 - 连续观察至少 300 秒，覆盖启动及后续定时周期；核对前端 index 和当前/上一版静态资源、配套 `/legal/source` SHA256、鉴权、缓存任务快照、三监督单元与重启策略。结束临时监控，保存实际失败样本、发布清单与回执；不能把已知错误省略成零中断。
 - `aborted_old_serving`：确认实际已回到旧 overlap、候选工作收尾后，以新 journal 重试。不要假定所有失败都能自动恢复。
 - `recovery_required`、切流/stop 回执不明、计数未知：先读控制状态、容器 State 和阶段证据，保护已知入口；不盲目重复启动/停止，不重放用户请求，不清零活动数，不强杀长流或恢复整库。
+- 管理变更的部署提交结果通过 `X-WorkBuddy-Management-Commit` 返回：`not_started` 表示业务 handler 未执行，`committed` / `reconciled` 表示配置指纹已确认；`unknown` 表示业务动作可能已执行，不可直接重放。普通小响应在提交确认前缓冲；SSE/大型导出通过同名 HTTP trailer 回报。无法对账时保留持久 pending 栅栏、`management_commit_uncertain=true` 且 ready=false；检查并恢复当前配置和 PG 后，后续管理操作可完成对账。候选注册不会越过 pending 栅栏。
+- Linux 控制 socket 使用同目录 `<socket>.listener.lock` 的独占锁。仅在持锁、现有路径确为 socket、连接明确返回 ECONNREFUSED 且 inode 未变时回收；活监听、非 socket、权限/超时等不确定情况均拒绝启动。父目录须属于服务运行 UID，且 group/others 没有写权限；推荐 0700，也兼容同 UID 的 0750/0755，socket 本身仍为 0600。组可写、其他用户所有或所有权无法确认的目录须先由部署者提供安全专用目录，不自动 chmod/chown 共享挂载。不得手工删除正在使用的 listener 锁文件。非 Linux 仍不自动回收。
+- 镜像健康检查使用 `wb2api -healthcheck`，在本容器 PID namespace 中识别同 executable 的唯一服务进程（支持 init/tini），按该进程 cwd 解析实际 `-config`（重复参数取最后值），只在执行进程内从其环境提取白名单 `WB2A_LISTEN`，不使用健康检查自身的环境/cwd，也不输出完整环境或配置。根据该进程 fd 持有的 socket inode 与共享 netns TCP LISTEN 表交叉确认真实监听地址，探测 `/readyz` 并核对 release，再保留原有 `/healthz` 账号健康要求；检查前后核对相同进程 starttime/executable 和 socket。IPv6/双栈 wildcard 按实际 socket family 探测，不能仅凭相同或空 release 接受其他进程响应。无法读取目标环境/cwd/fd 等证明资料、同 PID namespace 有多个同 executable 服务或地址无法对应唯一自有 listener 时失败，不回退其他实例；地址证明支持数字 IP、wildcard 和 localhost，其他主机名不做猜测。
 - 新共享域一旦 bootstrap，后台可能在 ready 前已经写入；共享 flush 不导回 legacy serial 存储。**禁止直接启动旧 serial，或切回串行运行前的过期共享域。** 兼容回滚使用当前域的 overlap 协议；不兼容 schema/协议另行处理，保留当前数据。
 - 状态页显示零账号时先判断共享池是否 fence，核对 PG 与凭据文件；不能据此清空池、覆盖配置、换域或导入备份。
 - 保留旧镜像/容器和加密备份，但“旧容器存在”不是安全回滚证明。包含旧 NUL 路由实现的业务 binary 不可作为 overlap 回滚版本。

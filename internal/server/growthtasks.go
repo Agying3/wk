@@ -536,6 +536,16 @@ func (h *Handler) accountTasks(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "tasks": current, "auto_actions": autoable, "snapshot": snapshot})
 }
 
+// If completion and cancellation become ready together, cancellation wins even
+// when select receives completion. Queued cancellation also closes completed.
+func waitGrowthTaskCompletion(ctx context.Context, completed <-chan struct{}) error {
+	select {
+	case <-ctx.Done():
+	case <-completed:
+	}
+	return ctx.Err()
+}
+
 // growthTaskHTTP preserves synchronous management responses while all mutations
 // share the runner's UID/connection-IP reservations. Callbacks never retain w.
 func (h *Handler) growthTaskHTTP(w http.ResponseWriter, r *http.Request, a *auth.Auth, desc string, run func(*auth.Auth) (int, map[string]any)) {
@@ -555,7 +565,8 @@ func (h *Handler) growthTaskHTTP(w http.ResponseWriter, r *http.Request, a *auth
 		body   map[string]any
 	}
 	result := make(chan response, 1)
-	if !h.growthSubmitTask(ctx, job, a, func(scoped *auth.Auth) {
+	completed := make(chan struct{})
+	if !h.growthSubmitTaskWithCompletion(ctx, job, a, func(scoped *auth.Auth) {
 		status, body := run(scoped)
 		if ctx.Err() == nil && guard() == nil {
 			h.collectAfterAction(uid)
@@ -563,33 +574,22 @@ func (h *Handler) growthTaskHTTP(w http.ResponseWriter, r *http.Request, a *auth
 		job.setTotal(1)
 		job.finishItem(growthJobItem{UID: uid, Desc: desc, OK: status < 400 && body["ok"] != false, Skipped: body["skipped"] == true})
 		result <- response{status: status, body: body}
-	}) {
+	}, completed) {
 		job.finish("failed", "该账号已在执行队列中")
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "该账号有任务动作正在排队或执行中"})
 		return
 	}
-	ticker := time.NewTicker(100 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		select {
-		case resp := <-result:
-			writeJSON(w, resp.status, resp.body)
-			return
-		case <-ctx.Done():
-			writeJSON(w, http.StatusRequestTimeout, map[string]string{"error": "请求已取消，尚未开始的任务不会执行"})
-			return
-		case <-ticker.C:
-			phase, _ := job.snapshot()["phase"].(string)
-			if phase == "failed" || phase == "cancelled" || phase == "done" {
-				select {
-				case resp := <-result:
-					writeJSON(w, resp.status, resp.body)
-				default:
-					writeJSON(w, http.StatusBadGateway, map[string]string{"error": "任务未执行，请查看任务详情", "job_id": job.ID})
-				}
-				return
-			}
-		}
+	if err := waitGrowthTaskCompletion(ctx, completed); err != nil {
+		writeJSON(w, http.StatusRequestTimeout, map[string]string{"error": "请求已取消，尚未开始的任务不会执行"})
+		return
+	}
+	// The callback's result is buffered, but HTTP success/error must not
+	// expose completion while this UID is still reserved by its runner.
+	select {
+	case resp := <-result:
+		writeJSON(w, resp.status, resp.body)
+	default:
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "任务未执行，请查看任务详情", "job_id": job.ID})
 	}
 }
 
@@ -739,7 +739,8 @@ func (h *Handler) accountTaskAuto(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	job := h.growthJobs.newJob(uid, "task")
 	result := make(chan map[string]any, 1)
-	if !h.growthSubmitTask(ctx, job, a, func(scoped *auth.Auth) {
+	completed := make(chan struct{})
+	if !h.growthSubmitTaskWithCompletion(ctx, job, a, func(scoped *auth.Auth) {
 		resp := h.runGrowthAction(scoped, act)
 		if ctx.Err() == nil && guard() == nil {
 			h.collectAfterAction(uid)
@@ -750,29 +751,21 @@ func (h *Handler) accountTaskAuto(w http.ResponseWriter, r *http.Request) {
 		job.finishItem(growthJobItem{TaskCode: act.TaskCode, UID: uid, OK: ok, Skipped: skipped})
 		job.finish("done", "")
 		result <- resp
-	}) {
+	}, completed) {
 		job.finish("failed", "该账号已在执行队列中")
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "该账号有任务动作正在排队或执行中"})
 		return
 	}
-	ticker := time.NewTicker(100 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		select {
-		case resp := <-result:
-			writeJSON(w, http.StatusOK, resp)
-			return
-		case <-ctx.Done():
-			writeJSON(w, http.StatusRequestTimeout, map[string]string{"error": "请求已取消，尚未开始的任务不会执行"})
-			return
-		case <-ticker.C:
-			// Preparation can fail before the callback runs (for example a
-			// deleted account or an unavailable route). Do not wait forever.
-			if phase, _ := job.snapshot()["phase"].(string); phase == "failed" || phase == "cancelled" {
-				writeJSON(w, http.StatusBadGateway, map[string]string{"error": "任务未执行，请查看任务详情", "job_id": job.ID})
-				return
-			}
-		}
+	if err := waitGrowthTaskCompletion(ctx, completed); err != nil {
+		writeJSON(w, http.StatusRequestTimeout, map[string]string{"error": "请求已取消，尚未开始的任务不会执行"})
+		return
+	}
+	select {
+	case resp := <-result:
+		writeJSON(w, http.StatusOK, resp)
+	default:
+		// Preparation may fail before the action callback runs.
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "任务未执行，请查看任务详情", "job_id": job.ID})
 	}
 }
 
@@ -928,6 +921,10 @@ func (h *Handler) accountTaskAutoAll(w http.ResponseWriter, r *http.Request) {
 	}
 	job := h.growthJobs.newJob(uid, "account")
 	if !h.growthSubmitAccount(job, a) {
+		if message := job.admissionFailure(); message != "" {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": message, "error_code": job.admissionErrorCode(), "job_id": job.ID})
+			return
+		}
 		job.finish("failed", "该账号已在执行队列中，请等本轮结束后再试")
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "该账号已在执行队列中，请等本轮结束后再试"})
 		return
@@ -944,7 +941,12 @@ func (h *Handler) growthJobStatus(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "任务不存在（可能已过期清理）"})
 		return
 	}
-	writeJSON(w, http.StatusOK, job.snapshot())
+	snap := job.snapshot()
+	if message, code := h.growthRecoveryStatus(); message != "" {
+		snap["recovery_error"] = message
+		snap["recovery_error_code"] = code
+	}
+	writeJSON(w, http.StatusOK, snap)
 }
 
 // growthJobList 列出进行中的任务（页面加载时恢复进度条）。
@@ -954,7 +956,12 @@ func (h *Handler) growthJobList(w http.ResponseWriter, r *http.Request) {
 	for _, j := range jobs {
 		out = append(out, j.snapshot())
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "jobs": out})
+	snap := map[string]any{"ok": true, "jobs": out}
+	if message, code := h.growthRecoveryStatus(); message != "" {
+		snap["recovery_error"] = message
+		snap["recovery_error_code"] = code
+	}
+	writeJSON(w, http.StatusOK, snap)
 }
 
 // runGrowthAllWithJob 带进度上报的单账号全量流水线（account 模式）。
@@ -1004,6 +1011,10 @@ func (h *Handler) allAccountsTaskAutoAll(w http.ResponseWriter, r *http.Request)
 	}
 	job := h.growthJobs.newJob("", "all")
 	enqueued := h.growthSubmitAll(job, accounts)
+	if message := job.admissionFailure(); message != "" {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": message, "error_code": job.admissionErrorCode(), "job_id": job.ID})
+		return
+	}
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"ok": true, "job_id": job.ID, "total_accounts": enqueued,
 		"message": "批跑已开始，可关闭页面",

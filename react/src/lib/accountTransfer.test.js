@@ -6,6 +6,7 @@ import {
 } from './accountTransfer.js';
 
 const official = uid => ({ auth: { accessToken: 'fake-access-token', refreshToken: 'fake-refresh-token', expiresAt: 1900000000000 }, account: { uid, nickname: 'Test account' } });
+const flatCredential = uid => ({ accessToken: 'fake-access-token', refreshToken: 'fake-refresh-token', expiresAt: 1900000000000, uid, nickname: 'Test account' });
 const bundle = { format: 'workbuddy2api-accounts', version: 1, salt: 'fake-salt', nonce: 'fake-nonce', ciphertext: 'fake-ciphertext' };
 const password = 'test-transfer-password';
 const deferred = () => {
@@ -28,6 +29,57 @@ test('official credentials build password-free preview and selected import reque
   assert.equal('bundle' in request, false);
 });
 
+test('flat credentials are accepted for single-file and JSONL imports', async () => {
+  const credential = flatCredential('flat-u1');
+  const source = identifyAccountImport(credential);
+  assert.equal(source.kind, 'credential');
+  assert.deepEqual(buildAccountImportRequest(source, ''), { credential });
+
+  const loaded = await createAccountImportFileLoader().load(textFile('flat.json', JSON.stringify(credential)));
+  assert.equal(loaded.error, '');
+  assert.equal(loaded.source.kind, 'credential');
+  assert.equal(loaded.source.credential.uid, 'flat-u1');
+
+  const batch = await createAccountImportFileLoader().load(textFile('flat.txt',
+    `${JSON.stringify(flatCredential('flat-u1'))}\n${JSON.stringify(flatCredential('flat-u2'))}`));
+  assert.equal(batch.error, '');
+  assert.deepEqual(batch.source.sources.map(item => item.credential.uid), ['flat-u1', 'flat-u2']);
+  const calls = [];
+  const post = async (path, body) => {
+    calls.push([path, body.credential_json && JSON.parse(body.credential_json).uid]);
+    const uid = JSON.parse(body.credential_json).uid;
+    return path.endsWith('/preview') ? { accounts: [{ uid, exists: false }] } : { results: [{ uid, ok: true }] };
+  };
+  const preview = await runMultiAccountImport(post, batch.source.sources, {});
+  assert.deepEqual(preview.accounts.map(item => item.uid), ['flat-u1', 'flat-u2']);
+  const result = await runMultiAccountImport(post, batch.source.sources, {}, ['flat-u2']);
+  assert.equal(result.success, 1);
+  assert.deepEqual(calls, [
+    ['/admin/accounts/import/preview', 'flat-u1'],
+    ['/admin/accounts/import/preview', 'flat-u2'],
+    ['/admin/accounts/import', 'flat-u2'],
+  ]);
+});
+
+test('credential shape controls UID and nickname when flat metadata has an account object', async () => {
+  const flat = { ...flatCredential('flat-authority'), account: { uid: 'metadata-shadow', nickname: 'Metadata shadow' } };
+  const nested = { ...official('nested-authority'), uid: 'metadata-shadow', nickname: 'Metadata shadow' };
+  assert.equal(identifyAccountImport(flat).kind, 'credential');
+  assert.equal(identifyAccountImport(nested).kind, 'credential');
+  const sources = [identifyAccountImport(flat), identifyAccountImport(nested)];
+  const calls = [];
+  const post = async (_path, body) => {
+    const credential = body.credential_json ? JSON.parse(body.credential_json) : body.credential;
+    const uid = credential.auth ? credential.account.uid : credential.uid;
+    calls.push(uid);
+    return { results: [{ uid, ok: true }] };
+  };
+  const result = await runMultiAccountImport(post, sources, {}, ['flat-authority', 'nested-authority']);
+  assert.equal(result.success, 2);
+  assert.deepEqual(calls, ['flat-authority', 'nested-authority']);
+  assert.throws(() => identifyAccountImport({ ...flat, auth: null }));
+});
+
 test('encrypted credentials retain bundle/password contract and require a valid password', () => {
   const source = identifyAccountImport(bundle);
   assert.equal(source.kind, 'encrypted');
@@ -40,7 +92,7 @@ test('encrypted credentials retain bundle/password contract and require a valid 
 });
 
 test('rejects unsupported shapes and incomplete/versioned bundles without quoting credentials', () => {
-  for (const content of [null, [], {}, [official('u1')], { accessToken: 'secret', uid: 'u1' },
+  for (const content of [null, [], {}, [official('u1')], { accessToken: 'secret', uid: '' },
     { auth: { accessToken: 'secret' }, account: {} }, { auth: [], account: { uid: 'u1' } },
     { ...bundle, version: 2 }, { ...bundle, nonce: '' }]) {
     assert.throws(() => identifyAccountImport(content), error => !error.message.includes('secret'));
@@ -149,6 +201,85 @@ test('multiple credential files load together and reject duplicate or mixed file
 
 const textFile = (name, text) => ({ name, size: new TextEncoder().encode(text).length, text: async () => text });
 const jsonl = (...uids) => uids.map(uid => JSON.stringify(official(uid))).join('\n');
+
+const mergedRow = uid => ({
+  id: 'export-id', email: 'private@example.invalid', uid, nickname: 'Example',
+  access_token: 'fake-access', refresh_token: 'fake-refresh', token_type: 'Bearer',
+  expires_at: 1900000000, status: 'active', created_at: 1800000000, last_used: 0,
+  auth_raw: { accessToken: 'fake-access', refreshToken: 'fake-refresh', tokenType: 'Bearer',
+    domain: 'www.codebuddy.cn', expiresIn: 3600, sessionState: 'private-session' },
+  profile_raw: { uid, nickname: 'Example', enterpriseId: 'org', type: 'personal',
+    oneidAccountId: '9007199254740993', idp: 'example', phoneNumber: 'private-phone' },
+});
+
+test('merged WorkBuddy array previews 15 normalized accounts and forwards only selected credentials', async () => {
+  const rows = Array.from({ length: 15 }, (_, i) => mergedRow('sample-' + i));
+  const loaded = await createAccountImportFileLoader().loadMany([
+    textFile('merged.json', '\uFEFF' + JSON.stringify(rows, null, 2)),
+  ]);
+  assert.equal(loaded.error, '');
+  const calls = [];
+  const post = async (path, body) => {
+    const { auth, account } = JSON.parse(body.credential_json);
+    const uid = account.uid;
+    calls.push([path, uid, body.uids]);
+    assert.deepEqual(auth, { accessToken: 'fake-access', refreshToken: 'fake-refresh',
+      tokenType: 'Bearer', domain: 'www.codebuddy.cn', expiresAt: 1900000000 });
+    assert.deepEqual(account, { uid, nickname: 'Example', enterpriseId: 'org', type: 'personal',
+      oneidAccountId: '9007199254740993', idp: 'example' });
+    assert.doesNotMatch(JSON.stringify(body), /private|auth_raw|profile_raw|export-id/);
+    return path.endsWith('/preview') ? { accounts: [{ uid }] } : { results: [{ uid, ok: true }] };
+  };
+  const { sources } = loaded.source;
+  const preview = await runMultiAccountImport(post, sources, {});
+  assert.deepEqual(preview.accounts.map(a => a.uid), rows.map(a => a.uid));
+  const result = await runMultiAccountImport(post, sources, {}, ['sample-3']);
+  assert.equal(result.success, 1);
+  assert.equal(calls.length, 16);
+  assert.deepEqual(calls.at(-1), ['/admin/accounts/import', 'sample-3', ['sample-3']]);
+});
+
+test('one merged row uses the single-account flow and retains millisecond expiry and nested fallback fields', async () => {
+  const row = mergedRow('single');
+  delete row.refresh_token;
+  delete row.nickname;
+  delete row.token_type;
+  row.expires_at *= 1000;
+  const { source } = await createAccountImportFileLoader().load(file('merged.json', [row]));
+  assert.equal(source.kind, 'credential');
+  const { auth, account } = JSON.parse(buildAccountImportRequest(source, '').credential_json);
+  assert.equal(auth.expiresAt, 1900000000000);
+  assert.equal(auth.refreshToken, 'fake-refresh');
+  assert.equal(auth.tokenType, 'Bearer');
+  assert.equal(account.nickname, 'Example');
+});
+
+test('merged arrays reject conflicting or malformed records atomically without disclosing values', async () => {
+  const loader = createAccountImportFileLoader();
+  const row = mergedRow('second');
+  for (const invalid of [null, bundle, official('second'), { ...row, auth_raw: null },
+    { ...row, uid: 'private-uid' }, { ...row, access_token: 'private-access' },
+    { ...row, refresh_token: 'private-refresh' }, { ...row, expires_at: -1 },
+    { ...row, profile_raw: { uid: 'second', enterpriseId: 123 } }]) {
+    const result = await loader.load(file('merged.json', [mergedRow('first'), invalid]));
+    assert.equal(result.source, null);
+    assert.match(result.error, /第 2 条/);
+    assert.doesNotMatch(result.error, /private|fake-|second/);
+  }
+});
+
+test('merged arrays enforce count, credential size and batch-wide UID uniqueness', async () => {
+  const loader = createAccountImportFileLoader();
+  const row = mergedRow('same');
+  for (const batch of [[], Array(1001).fill(row)]) {
+    assert.match((await loader.load(file('merged.json', batch))).error, /1000/);
+  }
+  assert.match((await loader.load(file('merged.json', [row, row]))).error, /重复/);
+  const mixed = await loader.loadMany([file('merged.json', [row]), file('other.json', flatCredential('same'))]);
+  assert.match(mixed.error, /重复/);
+  row.nickname = 'x'.repeat(ACCOUNT_CREDENTIAL_MAX_BYTES);
+  assert.match((await loader.load(file('merged.json', [row]))).error, /64 KiB/);
+});
 
 test('JSONL txt imports ten accounts through the existing preview and selected-import flow', async () => {
   const uids = Array.from({ length: 10 }, (_, i) => `offline-${i + 1}`);
@@ -412,6 +543,9 @@ test('growth progress uses a whitelist, preserves zero, clamps progress and sepa
   assert.equal(importGrowthJobView({ phase: 'running', total: 0, done: 0 }).percent, 0);
   assert.equal(importGrowthJobView({ phase: 'running' }).active, true);
   assert.equal(importGrowthJobView({ phase: 'failed', error: 'list failed' }).error, 'list failed');
+  assert.equal(importGrowthJobView({ phase: 'done', recovery_error: 'offline marker unavailable' }).recoveryError, 'offline marker unavailable');
+  assert.equal(importGrowthJobView({ phase: 'done', recovery_error: 'offline marker unavailable' }).severity, 'warning');
+  assert.equal(importGrowthJobView({ phase: 'done' }).recoveryError, '');
   assert.equal(importGrowthJobView({ phase: 'unexpected' }).active, false);
   assert.equal(accountImportResultType({ ok: true, success: 1, results: [{ ok: true, growth_status: 'enqueue_failed' }] }), 'success');
 });

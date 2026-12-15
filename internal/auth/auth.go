@@ -294,7 +294,8 @@ func isSafeCredentialField(value string) bool {
 	return true
 }
 
-// SaveAtomic 以嵌套形原子写回 FilePath（tmp + rename），保持 CPA 插件可读格式。
+// SaveAtomic 原子写回 FilePath（tmp + rename），保留已有凭据形态和扩展字段。
+// 新文件使用 CPA 插件可读的嵌套形。
 // 使用一致快照写回，防止与 RefreshToken 并发时落盘半更新 token。
 // 防御：accessToken 为空时拒绝写回，避免误用空凭证覆盖有效文件。
 func (a *Auth) SaveAtomic() error {
@@ -315,38 +316,33 @@ func (a *Auth) saveAtomicSnapshot(snapshot Credentials) error {
 	}
 	unlock := lockDeviceFile(snapshot.FilePath)
 	defer unlock()
-	// A stale reload/refresh object must not erase an identity already saved
-	// by another object for this account.
-	if snapshot.DeviceID == "" {
-		snapshot.DeviceID = savedDeviceIdentity(snapshot.FilePath, snapshot.UID)
+	// Read the latest document under the file lock, rather than keeping a raw
+	// copy on Auth that a stale refresh could use to erase newer metadata.
+	existingRaw, err := os.ReadFile(snapshot.FilePath)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("read credential before save: %w", err)
 	}
-	// Disk metadata wins over stale refresh/import objects. A pre-profile file
-	// is a legacy Windows record, never a request to change its platform.
-	if raw, err := os.ReadFile(snapshot.FilePath); err == nil {
-		if existing, err := Parse(raw); err == nil && existing.UID == snapshot.UID {
-			snapshot.DeviceID = existing.DeviceID
-			snapshot.DeviceProfile = existing.DeviceProfile
+	if err == nil {
+		existing, err := Parse(existingRaw)
+		if err != nil {
+			return fmt.Errorf("save refused: invalid existing credential: %w", err)
 		}
+		if existing.UID != snapshot.UID {
+			return ErrSharedAccountChanged
+		}
+		// Disk metadata wins over stale refresh/import objects. A pre-profile
+		// file remains a legacy Windows record.
+		snapshot.DeviceID = existing.DeviceID
+		snapshot.DeviceProfile = existing.DeviceProfile
+		snapshot.ImportDisabled = existing.ImportDisabled
 	}
 	if snapshot.DeviceProfile.Version == 0 {
 		snapshot.DeviceProfile = device.LegacyWindows(snapshot.UID, snapshot.DeviceID)
 	}
-	doc := map[string]any{
-		"_import_disabled": snapshot.ImportDisabled,
-		"auth": map[string]any{
-			"accessToken":  snapshot.AccessToken,
-			"refreshToken": snapshot.RefreshToken,
-			"expiresAt":    snapshot.ExpiresAt,
-			"domain":       snapshot.Domain,
-		},
-		"account": map[string]any{
-			"uid":          snapshot.UID,
-			"enterpriseId": snapshot.EnterpriseID,
-			"nickname":     snapshot.Nickname,
-		},
+	doc, err := mergeCredentialDocument(existingRaw, snapshot)
+	if err != nil {
+		return err
 	}
-	snapshot.AddDeviceMetadata(doc)
-	snapshot.AddAuthorityMetadata(doc["auth"].(map[string]any), doc["account"].(map[string]any))
 	raw, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		return err
@@ -381,6 +377,7 @@ func (a *Auth) saveAtomicSnapshot(snapshot Credentials) error {
 	}
 	a.mu.Lock()
 	a.DeviceID, a.DeviceProfile = snapshot.DeviceID, snapshot.DeviceProfile
+	a.ImportDisabled = snapshot.ImportDisabled
 	a.mu.Unlock()
 	return nil
 }

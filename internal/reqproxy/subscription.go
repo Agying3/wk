@@ -31,18 +31,18 @@ var subHTTPClient = &http.Client{Timeout: 30 * time.Second}
 func FetchSubscription(rawURL string) (*SubscriptionResult, error) {
 	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
 	if err != nil {
-		return nil, fmt.Errorf("订阅地址不合法: %w", err)
+		return nil, fmt.Errorf("订阅地址不合法")
 	}
 	// 关键：v2rayN UA，引导机场返回 share-link 列表而非 clash YAML
 	req.Header.Set("User-Agent", "v2rayN/6.60")
 	resp, err := subHTTPClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("拉取订阅: %w", err)
+		return nil, fmt.Errorf("拉取订阅: %s", requestFailure(err))
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20)) // 4MB 上限
 	if err != nil {
-		return nil, fmt.Errorf("读取订阅内容: %w", err)
+		return nil, fmt.Errorf("读取订阅内容: %s", requestFailure(err))
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("订阅返回 HTTP %d", resp.StatusCode)

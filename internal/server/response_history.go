@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"net/http"
+	"strings"
 	"time"
 
 	"workbuddy2api/internal/responsehistory"
@@ -217,11 +219,61 @@ func (h *Handler) loadResponseRecordResult(id string) (storedResponseWire, bool,
 	return wire, true, nil
 }
 
-func (h *Handler) storeResponse(id string, messages []map[string]any, routeKey, parentID string) error {
+var errResponseHistoryOwner = errors.New("response history owner mismatch or missing")
+
+// responseHistoryOwner is derived only after authentication. The full credential
+// digest distinguishes keys even if their short display IDs collide. Neither the
+// credential nor client-supplied conversation IDs are persisted as the owner.
+// The global administrator key and its console sessions share one principal;
+// legacy unrestricted keys remain separate. Playground also binds account UID.
+func (h *Handler) responseHistoryOwner(r *http.Request) string {
+	s, ok := r.Context().Value(scopeKey{}).(requestScope)
+	if !ok || h.sessionResolver == nil {
+		return ""
+	}
+	var credential string
+	switch s.kind {
+	case "admin", "playground":
+		if s.keyID == "" {
+			credential = h.cfg.APIKey
+			if credential == "" {
+				credential = h.cfg.FrontendPassword
+			}
+		} else {
+			credential = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		}
+	case "group":
+		if s.group == "" || s.keyID == "" {
+			return ""
+		}
+		credential = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	default:
+		return ""
+	}
+	if credential == "" {
+		return ""
+	}
+	identity, _ := json.Marshal([]string{routeNamespace(r), sessionDigest(credential)})
+	return h.sessionResolver.Resolve("response-history-owner-v1", map[string]any{"conversation_id": string(identity)}, nil, nil).Key
+}
+
+func (h *Handler) storeResponse(id string, messages []map[string]any, routeKey, parentID, owner string) error {
+	if owner == "" {
+		return errResponseHistoryOwner
+	}
+	// Recheck the full chain before appending, including after a long upstream
+	// request. A changed/missing ancestor must never acquire the new leaf's owner.
+	if parentID != "" {
+		_, _, release, err := h.acquireResponseHistory(parentID, owner)
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
 	now := time.Now()
 	p := h.currentResponseHistoryPolicy()
 	expires := now.Add(p.TTL())
-	wire := storedResponseWire{Messages: messages, ParentID: parentID, RouteKey: routeKey,
+	wire := storedResponseWire{Messages: messages, ParentID: parentID, RouteKey: routeKey, Owner: owner,
 		CreatedAt: now.UnixMilli(), ExpiresAt: expires.UnixMilli()}
 	raw, err := json.Marshal(wire)
 	if err != nil {
@@ -264,6 +316,9 @@ func responseHistoryResult(response map[string]any, err error) {
 	}
 	if errors.Is(err, responsehistory.ErrNotFound) {
 		code = "previous_response_not_found"
+	}
+	if errors.Is(err, errResponseHistoryOwner) {
+		code = "previous_response_scope_mismatch"
 	}
 	response["history_stored"] = false
 	response["history_error"] = map[string]any{"code": code, "message": message}

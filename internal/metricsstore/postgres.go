@@ -126,6 +126,11 @@ func initPostgresSchema(ctx context.Context, db *sql.DB) error {
 	if _, err := db.ExecContext(ctx, `ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS account_region TEXT NOT NULL DEFAULT ''`); err != nil {
 		return fmt.Errorf("migrate postgres request_logs region: %w", err)
 	}
+	for _, definition := range []string{"upstream_attempts INTEGER NOT NULL DEFAULT 0", "queue_wait_millis BIGINT NOT NULL DEFAULT 0"} {
+		if _, err := db.ExecContext(ctx, `ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS `+definition); err != nil {
+			return fmt.Errorf("migrate postgres request attempts: %w", err)
+		}
+	}
 	if _, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS request_logs_created_at_idx ON request_logs(created_at DESC, log_id DESC)`); err != nil {
 		return fmt.Errorf("create postgres request_logs index: %w", err)
 	}
@@ -264,7 +269,7 @@ func (s *PostgresStore) ReconcileRequestCredit(id string, credit float64) error 
 	var old float64
 	var source string
 	var logID int64
-	err = tx.QueryRow(`SELECT log_id, credits_consumed, credit_source FROM request_logs WHERE id=$1 ORDER BY log_id DESC LIMIT 1 FOR UPDATE`, id).Scan(&logID, &old, &source)
+	err = tx.QueryRow(`SELECT log_id, credits_consumed, credit_source FROM request_logs WHERE id=$1 AND model NOT LIKE 'raccoon/%' AND model NOT LIKE 'codearts/%' ORDER BY log_id DESC LIMIT 1 FOR UPDATE`, id).Scan(&logID, &old, &source)
 	if err == sql.ErrNoRows {
 		return nil
 	}
@@ -297,12 +302,12 @@ func insertRequestPostgres(db postgresExecutor, record RequestRecord, writes int
 		id, created_at, route, model, mode, status, account_uid, account_region, requested_output_tokens,
 		input_tokens, output_tokens, total_tokens, cache_read_tokens, cache_write_tokens,
 		tool_calls, ttfb_millis, latency_millis, credits_consumed, credit_source,
-		passthrough, error_code, error_message
-	) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)`,
+		passthrough, error_code, error_message, upstream_attempts, queue_wait_millis
+	) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)`,
 		record.ID, record.CreatedAt, record.Route, record.Model, record.Mode, record.Status, record.AccountUID, record.AccountRegion, record.RequestedOutputTokens,
 		record.InputTokens, record.OutputTokens, record.TotalTokens, record.CacheReadTokens, record.CacheWriteTokens,
 		record.ToolCalls, record.TTFBMillis, record.LatencyMillis, record.CreditsConsumed, record.CreditSource,
-		record.Passthrough, record.ErrorCode, record.ErrorMessage)
+		record.Passthrough, record.ErrorCode, record.ErrorMessage, record.UpstreamAttempts, record.QueueWaitMillis)
 	if err == nil && writes%100 == 0 {
 		err = trimRequestLogsPostgres(db, retention)
 	}
@@ -346,7 +351,7 @@ func (s *PostgresStore) QueryRequests(filter RequestFilter) ([]RequestRecord, er
 	where, args := requestFilterWhere(filter, "$")
 	rows, err := s.db.Query(`SELECT id, created_at, route, model, mode, status, account_uid, account_region, requested_output_tokens,
 		input_tokens, output_tokens, total_tokens, cache_read_tokens, cache_write_tokens,
-		tool_calls, ttfb_millis, latency_millis, credits_consumed, credit_source, passthrough, error_code, error_message
+		tool_calls, ttfb_millis, latency_millis, credits_consumed, credit_source, passthrough, error_code, error_message, upstream_attempts, queue_wait_millis
 		FROM request_logs`+where+` ORDER BY created_at DESC, log_id DESC LIMIT $`+strconv.Itoa(len(args)+1), append(args, limit)...)
 	if err != nil {
 		return nil, err
@@ -357,7 +362,7 @@ func (s *PostgresStore) QueryRequests(filter RequestFilter) ([]RequestRecord, er
 		var record RequestRecord
 		if err := rows.Scan(&record.ID, &record.CreatedAt, &record.Route, &record.Model, &record.Mode, &record.Status, &record.AccountUID, &record.AccountRegion, &record.RequestedOutputTokens,
 			&record.InputTokens, &record.OutputTokens, &record.TotalTokens, &record.CacheReadTokens, &record.CacheWriteTokens,
-			&record.ToolCalls, &record.TTFBMillis, &record.LatencyMillis, &record.CreditsConsumed, &record.CreditSource, &record.Passthrough, &record.ErrorCode, &record.ErrorMessage); err != nil {
+			&record.ToolCalls, &record.TTFBMillis, &record.LatencyMillis, &record.CreditsConsumed, &record.CreditSource, &record.Passthrough, &record.ErrorCode, &record.ErrorMessage, &record.UpstreamAttempts, &record.QueueWaitMillis); err != nil {
 			return nil, err
 		}
 		out = append(out, record)

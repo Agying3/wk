@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { CollectionLaunch } from '../components/Collection';
 import GrowthConcurrency from '../components/GrowthConcurrency';
 import { freshness } from '../lib/collection';
+import { createLatestQuery, growthRecoveryError } from '../lib/consoleState';
 import {
   App, Alert, Button, Card, Drawer, Empty, Input, Popconfirm, Progress,
   Skeleton, Space, Spin, Table, Tag, Tooltip, Typography,
@@ -50,17 +51,23 @@ function jobItemTag(item) {
  */
 export default function GrowthTasks({ api, data, refresh }) {
   const { message } = App.useApp();
-  const [tasks, setTasks] = useState(null);
-  const [taskSnapshot, setTaskSnapshot] = useState(null);
-  const [tasksLoading, setTasksLoading] = useState(false);
-  const [autoActions, setAutoActions] = useState({});
+  const [taskState, setTaskState] = useState({ key: '', data: null, loading: false, error: '' });
+  const taskQuery = useRef(null), drawerUidRef = useRef('');
+  if (!taskQuery.current) taskQuery.current = createLatestQuery(setTaskState);
   const [search, setSearch] = useState('');
   const [travelRunning, setTravelRunning] = useState(false);
   const [activityRunning, setActivityRunning] = useState(false);
   const [drawerUid, setDrawerUid] = useState('');
+  const matchedTasks = taskState.key === drawerUid ? taskState : null;
+  const tasks = matchedTasks?.data?.tasks || null;
+  const taskSnapshot = matchedTasks?.data?.snapshot || null;
+  const autoActions = matchedTasks?.data?.auto_actions || {};
+  const tasksLoading = !!matchedTasks?.loading;
+  const tasksUID = matchedTasks?.data ? drawerUid : '';
   const [taskBusy, setTaskBusy] = useState(false);
   // 常驻进度卡片状态：jobSnap = 最近一次进度快照；dismissed = 用户手动关闭已完成卡片。
   const [jobSnap, setJobSnap] = useState(null);
+  const [recoveryError, setRecoveryError] = useState('');
   const [detailOpen, setDetailOpen] = useState(false);
   const [dismissed, setDismissed] = useState(false);
   const pollRef = useRef(null);
@@ -104,8 +111,9 @@ export default function GrowthTasks({ api, data, refresh }) {
     let missed = 0;
     const tick = async () => {
       try {
-        const snap = await api(`/admin/growth/jobs/${id}`);
+        const snap = await api(`/admin/growth/jobs/${encodeURIComponent(id)}`);
         setJobSnap({ ...snap, _id: id });
+        setRecoveryError(growthRecoveryError(snap));
         missed = 0;
         if (snap.phase && snap.phase !== 'running') {
           stopPolling();
@@ -124,15 +132,17 @@ export default function GrowthTasks({ api, data, refresh }) {
     pollRef.current = window.setInterval(tick, 2000);
   }, [api, refresh, stopPolling, drawerUid]);
 
-  // 进页面：查活动 job，有则自动恢复常驻进度（含重启续跑的任务）。
+  const refreshJobs = async (showError = false) => {
+    try {
+      const result = await api('/admin/growth/jobs');
+      setRecoveryError(growthRecoveryError(result));
+      const jobs = result.jobs || [];
+      if (jobs.length) watchJob(jobs[jobs.length - 1].id);
+    } catch (error) { if (showError) message.error(error.message); }
+  };
+  // Recovery faults must be shown even when no job was restored.
   useEffect(() => {
-    (async () => {
-      try {
-        const result = await api('/admin/growth/jobs');
-        const jobs = result.jobs || [];
-        if (jobs.length) watchJob(jobs[jobs.length - 1].id);
-      } catch { /* 静默：老后端无此端点 */ }
-    })();
+    void refreshJobs();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -181,27 +191,24 @@ export default function GrowthTasks({ api, data, refresh }) {
   }, [jobSnap?.phase]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // loadTasks 拉取单账号任务列表。
-  const loadTasks = useCallback(async uid => {
-    setTasksLoading(true);
-    try {
-      const result = await api(`/admin/account/${uid}/tasks`);
-      setTasks(result.tasks || []);
-      setTaskSnapshot(result.snapshot || null);
-      setAutoActions(result.auto_actions || {});
-    } catch (error) {
-      message.error(error.message);
-    } finally {
-      setTasksLoading(false);
-    }
-  }, [api, message]);
+  const loadTasks = useCallback(uid => {
+    // A finishing action for A must not query over B's currently open drawer.
+    if (!uid || drawerUidRef.current !== uid) return;
+    return taskQuery.current.load(uid, signal => api(`/admin/account/${encodeURIComponent(uid)}/tasks`, { signal }));
+  }, [api]);
+  useEffect(() => () => taskQuery.current.cancel(), []);
 
   // openTasks 打开某账号的任务面板。
   const openTasks = useCallback(uid => {
+    drawerUidRef.current = uid;
     setDrawerUid(uid);
-    setTasks(null);
-    setAutoActions({});
     loadTasks(uid);
   }, [loadTasks]);
+  const closeTasks = () => {
+    drawerUidRef.current = '';
+    taskQuery.current.cancel();
+    setDrawerUid('');
+  };
 
   // acceptAll 接受该账号全部未接受任务。
   const acceptAll = async uid => {
@@ -272,6 +279,7 @@ export default function GrowthTasks({ api, data, refresh }) {
       }
     } catch (error) {
       message.error(error.message);
+      if (error.jobID) watchJob(error.jobID);
     }
   };
 
@@ -287,6 +295,7 @@ export default function GrowthTasks({ api, data, refresh }) {
       }
     } catch (error) {
       message.error(error.message);
+      if (error.jobID) watchJob(error.jobID);
     }
   };
 
@@ -390,12 +399,12 @@ export default function GrowthTasks({ api, data, refresh }) {
           {autoActions[task.task_code] && !task.claimed && (
             <Tooltip title={task.claimable ? '进度已达标，直接领取奖励' : '执行行为链并等待计分，达标自动领奖'}>
               {task.claimable
-                ? <Button size="small" type="primary" icon={<TrophyOutlined />} disabled={taskBusy} onClick={() => claimTask(drawerUid, task.task_code)}>领取</Button>
-                : <Button size="small" icon={<ThunderboltOutlined />} disabled={taskBusy} onClick={() => runTaskAuto(drawerUid, task.task_code)}>一键完成</Button>}
+                ? <Button size="small" type="primary" icon={<TrophyOutlined />} disabled={taskBusy || !tasksUID} onClick={() => claimTask(tasksUID, task.task_code)}>领取</Button>
+                : <Button size="small" icon={<ThunderboltOutlined />} disabled={taskBusy || !tasksUID} onClick={() => runTaskAuto(tasksUID, task.task_code)}>一键完成</Button>}
             </Tooltip>
           )}
           {task.claimable && !autoActions[task.task_code] && (
-            <Button size="small" type="primary" icon={<TrophyOutlined />} disabled={taskBusy} onClick={() => claimTask(drawerUid, task.task_code)}>领取</Button>
+            <Button size="small" type="primary" icon={<TrophyOutlined />} disabled={taskBusy || !tasksUID} onClick={() => claimTask(tasksUID, task.task_code)}>领取</Button>
           )}
         </Space>
       ),
@@ -704,6 +713,7 @@ export default function GrowthTasks({ api, data, refresh }) {
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
       <GrowthConcurrency api={api} />
+      {recoveryError && <Alert type="warning" showIcon message="成长任务恢复状态异常" description={recoveryError} action={<Button onClick={() => refreshJobs(true)}>重新检查</Button>} />}
       {progressCard}
       {ledgerCard}
       {schoolCard}
@@ -751,22 +761,24 @@ export default function GrowthTasks({ api, data, refresh }) {
             {drawerUid && <Text code>{drawerUid}</Text>}
           </Space>
         )}
-        width={720} open={!!drawerUid} onClose={() => setDrawerUid('')}
+        width={720} open={!!drawerUid} onClose={closeTasks}
         extra={drawerUid && (
           <Space>
-            <Button icon={<CheckCircleOutlined />} onClick={() => acceptAll(drawerUid)}>全部接受</Button>
+            <Button icon={<CheckCircleOutlined />} disabled={!tasksUID || taskBusy} onClick={() => acceptAll(tasksUID)}>全部接受</Button>
             <CollectionLaunch api={api} initialResources={["tasks"]} uids={[drawerUid]} title="当前账号" onComplete={() => loadTasks(drawerUid)}>在线采集</CollectionLaunch>
             <Popconfirm
+              key={drawerUid}
               title="一键完成全部可自动任务"
               description="执行 3 项可自动任务，会发起真实上游事件上报、接受任务、领养及领奖请求；后台运行，不发送模型对话"
-              onConfirm={() => runAutoAll(drawerUid)}
+              onConfirm={() => runAutoAll(tasksUID)}
             >
-              <Button type="primary" icon={<RocketOutlined />}>一键完成全部</Button>
+              <Button type="primary" disabled={!tasksUID || taskBusy} icon={<RocketOutlined />}>一键完成全部</Button>
             </Popconfirm>
           </Space>
         )}
       >
         {taskSnapshot && <Alert type={taskSnapshot.error ? 'warning' : 'info'} showIcon style={{ marginBottom: 16 }} message={`${freshness(taskSnapshot)}${taskSnapshot.error ? ` · ${taskSnapshot.error}` : ''}，可通过在线采集更新。`} />}
+        {matchedTasks?.error && <Alert type="error" showIcon message={matchedTasks.error} action={<Button onClick={() => loadTasks(drawerUid)}>重试</Button>} />}
         {tasksLoading && !tasks ? (
           <div style={{ textAlign: 'center', padding: 48 }}><Spin /></div>
         ) : !tasks || !tasks.length ? (

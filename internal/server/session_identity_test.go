@@ -185,7 +185,7 @@ func TestSharedSessionResponsesHistoryKeepsPromptDuringAccountMigration(t *testi
 		t.Fatal(err)
 	}
 	previous, _ := response["id"].(string)
-	_, originalRoute, err := h.readResponseHistory(previous)
+	_, originalRoute, err := h.readResponseHistory(previous, h.testHistoryOwner())
 	if err != nil || previous == "" || originalRoute == "" {
 		t.Fatal("history missing", err)
 	}

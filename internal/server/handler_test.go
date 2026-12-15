@@ -407,15 +407,14 @@ func TestChatNonClientErrorStillRotates(t *testing.T) {
 	}
 }
 
-// TestChatRiskFlagRotatesAndStrikes 11140 账号级风控：换号重试（健康号能救回
-// 客户端请求），且被标记号喂入连续计数。区别于 ErrClient 的不换号透传——
-// 11140 高度指向账号本身，单号失败不应终结整个请求。
+// Unexplained/content-review 11140 preserves the previous strike policy.
+// Explicit request-illegal and account restrictions have separate stop tests.
 func TestChatRiskFlagRotatesAndStrikes(t *testing.T) {
 	calls := map[string]int{}
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
 		calls[authz]++
 		if authz == "Bearer at-flagged" {
-			return 403, `{"code":11140,"msg":"request illegal","requestId":"35e3ff4d","displayMsg":{"en":"The content did not pass the safety review.","zh":"内容未通过安全审核，请调整后重试。"}}`, false
+			return 403, `{"code":11140,"msg":"content review failed","requestId":"35e3ff4d","displayMsg":{"en":"The content did not pass the safety review.","zh":"内容未通过安全审核，请调整后重试。"}}`, false
 		}
 		return 200, sseOK, true
 	})
@@ -453,7 +452,7 @@ func TestChatRiskFlagRotatesAndStrikes(t *testing.T) {
 // TestChatRiskFlagAutoDisable 连续 3 次命中被标记号 → 自动禁用（端到端）。
 func TestChatRiskFlagAutoDisable(t *testing.T) {
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
-		return 403, `{"code":11140,"msg":"request illegal"}`, false
+		return 403, `{"code":11140,"msg":"content review failed"}`, false
 	})
 	p := testPoolWith(
 		&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999},

@@ -13,6 +13,19 @@ var ErrInvalidToolHistory = errors.New("upstream: invalid tool history")
 
 const maxToolHistoryFragments = 64
 
+// NormalizeChatTools shares the tool history rules without applying Tencent
+// model aliases, device settings, billing, or reasoning defaults.
+func NormalizeChatTools(msgs []any) ([]any, error) {
+	msgs, _ = mergeAdjacentAssistantCalls(msgs)
+	msgs, _, err := mergeToolHistoryFragments(msgs)
+	if err != nil {
+		return nil, err
+	}
+	msgs, _ = repackToolResultBlocks(msgs)
+	msgs, _ = cleanupOrphanToolCalls(msgs)
+	return stripToolHistoryPhases(msgs), nil
+}
+
 // mergeToolHistoryFragments repairs only this bounded shape:
 // assistant(calls), assistant(reasoning/text/calls)..., tool(all batch results).
 // The entire batch is validated before any replacement is committed. Existing

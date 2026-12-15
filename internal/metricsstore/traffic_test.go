@@ -151,6 +151,13 @@ func TestTrafficPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	if err := db.RecordRequest(RequestRecord{ID: "parity-attempts-pg", Model: "codearts/native", Status: 200, UpstreamAttempts: 2, QueueWaitMillis: 567}); err != nil {
+		t.Fatal(err)
+	}
+	requests, err := db.QueryRequests(RequestFilter{ID: "parity-attempts-pg", Limit: 1})
+	if err != nil || len(requests) != 1 || requests[0].UpstreamAttempts != 2 || requests[0].QueueWaitMillis != 567 {
+		t.Fatalf("postgres attempt roundtrip rows=%v err=%v", requests, err)
+	}
 	store, err := db.OpenTrafficStore()
 	if err != nil {
 		t.Fatal(err)

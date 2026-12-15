@@ -758,13 +758,13 @@ func TestNewCurrentTasksAllowManualActionsWithoutAutomation(t *testing.T) {
 		t.Run(code, func(t *testing.T) {
 			stub := &growthStub{tasks: `[]`}
 			h, _ := newGrowthHandler(t, stub, &auth.Auth{UID: "u1", AccessToken: "fake"})
-			status, _ := growthPostAccount(t, h, "u1", "/tasks/accept", fmt.Sprintf(`{"task_codes":[%q]}`, code))
+			status, out := growthPostAccount(t, h, "u1", "/tasks/accept", fmt.Sprintf(`{"task_codes":[%q]}`, code))
 			if status != http.StatusOK {
-				t.Fatalf("manual accept status=%d", status)
+				t.Fatalf("manual accept status=%d body=%v", status, out)
 			}
-			status, _ = growthPostAccount(t, h, "u1", "/tasks/claim", fmt.Sprintf(`{"task_code":%q}`, code))
+			status, out = growthPostAccount(t, h, "u1", "/tasks/claim", fmt.Sprintf(`{"task_code":%q}`, code))
 			if status != http.StatusOK {
-				t.Fatalf("manual claim status=%d", status)
+				t.Fatalf("manual claim status=%d body=%v", status, out)
 			}
 			status, _ = growthPostAccount(t, h, "u1", "/tasks/auto", fmt.Sprintf(`{"task_code":%q}`, code))
 			if status != http.StatusNotImplemented || stub.acceptCalls != 1 || stub.claimCalls != 1 || stub.reportCalls != 0 {

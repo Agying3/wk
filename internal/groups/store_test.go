@@ -221,9 +221,9 @@ func TestMigrateUnregistered(t *testing.T) {
 	}
 }
 
-// TestKeyGroupFallbackDroppedGroup 密钥绑定的分组被（外部手段）删掉后，
-// 加载时回落 default——删除接口会拦截，这是对手改文件的兜底。
-func TestKeyGroupFallbackDroppedGroup(t *testing.T) {
+// A valid legacy key must retain its scope after reopening. Unknown references
+// are covered separately and never silently acquire default permissions.
+func TestKeyGroupPreservedAfterReload(t *testing.T) {
 	dir := t.TempDir()
 	s, err := New(dir)
 	if err != nil {

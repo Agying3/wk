@@ -2,7 +2,6 @@
 package server
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"workbuddy2api/internal/provider"
 	"workbuddy2api/internal/traffic"
 	"workbuddy2api/internal/upstream"
 )
@@ -45,6 +45,12 @@ type CreditPolicy struct {
 // RequestLog is the persisted request metadata exposed by GET /requests.
 // Prompts and response bodies are intentionally excluded.
 type RequestLog struct {
+	Provider              string  `json:"provider,omitempty"`
+	AccountID             string  `json:"account_id,omitempty"`
+	NativeModel           string  `json:"native_model,omitempty"`
+	UpstreamAttempts      int     `json:"upstream_attempts,omitempty"`
+	QueueWaitMillis       int64   `json:"queue_wait_millis,omitempty"`
+	CostUnit              string  `json:"cost_unit,omitempty"`
 	ID                    string  `json:"id"`
 	CreatedAt             int64   `json:"created_at"`
 	Route                 string  `json:"route"`
@@ -67,6 +73,27 @@ type RequestLog struct {
 	Passthrough           bool    `json:"passthrough"`
 	ErrorCode             string  `json:"error_code,omitempty"`
 	ErrorMessage          string  `json:"error_message,omitempty"`
+}
+
+// The public model namespace is persisted by both historical database codecs.
+// Derive additive metadata from that stable value without rewriting old tables
+// or requiring an old overlap binary to understand new columns.
+func (r RequestLog) WithProviderMetadata() RequestLog {
+	r.Provider, r.NativeModel, r.CostUnit = provider.WorkBuddy, r.Model, "workbuddy_credit"
+	if model, err := provider.Parse(r.Model); err == nil {
+		r.Provider, r.NativeModel = model.Provider, model.Native
+	}
+	if r.Provider == provider.CodeArts || r.Provider == provider.Raccoon {
+		r.CostUnit = "unknown"
+	}
+	r.AccountID = r.AccountUID
+	if r.Provider == provider.Raccoon {
+		r.AccountID = strings.TrimPrefix(r.AccountUID, "raccoon/")
+		if r.CreditSource == "upstream" || r.CreditSource == "estimated" {
+			r.CostUnit = "raccoon_point"
+		}
+	}
+	return r
 }
 
 // RequestLogStore persists and reads request-level metadata.
@@ -104,6 +131,9 @@ type RequestLogFilter struct {
 
 // RequestSummary is the aggregate of every request log matching a filter.
 type RequestSummary struct {
+	RaccoonPointsUpstream   float64             `json:"raccoon_points_upstream"`
+	RaccoonPointsEstimated  float64             `json:"raccoon_points_estimated"`
+	RaccoonKnownRequests    int64               `json:"raccoon_known_requests"`
 	Requests                int64               `json:"requests"`
 	Successes               int64               `json:"successes"`
 	Failures                int64               `json:"failures"`
@@ -154,6 +184,8 @@ type chatStat struct {
 	trafficAttemptStart   time.Time
 	trafficProxyStart     time.Time
 	trafficCacheKnown     bool
+	upstreamAttempts      int
+	queueWait             time.Duration
 	id                    string
 	start                 time.Time
 	route                 string
@@ -297,12 +329,14 @@ func (s *chatStat) done() {
 	requestMetrics.lastRequestUnix.Store(time.Now().Unix())
 	if s.completionStore == nil && s.metricsStore != nil {
 		_ = s.metricsStore.AddMetrics(1, boolInt(success), boolInt(!success), int64(s.inputTokens), int64(outputTokens), int64(s.totalTokens), int64(s.cacheRead), int64(s.cacheWrite), int64(s.toolCalls), s.ttfb.Milliseconds(), boolInt(s.ttfb > 0), elapsed.Milliseconds(), time.Now().Unix())
-		if creditStore, ok := s.metricsStore.(CreditMetricsStore); ok && s.creditSource != "unknown" {
+		if creditStore, ok := s.metricsStore.(CreditMetricsStore); ok && s.creditSource != "unknown" && !strings.HasPrefix(s.model, "raccoon/") {
 			_ = creditStore.AddCredit(s.creditsConsumed, s.creditSource)
 		}
 	}
 	if s.completionStore != nil || s.requestLogStore != nil {
 		record := RequestLog{
+			UpstreamAttempts:      s.upstreamAttempts,
+			QueueWaitMillis:       s.queueWait.Milliseconds(),
 			ID:                    s.id,
 			CreatedAt:             s.start.Unix(),
 			Route:                 defaultString(s.route, "/v1/chat/completions"),
@@ -326,6 +360,7 @@ func (s *chatStat) done() {
 			ErrorCode:             s.errorCode,
 			ErrorMessage:          s.errorMessage,
 		}
+		record = record.WithProviderMetadata()
 		var err error
 		if s.completionStore != nil {
 			err = s.completionStore.RecordCompletion(record, s.ttfb > 0)
@@ -407,30 +442,35 @@ func metricsSnapshot() map[string]any {
 // 并记录首个 data 帧的 TTFB；原始字节原样返回给下游透传。
 // 注意：不做 rune 估算，token 数一律采信上游 usage。
 type chatStatsReader struct {
-	cacheKnown  bool
-	br          *bufio.Reader
-	start       time.Time
-	ttfb        time.Duration
-	seen        bool // 已见过首个 data 帧（TTFB 只记一次）
-	hasUsage    bool // 末帧是否带 usage
-	tokens      int
-	inputTokens int
-	totalTokens int
-	cacheRead   int
-	cacheWrite  int
-	toolCalls   int
-	credits     float64
-	hasCredits  bool
-	responseID  string
-	toolCallIDs map[string]struct{}
-	pend        []byte // 已读未返回的行缓存
+	cacheKnown     bool
+	r              io.Reader
+	start          time.Time
+	ttfb           time.Duration
+	seen           bool // 已见过首个 data 帧（TTFB 只记一次）
+	finished       bool // logical terminal reached; buffered bytes must not change usage
+	hasOutputUsage bool
+	hasUsage       bool // 末帧是否带 usage
+	tokens         int
+	inputTokens    int
+	totalTokens    int
+	cacheRead      int
+	cacheWrite     int
+	toolCalls      int
+	credits        float64
+	hasCredits     bool
+	responseID     string
+	toolCallIDs    map[string]struct{}
+	line           []byte // bounded observation only; never delays forwarding bytes
+	overlong       bool
 }
+
+// Match the normalized SSE frame limit; raw passthrough still preserves larger
+// lines, but the optional statistics parser does not retain or decode them.
+const maxChatStatsLineBytes = 1 << 20
 
 // newChatStatsReaderSince 以 since 为 TTFB 计时起点（通常是请求进入 handler 的时刻）。
 func newChatStatsReaderSince(r io.Reader, since time.Time) *chatStatsReader {
-	// ReadString grows for long frames; a 4 KiB initial buffer avoids reserving
-	// 64 KiB for each mostly-small token stream.
-	return &chatStatsReader{br: bufio.NewReader(r), start: since, toolCallIDs: make(map[string]struct{})}
+	return &chatStatsReader{r: r, start: since, toolCallIDs: make(map[string]struct{})}
 }
 
 // TTFB 返回首个 data 帧到达耗时；无帧时为 0。
@@ -446,12 +486,16 @@ func (s *chatStatsReader) ResponseID() string           { return s.responseID }
 
 // parseSSELine 解析一行 "data: {...}"：首帧记 TTFB，含 usage 时采信精确 completion_tokens。
 func (s *chatStatsReader) parseSSELine(line string) {
+	if s.finished {
+		return
+	}
 	line = strings.TrimRight(line, "\r\n")
 	if !strings.HasPrefix(line, "data:") {
 		return
 	}
 	payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 	if payload == "[DONE]" {
+		s.finished = true
 		return
 	}
 	if !s.seen {
@@ -473,6 +517,10 @@ func (s *chatStatsReader) parseSSELine(line string) {
 	if json.Unmarshal([]byte(payload), &chunk) != nil {
 		return
 	}
+	// A single underlying Read may contain frames beyond the terminal event.
+	// Observe any usage attached to the error itself, but never later frames.
+	// finish_reason is not terminal here: providers may send usage after it.
+	s.finished = (len(chunk.Error) > 0 && string(chunk.Error) != "null") || upstream.BusinessCode([]byte(payload)) != 0
 	if s.responseID == "" {
 		s.responseID = upstream.ResponseIDFromStats(
 			chunk.RequestID, chunk.RequestIDCamel, chunk.RequestIDUpper,
@@ -505,6 +553,7 @@ func (s *chatStatsReader) parseSSELine(line string) {
 		s.hasUsage = true
 	}
 	if usage.hasOutput {
+		s.hasOutputUsage = true
 		s.tokens = maxInts(usage.CompletionTokens, usage.OutputTokens)
 	}
 	if usage.hasInput {
@@ -530,13 +579,14 @@ func (s *chatStatsReader) parseSSELine(line string) {
 // ID 字段的驼峰变体（requestId/requestID/recordId/recordID）与 snake_case
 // 并存，全部列入以保持与 map 版 ResponseID 相同的命中率。
 type sseStatsChunk struct {
-	RequestID      string `json:"request_id"`
-	RequestIDCamel string `json:"requestId"`
-	RequestIDUpper string `json:"requestID"`
-	RecordID       string `json:"record_id"`
-	RecordIDCamel  string `json:"recordId"`
-	RecordIDUpper  string `json:"recordID"`
-	ID             string `json:"id"`
+	RequestID      string          `json:"request_id"`
+	RequestIDCamel string          `json:"requestId"`
+	RequestIDUpper string          `json:"requestID"`
+	RecordID       string          `json:"record_id"`
+	RecordIDCamel  string          `json:"recordId"`
+	RecordIDUpper  string          `json:"recordID"`
+	ID             string          `json:"id"`
+	Error          json.RawMessage `json:"error"`
 	Choices        []struct {
 		Delta struct {
 			ToolCalls []struct {
@@ -683,20 +733,28 @@ func (c sseStatsChunk) creditUsage() (float64, bool) {
 
 // Read 返回原始数据，同时解析统计 TTFB/token。
 func (s *chatStatsReader) Read(p []byte) (int, error) {
-	if len(s.pend) > 0 {
-		n := copy(p, s.pend)
-		s.pend = s.pend[n:]
-		return n, nil
+	n, err := s.r.Read(p)
+	for _, b := range p[:n] {
+		if b == '\n' {
+			if !s.overlong {
+				s.parseSSELine(string(s.line))
+			}
+			s.line, s.overlong = s.line[:0], false
+		} else if !s.overlong {
+			if len(s.line) < maxChatStatsLineBytes {
+				s.line = append(s.line, b)
+			} else {
+				s.line, s.overlong = nil, true
+			}
+		}
 	}
-	line, err := s.br.ReadString('\n')
-	if line != "" {
-		s.parseSSELine(line)
-		s.pend = []byte(line)
-		n := copy(p, s.pend)
-		s.pend = s.pend[n:]
-		return n, nil
+	if err != nil {
+		if len(s.line) > 0 && !s.overlong {
+			s.parseSSELine(string(s.line))
+		}
+		s.line, s.overlong = s.line[:0], false
 	}
-	return 0, err
+	return n, err
 }
 
 // parseModelFromBody 从请求 JSON 取 model 字段，缺省标 "-"。

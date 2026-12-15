@@ -20,15 +20,21 @@ type ClientSettings struct {
 	RefreshIdentityCheck string `json:"refresh_identity_check"`
 	WebAuthMode          string `json:"web_auth_mode"`
 	ReasoningSummaryAuto bool   `json:"reasoning_summary_auto"`
+	// DeviceTokenDirectory references existing per-account SDK token files. It
+	// never stores token values in configuration or creates token files.
+	DeviceTokenDirectory string `json:"device_token_directory,omitempty"`
 }
 
 func DefaultClientSettings() ClientSettings {
-	return ClientSettings{HeaderProfile: "desktop", ClientVersionCN: "5.9.3", ClientVersionGlobal: "5.9.4", CLIVersion: "2.165.0", RefreshIdentityCheck: "best_effort", WebAuthMode: "auto", ReasoningSummaryAuto: true}
+	return ClientSettings{HeaderProfile: "desktop", ClientVersionCN: "5.11.3", ClientVersionGlobal: "5.11.7", CLIVersion: "2.176.0", RefreshIdentityCheck: "best_effort", WebAuthMode: "auto", ReasoningSummaryAuto: true}
 }
 
 var clientVersionPattern = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?$`)
 
 func (s ClientSettings) Validate() error {
+	if err := validateDeviceTokenDirectory(s.DeviceTokenDirectory); err != nil {
+		return err
+	}
 	if s.WebAuthMode != "" && s.WebAuthMode != "auto" && s.WebAuthMode != "cookie" && s.WebAuthMode != "bearer" {
 		return fmt.Errorf("upstream.web_auth_mode must be auto, cookie or bearer")
 	}
@@ -117,6 +123,7 @@ func (c *Client) commonHeaders(req *http.Request, a *auth.Auth) {
 	// 请求框架（axios）的声明；官方没有在哪个请求上改写这个头。
 	applyEncoding(req, acceptEncodingAxios)
 	accountHeaders(req, a)
+	c.injectClientIdentityHeaders(req, a)
 	// Department text is optional and must not inject a header delimiter.
 	if value := a.Snapshot().DepartmentFullName; value != "" && strings.IndexFunc(value, func(r rune) bool { return r < 32 || r == 127 }) < 0 {
 		req.Header.Set("X-Department-Info", value)
@@ -175,6 +182,7 @@ func (c *Client) billingHeaders(req *http.Request, a *auth.Auth) {
 	if !c.desktopHeaders() {
 		return
 	}
+	c.injectClientIdentityHeaders(req, a)
 	switch req.URL.Path {
 	case "/v2/billing/meter/get-user-resource", "/v2/billing/meter/daily-checkin":
 		req.Header.Set("User-Agent", "axios/1.16.1")

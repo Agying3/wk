@@ -30,6 +30,7 @@ import (
 	project "workbuddy2api"
 	"workbuddy2api/internal/auth"
 	"workbuddy2api/internal/cacheroute"
+	"workbuddy2api/internal/codeartsruntime"
 	"workbuddy2api/internal/collection"
 	"workbuddy2api/internal/groups"
 	"workbuddy2api/internal/growthlimit"
@@ -38,6 +39,8 @@ import (
 	"workbuddy2api/internal/lifecycle"
 	"workbuddy2api/internal/pool"
 	"workbuddy2api/internal/promptguard"
+	"workbuddy2api/internal/provider"
+	"workbuddy2api/internal/raccoonruntime"
 	"workbuddy2api/internal/reqproxy"
 	"workbuddy2api/internal/responsehistory"
 	"workbuddy2api/internal/scheduler"
@@ -61,6 +64,10 @@ type Config struct {
 	Traffic            *traffic.Tracker
 	Pool               *pool.Pool
 	Upstream           *upstream.Client
+	CodeArts           *codeartsruntime.Runtime
+	CodeArtsEnabled    bool
+	Raccoon            *raccoonruntime.Runtime
+	RaccoonEnabled     bool
 	APIKey             string // 管理员密钥（空 = 无管理员密钥；多密钥体系下的全权限密钥）
 	FrontendPassword   string // 前端控制台密码；空 = 不启用前端密码
 	// Groups 分组 + 多密钥存储（可选；nil = 分组功能关闭，仅管理员密钥）。
@@ -168,6 +175,10 @@ type Config struct {
 	RedisMode    string
 	SoftCooldown time.Duration // 429 冷却，默认 60s
 	RefreshSkew  time.Duration // token 提前刷新窗口，默认 10m
+	// RestrictionHold caps the regional chat protection pause after multiple
+	// explicit account restrictions. <= 0 disables regional pauses; a single
+	// explicit restriction always stops the current request without rotation.
+	RestrictionHold time.Duration
 	// FrontendDir 静态控制台资源目录（默认 "frontend"，相对进程工作目录）。
 	// 只放行 index.html 与 assets/index-<hash>.{js,css}，见 staticConsole。
 	FrontendDir string
@@ -218,6 +229,9 @@ type ResponseStore interface {
 type Handler struct {
 	webAuthority      webAuthorityState
 	requestCapture    captureManager
+	restrictions      restrictionGate
+	waf               wafIPGate
+	wafRetryWait      func(context.Context) error // optional deterministic test wait
 	cacheRouter       *cacheroute.Router
 	sessionResolver   *session.Resolver
 	cfg               Config
@@ -227,6 +241,8 @@ type Handler struct {
 	configMu          sync.Mutex
 	accountAdminMu    *sync.Mutex // shared with collection credential commits
 	accountTransferMu sync.Mutex  // bounds concurrent password derivation work
+	handoffPeerRateMu sync.Mutex
+	handoffPeerRates  handoffPeerRateState
 	responsesMu       sync.Mutex
 	responseHistory   map[string]*storedResponse
 	responseBytes     int64
@@ -286,6 +302,7 @@ type unlockAttempt struct {
 
 type storedResponseWire struct {
 	Messages  []map[string]any `json:"messages"`
+	Owner     string           `json:"owner,omitempty"`
 	ParentID  string           `json:"parent_id,omitempty"`
 	RouteKey  string           `json:"route_key"`
 	CreatedAt int64            `json:"created_at_unix_ms,omitempty"`
@@ -435,13 +452,13 @@ func NewHandler(cfg Config) *Handler {
 	h.mux.HandleFunc("POST /v1/chat/completions", h.withAuth(h.chatCompletions))
 	h.mux.HandleFunc("POST /v1/responses", h.withAuth(h.responses))
 	h.mux.HandleFunc("GET /v1/models", h.withModelsAuth(h.models))
-	h.mux.HandleFunc("GET /v1/models/{model}", h.withModelsAuth(h.model))
+	h.mux.HandleFunc("GET /v1/models/{model...}", h.withModelsAuth(h.model))
 	// Some OpenAI-compatible clients append endpoint paths to a bare base URL.
 	// Route these aliases through exactly the same authentication and handlers.
 	h.mux.HandleFunc("POST /chat/completions", h.withAuth(h.chatCompletions))
 	h.mux.HandleFunc("POST /responses", h.withAuth(h.responses))
 	h.mux.HandleFunc("GET /models", h.withModelsAuth(h.models))
-	h.mux.HandleFunc("GET /models/{model}", h.withModelsAuth(h.model))
+	h.mux.HandleFunc("GET /models/{model...}", h.withModelsAuth(h.model))
 	h.mux.HandleFunc("GET /status", h.withAuth(h.status))
 	h.mux.HandleFunc("GET /stats", h.withAuth(h.stats))
 	h.mux.HandleFunc("GET /admin/traffic", h.withFrontend(h.trafficStats))
@@ -463,6 +480,11 @@ func NewHandler(cfg Config) *Handler {
 	h.mux.HandleFunc("DELETE /admin/request-capture", h.withFrontend(h.requestCaptureAPI))
 	h.registerPromptGuard()
 	h.registerCollection()
+	h.registerCodeArts()
+	h.registerRaccoon()
+	h.registerCodeArtsEntitlements()
+	h.registerCodeArtsHandoffs()
+	h.registerAccountRegistry(h.mux)
 	// 分组 + 密钥管理（多密钥体系）。分组存储未启用时端点回 503。
 	h.mux.HandleFunc("GET /admin/groups", h.withFrontend(h.adminGroups))
 	h.mux.HandleFunc("POST /admin/groups", h.withFrontend(h.adminGroups))
@@ -613,6 +635,8 @@ func NewHandler(cfg Config) *Handler {
 				job := h.growthJobs.newJob(uid, "account")
 				if h.growthSubmitAccount(job, a) {
 					log.Printf("auto-enroll: 新号 %s 已入队自动成长任务（autoenroll_growth_tasks=on）", uid)
+				} else if message := job.admissionFailure(); message != "" {
+					log.Printf("auto-enroll: 新号 %s 成长任务未入队：%s", uid, message)
 				} else {
 					log.Printf("auto-enroll: 新号 %s 已在执行队列中，跳过重复入队", uid)
 				}
@@ -870,6 +894,7 @@ type requestScope struct {
 	adminKey   bool            // true = 命中 config 全局 APIKey
 	accountUID string          // Explicit playground account; never permits fallback to another UID.
 	selection  map[string]bool // Playground admission snapshot; may only shrink.
+	providers  []string        // nil historical key grants WorkBuddy only
 }
 
 type scopeKey struct{}
@@ -902,9 +927,9 @@ func (h *Handler) resolveScope(r *http.Request) (requestScope, bool) {
 			if k.Group == "" {
 				// 不绑分组的密钥按管理员语义（全池可用）。创建入口
 				// 不再产生这种密钥，但旧数据/手改文件可能存在。
-				return requestScope{kind: "admin", keyID: k.ID, keyName: k.Name}, true
+				return requestScope{kind: "admin", keyID: k.ID, keyName: k.Name, providers: k.Providers}, true
 			}
-			return requestScope{kind: "group", group: k.Group, keyID: k.ID, keyName: k.Name}, true
+			return requestScope{kind: "group", group: k.Group, keyID: k.ID, keyName: k.Name, providers: k.Providers}, true
 		}
 	}
 	return requestScope{}, false
@@ -3043,6 +3068,9 @@ func loginCommandFailure(err error) (int, string) {
 }
 
 func (h *Handler) accountURL(w http.ResponseWriter, r *http.Request) {
+	if h.dispatchCodeArtsLogin(w, r, false) {
+		return
+	}
 	region, err := h.loginRegion(r)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -3063,6 +3091,9 @@ func (h *Handler) accountURL(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) accountPoll(w http.ResponseWriter, r *http.Request) {
+	if h.dispatchCodeArtsLogin(w, r, true) {
+		return
+	}
 	region, err := h.loginRegion(r)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -3244,11 +3275,10 @@ func (h *Handler) persistAccount(cred accountCredential, region string) (map[str
 	}
 	// 新账号登记分组归属：未登记账号读取时兜底 default，但区域化后
 	// default（all）装任何区域都兼容；显式登记让计数/选号过滤可见。
-	// 已登记的账号不动（管理员可能已手动调过分组）。
-	if h.cfg.Groups != nil {
-		if len(h.cfg.Groups.AccountGroups(cred.UID)) == 0 {
-			if err := h.setAccountGroupsChecked(cred.UID, []string{groups.DefaultGroup}); err != nil {
-				// default 是 all 区域组，任何账号都能进；失败仅记录。
+	// 已登记的账号不动，包括管理员显式清空的仅管理密钥账号。
+	if h.cfg.Groups != nil && h.cfg.Pool != nil {
+		if account := h.cfg.Pool.AuthByUID(cred.UID); account != nil {
+			if err := h.cfg.Groups.EnsureDefaultAccount(cred.UID, account.Region()); err != nil {
 				log.Printf("account add: register default group failed: %v", err)
 			}
 		}
@@ -3776,6 +3806,14 @@ func (h *Handler) deleteAccount(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "账号 UID 不能为空"})
 		return
 	}
+	if err := h.ensureUnambiguousAccountID(r.Context(), uid); err != nil {
+		if errors.Is(err, errAmbiguousAccountID) {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "ambiguous_account_id"})
+		} else {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "account_state_unavailable"})
+		}
+		return
+	}
 	if h.cfg.Pool == nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "账号不存在"})
 		return
@@ -3900,7 +3938,7 @@ func (h *Handler) healthz(w http.ResponseWriter, r *http.Request) {
 	if !h.cfg.Pool.ServableNow() {
 		status = http.StatusServiceUnavailable
 	}
-	writeJSON(w, status, map[string]any{"healthy": healthy, "total": total})
+	writeJSON(w, status, map[string]any{"healthy": healthy, "total": total, "providers": map[string]any{"workbuddy": map[string]any{"servable": status == http.StatusOK}, "raccoon": h.raccoonAvailability(r.Context()), "codearts": h.codeArtsAvailability(r.Context())}})
 }
 
 func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
@@ -3929,6 +3967,7 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"accounts":           accounts,
+		"providers":          map[string]any{"workbuddy": map[string]any{"enabled": true}, "raccoon": h.raccoonAvailability(r.Context()), "codearts": h.codeArtsAvailability(r.Context())},
 		"collection_balance": balances,
 		"account_groups":     accountGroups,
 		"total":              total,
@@ -4123,6 +4162,25 @@ func (h *Handler) models(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) modelsForRequest(r *http.Request) []map[string]any {
+	out := []map[string]any{}
+	if providerAllowed(scopeFromRequest(r), provider.WorkBuddy) {
+		out = append(out, h.workbuddyModelsForRequest(r)...)
+	}
+	if h.cfg.Raccoon != nil && providerAllowed(scopeFromRequest(r), provider.Raccoon) {
+		out = append(out, h.raccoonModels(r)...)
+	}
+	if h.cfg.CodeArts != nil && providerAllowed(scopeFromRequest(r), provider.CodeArts) {
+		models, err := h.cfg.CodeArts.Models(r.Context(), h.allowSet(scopeFromRequest(r)))
+		if err == nil {
+			for _, model := range models {
+				out = append(out, map[string]any{"id": model.ID, "object": "model", "owned_by": "codearts", "provider": "codearts", "native_model": model.NativeID})
+			}
+		}
+	}
+	return out
+}
+
+func (h *Handler) workbuddyModelsForRequest(r *http.Request) []map[string]any {
 	if h.cfg.Collection != nil {
 		infos := h.collectedModels(h.allowSet(scopeFromRequest(r)))
 		out := []map[string]any{}
@@ -4166,6 +4224,9 @@ func (h *Handler) modelList() []map[string]any {
 // fetchDynamicModels 从池中任一健康账号拉模型列表（含 contextWindow/maxTokens），缓存 1h。
 // 拉取失败记录时间戳进入 5min 负缓存，冷却期内直接用静态表，避免反复打上游。
 func (h *Handler) fetchDynamicModels() []upstream.ModelInfo {
+	if h.cfg.Pool == nil || h.cfg.Upstream == nil {
+		return nil
+	}
 	if h.cfg.Collection != nil {
 		return h.collectedModels(nil)
 	}
@@ -4251,10 +4312,20 @@ func (h *Handler) responses(w http.ResponseWriter, r *http.Request) {
 	messages := turnMessages
 	routeKey, _ := session.ExplicitIdentity(requestDoc, r.Header)
 	previousID, _ := requestDoc["previous_response_id"].(string)
+	owner := h.responseHistoryOwner(r)
+	if model, _ := chatDoc["model"].(string); owner != "" && strings.HasPrefix(strings.TrimSpace(model), "raccoon/") {
+		owner = "raccoon:" + owner
+	}
+	if owner == "" {
+		writeOpenAIError(w, http.StatusUnauthorized, "invalid_api_key", "missing request identity")
+		return
+	}
 	if previousID != "" {
-		previousMessages, previousRouteKey, release, historyErr := h.acquireResponseHistory(previousID)
+		previousMessages, previousRouteKey, release, historyErr := h.acquireResponseHistory(previousID, owner)
 		if historyErr != nil {
-			if errors.Is(historyErr, responsehistory.ErrNotFound) {
+			if errors.Is(historyErr, errResponseHistoryOwner) {
+				writeOpenAIError(w, http.StatusBadRequest, "previous_response_scope_mismatch", "previous_response_id is not available to this request identity; start a new conversation with complete history")
+			} else if errors.Is(historyErr, responsehistory.ErrNotFound) {
 				writeOpenAIError(w, http.StatusBadRequest, "previous_response_not_found", "previous_response_id is unknown or idle-expired")
 			} else {
 				log.Printf("[responses] history acquisition failed: %v", historyErr)
@@ -4294,6 +4365,9 @@ func (h *Handler) responses(w http.ResponseWriter, r *http.Request) {
 	}
 	chatReq := r.Clone(r.Context())
 	chatReq.Body = io.NopCloser(bytes.NewReader(chatBody))
+	// Responses consumes normalized Chat events, never a vendor-specific raw stream.
+	chatReq.Header = r.Header.Clone()
+	chatReq.Header.Set("X-WorkBuddy-Passthrough", "false")
 	if !stream {
 		rec := httptest.NewRecorder()
 		h.chatCompletions(rec, chatReq)
@@ -4316,14 +4390,14 @@ func (h *Handler) responses(w http.ResponseWriter, r *http.Request) {
 		}
 		response := chatToResponse(chat, responseID)
 		if assistant := chatAssistantMessage(chat, responseID); assistant != nil {
-			responseHistoryResult(response, h.storeResponse(responseID, append(responseInputMessages(turnMessages), assistant), h.playgroundStoreRoute(r, routeKey), previousID))
+			responseHistoryResult(response, h.storeResponse(responseID, append(responseInputMessages(turnMessages), assistant), h.playgroundStoreRoute(r, routeKey), previousID, owner))
 		}
 		writeJSON(w, http.StatusOK, response)
 		return
 	}
 	sw := &responsesStreamWriter{header: make(http.Header), dst: w, fallbackID: fallbackResponseID}
 	sw.onComplete = func(responseID string, assistant map[string]any) error {
-		return h.storeResponse(responseID, append(responseInputMessages(turnMessages), assistant), h.playgroundStoreRoute(r, routeKey), previousID)
+		return h.storeResponse(responseID, append(responseInputMessages(turnMessages), assistant), h.playgroundStoreRoute(r, routeKey), previousID, owner)
 	}
 	h.chatCompletions(sw, chatReq)
 }
@@ -4370,8 +4444,8 @@ func newResponseID() string {
 	return fmt.Sprintf("resp_%d", time.Now().UnixNano())
 }
 
-func (h *Handler) loadResponseHistory(id string) ([]map[string]any, string, bool) {
-	messages, key, release, err := h.acquireResponseHistory(id)
+func (h *Handler) loadResponseHistory(id, owner string) ([]map[string]any, string, bool) {
+	messages, key, release, err := h.acquireResponseHistory(id, owner)
 	if err != nil {
 		return nil, "", false
 	}
@@ -4379,7 +4453,10 @@ func (h *Handler) loadResponseHistory(id string) ([]map[string]any, string, bool
 	return messages, key, true
 }
 
-func (h *Handler) acquireResponseHistory(id string) ([]map[string]any, string, func(), error) {
+func (h *Handler) acquireResponseHistory(id, owner string) ([]map[string]any, string, func(), error) {
+	if owner == "" {
+		return nil, "", nil, errResponseHistoryOwner
+	}
 	release := func() {}
 	if store, ok := h.cfg.ResponseStore.(interface{ AcquireResponse(string) (func(), error) }); ok {
 		var err error
@@ -4388,7 +4465,7 @@ func (h *Handler) acquireResponseHistory(id string) ([]map[string]any, string, f
 			return nil, "", nil, err
 		}
 	}
-	messages, key, err := h.readResponseHistory(id)
+	messages, key, err := h.readResponseHistory(id, owner)
 	if err != nil {
 		release()
 		return nil, "", nil, err
@@ -4396,7 +4473,10 @@ func (h *Handler) acquireResponseHistory(id string) ([]map[string]any, string, f
 	return messages, key, release, nil
 }
 
-func (h *Handler) readResponseHistory(id string) ([]map[string]any, string, error) {
+func (h *Handler) readResponseHistory(id, owner string) ([]map[string]any, string, error) {
+	if owner == "" {
+		return nil, "", errResponseHistoryOwner
+	}
 	seen := make(map[string]struct{})
 	var routeKey string
 	var turns [][]map[string]any
@@ -4411,6 +4491,11 @@ func (h *Handler) readResponseHistory(id string) ([]map[string]any, string, erro
 		}
 		if !ok {
 			return nil, "", responsehistory.ErrNotFound
+		}
+		// Check every ancestor, not just the requested leaf. Legacy records have
+		// no trustworthy owner and cannot be adopted by the first reader.
+		if record.Owner == "" || record.Owner != owner {
+			return nil, "", errResponseHistoryOwner
 		}
 		if routeKey == "" {
 			routeKey = record.RouteKey
@@ -4488,6 +4573,11 @@ func responsesToChat(raw []byte) ([]byte, bool, error, map[string]any) {
 	}
 	if model, ok := in["model"].(string); !ok || strings.TrimSpace(model) == "" {
 		return nil, false, fmt.Errorf("model is required"), in
+	}
+	if model, _ := in["model"].(string); strings.HasPrefix(strings.TrimSpace(model), "codearts/") {
+		if err := validateCodeArtsResponseInput(in["input"]); err != nil {
+			return nil, false, err, in
+		}
 	}
 	msgs := make([]map[string]any, 0, 4)
 	if s, ok := in["instructions"].(string); ok && strings.TrimSpace(s) != "" {
@@ -5432,6 +5522,31 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_image", err.Error())
 		return
 	}
+	modelID, _ := bodyDoc["model"].(string)
+	ref, modelErr := provider.Parse(modelID)
+	// The legacy upstream retains its historical missing-model validation.
+	if modelErr != nil && strings.HasPrefix(strings.TrimSpace(modelID), "raccoon/") {
+		writeOpenAIError(w, 400, "invalid_model", "invalid Raccoon model ID")
+		return
+	}
+	if modelErr != nil && strings.HasPrefix(strings.TrimSpace(modelID), "codearts/") {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_model", "invalid CodeArts model ID")
+		return
+	}
+	if !providerAllowed(scopeFromRequest(r), ref.Provider) {
+		writeOpenAIError(w, http.StatusForbidden, "provider_not_allowed", "API key does not grant this provider")
+		return
+	}
+	if ref.Provider == provider.Raccoon {
+		bodyDoc["model"] = ref.Public
+		h.raccoonChat(w, r, bodyDoc, ref)
+		return
+	}
+	if ref.Provider == provider.CodeArts {
+		bodyDoc["model"] = ref.Public
+		h.codeArtsChat(w, r, body, bodyDoc, ref)
+		return
+	}
 	stream, _ := bodyDoc["stream"].(bool)
 
 	// 请求级统计：出口即打一行表格日志（任何路径都会走到）。
@@ -5492,7 +5607,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	scopeAllow := h.allowSet(scopeFromRequest(r))
-	route := h.beginResolvedChatRoute(r, resolved.Identity, routeModel, bodyDoc, scopeAllow)
+	dispatchAllow, riskDelay, riskCode := h.workBuddyDispatchAllow(scopeAllow)
+	if riskDelay > 0 {
+		writeChatRiskHold(w, st, riskDelay, riskCode)
+		return
+	}
+	route := h.beginResolvedChatRoute(r, resolved.Identity, routeModel, bodyDoc, dispatchAllow)
 	defer route.log(st)
 
 	// 在途租约：成功选中即占名额；函数出口（含成功 return 与 panic）统一释放。
@@ -5519,7 +5639,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if scopeFromRequest(r).kind == "playground" {
 			scopeAllow = h.allowSet(scopeFromRequest(r))
 		}
-		acct, routeErr := route.acquire(r.Context(), tried, scopeAllow)
+		dispatchAllow, riskDelay, riskCode = h.workBuddyDispatchAllow(scopeAllow)
+		if riskDelay > 0 {
+			writeChatRiskHold(w, st, riskDelay, riskCode)
+			return
+		}
+		acct, routeErr := route.acquire(r.Context(), tried, dispatchAllow)
 		if routeErr != nil {
 			writeOpenAIError(w, http.StatusRequestTimeout, "request_cancelled", routeErr.Error())
 			st.status = http.StatusRequestTimeout
@@ -5543,10 +5668,31 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// Selection and reservation are atomic; retries are reserved for actual
 		// upstream failures rather than races over the last account slot.
 		heldUID = acct.UID
+		// A request may have waited for a lease while another request activated
+		// protection. Recheck before refresh/chat can make another upstream call.
+		if remaining := h.waf.remaining(); remaining > 0 {
+			writeChatRiskHold(w, st, remaining, "upstream_waf_hold")
+			return
+		}
+		if h.cfg.RestrictionHold > 0 {
+			if remaining := h.restrictions.remaining(acct.Region()); remaining > 0 {
+				writeChatRiskHold(w, st, remaining, "upstream_restriction_hold")
+				return
+			}
+		}
 
 		// token 临近过期 → 先 refresh（失败冷却换号）
 		if acct.NeedsRefresh(h.cfg.RefreshSkew) {
-			if err := h.cfg.Upstream.RefreshToken(acct); err != nil {
+			if err := h.cfg.Upstream.RefreshTokenContext(r.Context(), acct); err != nil {
+				// Client cancellation is not an account failure. Return before
+				// applying refresh penalties or attempting another account; the
+				// request's deferred release returns its in-flight lease.
+				if ctxErr := r.Context().Err(); ctxErr != nil {
+					writeOpenAIError(w, http.StatusRequestTimeout, "request_cancelled", ctxErr.Error())
+					st.status = http.StatusRequestTimeout
+					setRequestError(st, "request_cancelled", ctxErr.Error())
+					return
+				}
 				lastErr = err
 				var ue *upstream.Error
 				switch {
@@ -5601,13 +5747,42 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			st.status = status
 			bodyText := string(respBody)
 			kind := upstream.Classify(status, bodyText)
+			if kind == upstream.ErrRiskFlag && upstream.BusinessCode(respBody) != 11140 {
+				kind = upstream.ErrClient
+			}
+			if upstream.IsWAFBlock(status, respBody) {
+				// Unstructured 403s are egress evidence, never evidence that
+				// credentials should be disabled. Stop amplification on the
+				// second distinct UID; no permanent account penalty is applied.
+				lastKind = upstream.ErrNone
+				lastErr = &upstream.Error{Kind: upstream.ErrClient, Status: status, Msg: bodyText}
+				setRequestError(st, "upstream_waf_block", "upstream returned an unstructured 403")
+				active := h.waf.noteWAF(acct.UID)
+				fail(acct.UID)
+				if active {
+					writeChatRiskHold(w, st, h.waf.remaining(), "upstream_waf_hold")
+					return
+				}
+				if err := h.waitWAFRetry(r.Context()); err != nil {
+					writeOpenAIError(w, http.StatusRequestTimeout, "request_cancelled", err.Error())
+					st.status = http.StatusRequestTimeout
+					setRequestError(st, "request_cancelled", err.Error())
+					return
+				}
+				continue
+			}
 			lastKind = kind
 			setRequestError(st, kind.String(), bodyText)
 			lastErr = &upstream.Error{Kind: kind, Status: status, Msg: bodyText}
+			healthy := 0
+			if upstream.IsAccountRestriction(bodyText) {
+				healthy = h.regionHealthy(acct.Region())
+			}
 			h.applyErrorPolicy(acct.UID, routeModel, kind, bodyText)
 			if kind == upstream.ErrAccountDisabled {
 				// An explicit account restriction is a stop signal for this
 				// request. Do not expose another account to the same payload.
+				h.noteAccountRestriction(acct, bodyText, healthy)
 				fail(acct.UID)
 				writeOpenAIError(w, status, "upstream_account_restricted", bodyText)
 				setRequestError(st, "upstream_account_restricted", bodyText)
@@ -5619,10 +5794,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			if kind == upstream.ErrRiskFlag {
-				// 11140 账号级风控：账号侧已喂连续计数（达阈值自动 Disable）。
-				// 这里换号重试——被标记的号对任何内容都失败，但健康号
-				// 可能只是该内容触发审核，换号即活。不 break：单号 11140
-				// 不应终结整个客户端请求。
+				// Unexplained 11140 retains its existing strike/rotation policy;
+				// explicit request-illegal/account restrictions stopped above.
 				fail(acct.UID)
 				continue
 			}
@@ -5640,6 +5813,27 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if h.cfg.PromptGuard != nil && rc != nil {
 			rc = &promptErrorReader{ReadCloser: rc, blocked: func() { h.capturePrompt(routeModel, acct.UID, body, bodyDoc, scopeFromRequest(r), scopeAllow) }}
 		}
+		var firstDenial []byte
+		rc, firstDenial = inspectFirstChatRestriction(rc, upstreamHeaders.Get("Content-Type"))
+		if firstDenial != nil {
+			rc.Close()
+			bodyText := string(firstDenial)
+			healthy := h.regionHealthy(acct.Region())
+			h.applyErrorPolicy(acct.UID, routeModel, upstream.ErrAccountDisabled, bodyText)
+			h.noteAccountRestriction(acct, bodyText, healthy)
+			fail(acct.UID)
+			st.status = http.StatusForbidden
+			setRequestError(st, "upstream_account_restricted", bodyText)
+			writeOpenAIError(w, http.StatusForbidden, "upstream_account_restricted", bodyText)
+			return
+		}
+		var streamDenial string
+		rc = &chatRestrictionReader{ReadCloser: rc, denied: func(bodyText string) {
+			streamDenial = bodyText
+			healthy := h.regionHealthy(acct.Region())
+			h.applyErrorPolicy(acct.UID, routeModel, upstream.ErrAccountDisabled, bodyText)
+			h.noteAccountRestriction(acct, bodyText, healthy)
+		}}
 		if stream {
 			// 流式：透传结束后立即关闭上游 body，避免 defer 在轮转场景下堆积 fd。
 			st.status = http.StatusOK
@@ -5663,6 +5857,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if streamErr != nil {
 				st.status = http.StatusBadGateway
 				setRequestError(st, "upstream_stream_error", streamErr.Error())
+				if streamDenial != "" {
+					setRequestError(st, "upstream_account_restricted", streamDenial)
+				}
 				log.Printf("chat_stream model=%s: %v", st.model, streamErr)
 				return
 			}
@@ -5677,6 +5874,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		rc.Close()
 		if err != nil {
 			// 上游流解析失败：客户端还没看到任何输出，回 502 并告知原因。
+			if streamDenial != "" {
+				writeOpenAIError(w, http.StatusForbidden, "upstream_account_restricted", streamDenial)
+				st.status = http.StatusForbidden
+				setRequestError(st, "upstream_account_restricted", streamDenial)
+				return
+			}
 			writeOpenAIError(w, http.StatusBadGateway, "upstream_parse", err.Error())
 			st.status = http.StatusBadGateway
 			setRequestError(st, "upstream_parse", err.Error())

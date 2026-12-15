@@ -83,51 +83,17 @@ func (p *Pool) nextWaiterLocked(uid string, now time.Time) *slotWaiter {
 	if len(q) == 0 {
 		return nil
 	}
-	if !p.admission.FairQueue || q[0].route.Tenant == "" {
-		return q[0]
-	}
-	for _, w := range q {
-		if now.Sub(w.enqueued) >= p.admission.QueueAging {
-			return w
-		}
-	}
 	turn := p.queueTurns[uid]
-	if turn == nil {
+	if turn == nil && p.admission.FairQueue && q[0].route.Tenant != "" {
 		turn = &queueTurn{sessions: map[string]string{}}
 		p.queueTurns[uid] = turn
 	}
-	var candidates []*slotWaiter
-	for _, w := range q {
-		if w.route.Tenant != turn.tenant {
-			candidates = append(candidates, w)
-		}
+	t := QueueTurn{}
+	if turn != nil {
+		t = QueueTurn{turn.tenant, turn.sessions, turn.hotBurst}
 	}
-	if len(candidates) == 0 {
-		candidates = q
-	}
-	tenant := candidates[0].route.Tenant
-	var sessions []*slotWaiter
-	for _, w := range candidates {
-		if w.route.Tenant == tenant {
-			sessions = append(sessions, w)
-		}
-	}
-	var rotated []*slotWaiter
-	for _, w := range sessions {
-		if w.route.Session != turn.sessions[tenant] {
-			rotated = append(rotated, w)
-		}
-	}
-	if len(rotated) > 0 {
-		sessions = rotated
-	}
-	preferHot := turn.hotBurst < 2
-	for _, w := range sessions {
-		if p.hotRouteLocked(uid, w.route, now) == preferHot {
-			return w
-		}
-	}
-	return sessions[0]
+	index := NextQueueIndex(len(q), p.admission.FairQueue, p.admission.QueueAging, t, now, func(i int) (RouteRequest, time.Time) { return q[i].route, q[i].enqueued }, func(r RouteRequest) bool { return p.hotRouteLocked(uid, r, now) })
+	return q[index]
 }
 
 func (p *Pool) notifyWaiterLocked(uid string) {

@@ -64,9 +64,44 @@ func TestAccountImportOfficialPreviewApplyAndDuplicate(t *testing.T) {
 	}
 }
 
+func TestAccountImportFlatCredentialPreviewAndApply(t *testing.T) {
+	h, _ := testTransferHandler(t)
+	raw := json.RawMessage(`{"accessToken":"flat-at","refreshToken":"flat-rt","expiresAt":1893456000000,"domain":"www.codebuddy.cn","uid":"flat-offline","nickname":"Flat account","provider":"fixture","account":{"uid":"metadata-shadow","nickname":"Metadata shadow"}}`)
+	req := accountImportRequest{Credential: raw, UIDs: []string{"flat-offline"}}
+	pre := transferRequest(t, h, "/admin/accounts/import/preview", req)
+	if pre.Code != 200 || strings.Contains(pre.Body.String(), "flat-at") || strings.Contains(pre.Body.String(), "flat-rt") {
+		t.Fatal("flat credential preview failed or leaked credentials")
+	}
+	if h.cfg.Pool.AuthByUID("flat-offline") != nil {
+		t.Fatal("flat credential preview changed runtime state")
+	}
+	w := transferRequest(t, h, "/admin/accounts/import", req)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"success":1`) || strings.Contains(w.Body.String(), "flat-at") {
+		t.Fatal("flat credential import failed or leaked credentials")
+	}
+	a := h.cfg.Pool.AuthByUID("flat-offline")
+	if a == nil || a.Snapshot().ExpiresAt != 1893456000 || !h.cfg.Pool.IsDisabled(a.UID) {
+		t.Fatal("flat credential fields were not normalized or account was not quarantined")
+	}
+}
+
+func TestAccountImportFlatCredentialWithAccountMetadataPreview(t *testing.T) {
+	for _, metadata := range []string{`null`, `{}`, `{"uid":"metadata-shadow","nickname":"Metadata shadow"}`} {
+		t.Run(metadata, func(t *testing.T) {
+			raw := json.RawMessage(`{"accessToken":"flat-at","uid":"flat-authority","nickname":"Flat authority","account":` + metadata + `}`)
+			h, _ := testTransferHandler(t)
+			w := transferRequest(t, h, "/admin/accounts/import/preview", accountImportRequest{Credential: raw})
+			if w.Code != 200 || !strings.Contains(w.Body.String(), `"uid":"flat-authority"`) || strings.Contains(w.Body.String(), "metadata-shadow") {
+				t.Fatal("flat account metadata changed the authoritative top-level UID")
+			}
+		})
+	}
+}
+
 func TestAccountImportOfficialInvalidInputs(t *testing.T) {
 	for _, raw := range []string{
-		`null`, `[]`, `{}`, `{"accessToken":"fake","uid":"flat"}`,
+		`null`, `[]`, `{}`, `{"accessToken":"fake","uid":""}`,
+		`{"accessToken":"fake"}`, `{"uid":"flat"}`,
 		`{"auth":null,"account":{"uid":"u"}}`,
 		`{"auth":{"accessToken":"fake"},"account":null}`,
 		`{"auth":{"accessToken":"fake"},"account":{"uid":"../escape"}}`,

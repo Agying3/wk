@@ -39,6 +39,8 @@ type Snapshot struct {
 
 // RequestRecord stores request-level metadata without prompts or response text.
 type RequestRecord struct {
+	UpstreamAttempts      int     `json:"upstream_attempts,omitempty"`
+	QueueWaitMillis       int64   `json:"queue_wait_millis,omitempty"`
 	ID                    string  `json:"id"`
 	CreatedAt             int64   `json:"created_at"`
 	Route                 string  `json:"route"`
@@ -113,6 +115,9 @@ type RequestFilter struct {
 // row query it is not capped by Limit, so a windowed dashboard can show exact
 // totals even when the matching rows far exceed the page size.
 type RequestSummary struct {
+	RaccoonPointsUpstream   float64             `json:"raccoon_points_upstream"`
+	RaccoonPointsEstimated  float64             `json:"raccoon_points_estimated"`
+	RaccoonKnownRequests    int64               `json:"raccoon_known_requests"`
 	Requests                int64               `json:"requests"`
 	Successes               int64               `json:"successes"`
 	Failures                int64               `json:"failures"`
@@ -261,6 +266,12 @@ func Open(path string, retention ...Retention) (*Store, error) {
 	if err := migrateRequestLogs(ctx, db); err != nil {
 		db.Close()
 		return nil, err
+	}
+	for _, definition := range []string{"upstream_attempts INTEGER NOT NULL DEFAULT 0", "queue_wait_millis INTEGER NOT NULL DEFAULT 0"} {
+		if _, err := db.Exec(`ALTER TABLE request_logs ADD COLUMN ` + definition); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+			db.Close()
+			return nil, err
+		}
 	}
 	if _, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS request_logs_created_at_idx ON request_logs(created_at DESC)`); err != nil {
 		db.Close()
@@ -456,7 +467,7 @@ func (s *Store) ReconcileRequestCredit(id string, credit float64) error {
 	defer tx.Rollback()
 	var old float64
 	var source string
-	err = tx.QueryRow(`SELECT credits_consumed, credit_source FROM request_logs WHERE id=? ORDER BY log_id DESC LIMIT 1`, id).Scan(&old, &source)
+	err = tx.QueryRow(`SELECT credits_consumed, credit_source FROM request_logs WHERE id=? AND model NOT LIKE 'raccoon/%' AND model NOT LIKE 'codearts/%' ORDER BY log_id DESC LIMIT 1`, id).Scan(&old, &source)
 	if err == sql.ErrNoRows {
 		return nil
 	}
@@ -478,7 +489,7 @@ func (s *Store) ReconcileRequestCredit(id string, credit float64) error {
 	if err = addDelta(tx, delta); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(`UPDATE request_logs SET credits_consumed=?, credit_source='upstream' WHERE log_id=(SELECT log_id FROM request_logs WHERE id=? ORDER BY log_id DESC LIMIT 1)`, credit, id); err != nil {
+	if _, err = tx.Exec(`UPDATE request_logs SET credits_consumed=?, credit_source='upstream' WHERE log_id=(SELECT log_id FROM request_logs WHERE id=? AND model NOT LIKE 'raccoon/%' AND model NOT LIKE 'codearts/%' ORDER BY log_id DESC LIMIT 1)`, credit, id); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -503,12 +514,12 @@ func insertRequest(db metricsExecutor, record RequestRecord, writes int, retenti
 		id, created_at, route, model, mode, status, account_uid, account_region, requested_output_tokens,
 		input_tokens, output_tokens, total_tokens, cache_read_tokens, cache_write_tokens,
 		tool_calls, ttfb_millis, latency_millis, credits_consumed, credit_source,
-		passthrough, error_code, error_message
-	) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		passthrough, error_code, error_message, upstream_attempts, queue_wait_millis
+	) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		record.ID, record.CreatedAt, record.Route, record.Model, record.Mode, record.Status, record.AccountUID, record.AccountRegion, record.RequestedOutputTokens,
 		record.InputTokens, record.OutputTokens, record.TotalTokens, record.CacheReadTokens, record.CacheWriteTokens,
 		record.ToolCalls, record.TTFBMillis, record.LatencyMillis, record.CreditsConsumed, record.CreditSource,
-		boolInt(record.Passthrough), record.ErrorCode, record.ErrorMessage,
+		boolInt(record.Passthrough), record.ErrorCode, record.ErrorMessage, record.UpstreamAttempts, record.QueueWaitMillis,
 	)
 	if err == nil && writes%100 == 0 {
 		err = trimRequestLogs(db, retention)
@@ -555,7 +566,7 @@ func (s *Store) QueryRequests(filter RequestFilter) ([]RequestRecord, error) {
 	where, args := requestFilterWhere(filter, "?")
 	rows, err := s.db.Query(`SELECT id, created_at, route, model, mode, status, account_uid, account_region, requested_output_tokens,
 		input_tokens, output_tokens, total_tokens, cache_read_tokens, cache_write_tokens,
-		tool_calls, ttfb_millis, latency_millis, credits_consumed, credit_source, passthrough, error_code, error_message
+		tool_calls, ttfb_millis, latency_millis, credits_consumed, credit_source, passthrough, error_code, error_message, upstream_attempts, queue_wait_millis
 		FROM request_logs`+where+` ORDER BY created_at DESC, rowid DESC LIMIT ?`, append(args, limit)...)
 	if err != nil {
 		return nil, err
@@ -567,7 +578,7 @@ func (s *Store) QueryRequests(filter RequestFilter) ([]RequestRecord, error) {
 		var passthrough int
 		if err := rows.Scan(&record.ID, &record.CreatedAt, &record.Route, &record.Model, &record.Mode, &record.Status, &record.AccountUID, &record.AccountRegion, &record.RequestedOutputTokens,
 			&record.InputTokens, &record.OutputTokens, &record.TotalTokens, &record.CacheReadTokens, &record.CacheWriteTokens,
-			&record.ToolCalls, &record.TTFBMillis, &record.LatencyMillis, &record.CreditsConsumed, &record.CreditSource, &passthrough, &record.ErrorCode, &record.ErrorMessage); err != nil {
+			&record.ToolCalls, &record.TTFBMillis, &record.LatencyMillis, &record.CreditsConsumed, &record.CreditSource, &passthrough, &record.ErrorCode, &record.ErrorMessage, &record.UpstreamAttempts, &record.QueueWaitMillis); err != nil {
 			return nil, err
 		}
 		record.Passthrough = passthrough != 0

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -98,11 +99,29 @@ func (h *Handler) reqproxyConfigPut(w http.ResponseWriter, r *http.Request) {
 
 // ---- subscriptions ----
 
-var subTokenPattern = regexp.MustCompile(`([?&])(token|key|auth|password|pass|secret)=[^&]*`)
+var subTokenPattern = regexp.MustCompile(`(?i)([?&])(token|key|auth|password|pass|secret)=[^&]*`)
 
 // maskSubURL 订阅 URL 脱敏：token 类参数值打码。
 func maskSubURL(u string) string {
 	return subTokenPattern.ReplaceAllString(u, "$1$2=***")
+}
+
+func hasMaskedSubURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	for name, values := range u.Query() {
+		switch strings.ToLower(name) {
+		case "token", "key", "auth", "password", "pass", "secret":
+			for _, value := range values {
+				if value == "***" {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func (h *Handler) reqproxySubsGet(w http.ResponseWriter, r *http.Request) {
@@ -122,7 +141,7 @@ func (h *Handler) reqproxySubsGet(w http.ResponseWriter, r *http.Request) {
 				"id": s.ID, "name": s.Name, "url": maskSubURL(s.URL),
 				"auto_refresh": s.AutoRefresh, "interval": s.Interval,
 				"last_refreshed_at": s.LastRefreshedAt,
-				"last_status":       s.LastStatus, "last_error": s.LastError,
+				"last_status":       s.LastStatus, "last_error": reqproxy.RedactDiagnostic(s.LastError),
 				"group_id": s.GroupID, "region": region,
 				"userinfo": s.Userinfo,
 			})
@@ -192,6 +211,24 @@ func (h *Handler) reqproxySubPutDelete(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求格式不正确"})
 			return
 		}
+		// A changed URL still containing the display sentinel is not a new secret.
+		// Validate before region/name changes. An unchanged old form omits URL just
+		// like the current page, preserving even a concurrently updated real URL.
+		if req.URL != nil && hasMaskedSubURL(*req.URL) {
+			unchanged := false
+			h.cfg.ReqProxy.View(func(st *reqproxy.State) {
+				for _, sub := range st.Subscriptions {
+					if sub.ID == id && *req.URL == maskSubURL(sub.URL) {
+						unchanged = true
+					}
+				}
+			})
+			if !unchanged {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请填写完整的新订阅地址，不能保存脱敏占位值"})
+				return
+			}
+			req.URL = nil
+		}
 		// 区域变更：专属分组区域同步 + 反向绑定校验。
 		if req.Region != nil && *req.Region != "" {
 			region := *req.Region
@@ -225,7 +262,9 @@ func (h *Handler) reqproxySubPutDelete(w http.ResponseWriter, r *http.Request) {
 					if req.Name != nil {
 						st.Subscriptions[i].Name = *req.Name
 					}
-					if req.URL != nil {
+					// Older pages submit the masked GET value as part of the full form.
+					// Compare against the current value under the same state lock.
+					if req.URL != nil && *req.URL != maskSubURL(st.Subscriptions[i].URL) {
 						st.Subscriptions[i].URL = *req.URL
 					}
 					if req.AutoRefresh != nil {
@@ -296,8 +335,9 @@ func (h *Handler) reqproxyNodesGet(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]map[string]any, 0, len(nodes))
 	loads := h.cfg.ReqProxy.NodeLoads()
+	healthByNode := h.cfg.ReqProxy.HealthSnapshot()
 	for _, n := range nodes {
-		health := h.cfg.ReqProxy.HealthOf(n.ID)
+		health := healthByNode[n.ID]
 		row := map[string]any{
 			"id": n.ID, "name": n.Name, "protocol": n.Protocol,
 			"source": n.Source, "region": n.Region,
@@ -366,8 +406,9 @@ func (h *Handler) reqproxySlotsGet(w http.ResponseWriter, r *http.Request) {
 		bySlot[b.SlotID] = append(bySlot[b.SlotID], b.UID)
 	}
 	nodes := map[string]map[string]any{}
+	healthByNode := h.cfg.ReqProxy.HealthSnapshot()
 	for _, n := range h.cfg.ReqProxy.NodesSnapshot() {
-		health := h.cfg.ReqProxy.HealthOf(n.ID)
+		health := healthByNode[n.ID]
 		nodes[n.ID] = map[string]any{
 			"name": n.Name, "region": n.Region, "protocol": n.Protocol,
 			"latency_ms": health.LatencyMs, "unhealthy": health.Unhealthy,

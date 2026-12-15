@@ -19,7 +19,7 @@ import urllib.request
 
 class UnixHTTP(http.client.HTTPConnection):
     def __init__(self, path):
-        super().__init__("localhost", timeout=10)
+        super().__init__("localhost", timeout=30)
         self.path = path
 
     def connect(self):
@@ -108,9 +108,13 @@ def main():
     p.add_argument("--drain-seconds", type=float, default=20)
     p.add_argument("--start-seconds", type=float, default=20)
     p.add_argument("--mode", choices=("serial", "overlap"), default="serial")
+    p.add_argument("--management-preheld", action="store_true",
+                   help="require management already held for a controlled overlap configuration transition")
     args = p.parse_args()
     if args.old_release == args.new_release or args.drain_seconds <= 0 or args.start_seconds <= 0:
         p.error("distinct releases and positive budgets required")
+    if args.management_preheld and args.mode != "overlap":
+        p.error("--management-preheld requires --mode overlap")
     os.umask(0o077)
     with open(args.journal + ".lock", "a", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -118,6 +122,8 @@ def main():
 
 
 def release(args):
+    if getattr(args, "management_preheld", False) and getattr(args, "mode", "serial") != "overlap":
+        raise RuntimeError("--management-preheld requires --mode overlap")
     if getattr(args, "mode", "serial") == "overlap":
         return release_overlap(args)
     if os.path.exists(args.journal):
@@ -231,6 +237,7 @@ def release_overlap(args):
     if os.path.exists(args.journal):
         raise RuntimeError("journal already exists; inspect recorded stage before recovery")
     phase = "prepare"
+    management_preheld = getattr(args, "management_preheld", False)
 
     def record(value):
         nonlocal phase
@@ -284,34 +291,44 @@ def release_overlap(args):
             raise RuntimeError("gateway recovery required")
         return status.get("releases", {}).get(release, {})
 
-    validate_containers(args)
-    gateway, old = call(args.gateway_control), call(args.old_control)
-    if (not protocol(gateway) or gateway.get("release") != args.old_release
-            or gateway.get("management_release") != args.old_release or gateway.get("held")
-            or gateway.get("management_held") or gateway.get("recovery_required")
-            or gateway.get("transition") or set(gateway.get("releases", {})) != {args.old_release}):
-        raise RuntimeError("gateway not in a stable overlap state")
-    if not protocol(old) or old.get("release") != args.old_release or not old.get("ready") or not old.get("background_owner") or old.get("paused") or old.get("background_paused"):
-        raise RuntimeError("old release must be the serving overlap owner")
-    domain = old.get("coordination_domain")
-    if not isinstance(domain, str) or not domain:
-        raise RuntimeError("missing coordination domain")
-    if gateway["wait_seconds"] < args.drain_seconds + 2 * args.start_seconds + 15:
-        raise RuntimeError("management queue budget must cover final drain, stop and promotion")
-    target = urllib.parse.urlsplit(args.new_target)
-    if target.scheme != "http" or target.hostname not in ("127.0.0.1", "::1") or not target.port or target.path or target.query or target.fragment or target.username is not None:
-        raise RuntimeError("new target must be an explicit loopback HTTP origin")
-    record("preflight")
-    docker("start", args.check_container)
-    wait_for(lambda: not inspect(args.check_container)["State"]["Running"], args.start_seconds)
-    if inspect(args.check_container)["State"]["ExitCode"] != 0:
-        raise RuntimeError("candidate preflight failed; old release unchanged")
+    try:
+        validate_containers(args)
+        gateway, old = call(args.gateway_control), call(args.old_control)
+        if (not protocol(gateway) or gateway.get("release") != args.old_release
+                or gateway.get("management_release") != args.old_release or gateway.get("held")
+                or gateway.get("management_held", False) != management_preheld or gateway.get("recovery_required")
+                or gateway.get("transition") or set(gateway.get("releases", {})) != {args.old_release}):
+            raise RuntimeError("gateway not in the required stable overlap management state")
+        if not protocol(old) or old.get("release") != args.old_release or not old.get("ready") or not old.get("background_owner") or old.get("paused") or old.get("background_paused"):
+            raise RuntimeError("old release must be the serving overlap owner")
+        domain = old.get("coordination_domain")
+        if not isinstance(domain, str) or not domain:
+            raise RuntimeError("missing coordination domain")
+        if gateway["wait_seconds"] < args.drain_seconds + 2 * args.start_seconds + 15:
+            raise RuntimeError("management queue budget must cover final drain, stop and promotion")
+        target = urllib.parse.urlsplit(args.new_target)
+        if target.scheme != "http" or target.hostname not in ("127.0.0.1", "::1") or not target.port or target.path or target.query or target.fragment or target.username is not None:
+            raise RuntimeError("new target must be an explicit loopback HTTP origin")
+        record("preflight")
+        docker("start", args.check_container)
+        wait_for(lambda: not inspect(args.check_container)["State"]["Running"], args.start_seconds)
+        if inspect(args.check_container)["State"]["ExitCode"] != 0:
+            raise RuntimeError("candidate preflight failed; old release unchanged")
+    except BaseException:
+        if management_preheld:
+            record("recovery_required")
+        raise
     started = switched = stop_committed = False
     try:
         record("standby")
         started = True
         docker("start", args.new_container)
         wait_for(backend_ready, args.start_seconds)
+        if management_preheld:
+            # Registration is complete: both members now fence management
+            # writes, while the gateway requires management unheld to switch.
+            record("resume_management")
+            call(args.gateway_control, "resume-management", expected=args.old_release)
         record("pause_background")
         call(args.old_control, "pause-background", release=args.old_release)
         record("switch_live")
@@ -347,7 +364,10 @@ def release_overlap(args):
         call(args.gateway_control, "complete", expected=args.new_release)
         record("serving")
     except BaseException:
-        if stop_committed or phase == "switch_live":
+        # A preheld configuration transition may have committed new authority
+        # before this invocation. Its wrapper must reconcile any failure;
+        # never replay owner actions or automatically restore configuration.
+        if management_preheld or stop_committed or phase == "switch_live":
             record("recovery_required")
             raise
         try:

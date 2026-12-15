@@ -192,7 +192,7 @@ func TestChatErrorLogOmitsBodyButPreservesClientError(t *testing.T) {
 		return jsonResp(http.StatusForbidden, raw), nil
 	})
 	_, status, body, _, err := c.ChatStreamContextWithHeaders(context.Background(), &auth.Auth{UID: "fixture-account"}, []byte(`{"model":"fixture-model","messages":[]}`))
-	if err != nil || status != http.StatusForbidden || string(body) != raw || Classify(status, string(body)) != ErrRiskFlag {
+	if err != nil || status != http.StatusForbidden || string(body) != raw || Classify(status, string(body)) != ErrAccountDisabled {
 		t.Fatalf("client error or classification changed: status=%d body=%s err=%v", status, body, err)
 	}
 	if strings.Contains(logs.String(), "private-prompt") || strings.Contains(logs.String(), "fixture-token") || !strings.Contains(logs.String(), "code=11140") {

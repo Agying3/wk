@@ -13,6 +13,7 @@ import (
 	"workbuddy2api/internal/auth"
 	"workbuddy2api/internal/pool"
 	"workbuddy2api/internal/promptguard"
+	"workbuddy2api/internal/provider"
 	"workbuddy2api/internal/upstream"
 )
 
@@ -87,6 +88,13 @@ func (h *Handler) promptSession(parent context.Context, item promptguard.Case) p
 			attempted := false
 			return promptguard.ProbeResult{Outcome: "inconclusive", Reason: reason, RequestAttempted: &attempted}
 		}}
+	}
+	model, parseErr := provider.Parse(item.Model)
+	if parseErr == nil && model.Provider == provider.CodeArts {
+		return h.codeArtsPromptSession(parent,item,model.Native)
+	}
+	if parseErr != nil || model.Provider != provider.WorkBuddy {
+		return failed("provider_not_supported")
 	}
 	if h.cfg.Pool == nil || h.cfg.Upstream == nil {
 		return failed("upstream_unavailable")

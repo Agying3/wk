@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"time"
 )
@@ -41,21 +42,34 @@ func (s *Store) reloadShared() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.shared == nil {
+		if _, err := os.Stat(s.renameJournalPath()); err == nil {
+			if err := s.recoverRename(!s.readOnly); err != nil {
+				return err
+			}
+			fresh := s.fresh()
+			if err := fresh.loadAll(); err != nil {
+				return err
+			}
+			s.install(fresh)
+		} else if !os.IsNotExist(err) {
+			return err
+		}
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	return s.shared.Update(ctx, s.sharedKey, func(raw json.RawMessage) (json.RawMessage, error) {
-		fresh := &Store{fp: s.fp, accFp: s.accFp, keysFp: s.keysFp, regionFp: s.regionFp, pgFp: s.pgFp,
-			accountOf: map[string][]string{}, regions: map[string]string{}, pgBindings: map[string][]string{}}
+		if err := s.recoverRename(!s.readOnly); err != nil {
+			return nil, err
+		}
+		fresh := s.fresh()
 		if err := fresh.loadAll(); err != nil {
 			return nil, err
 		}
 		if !fresh.hasGroupLocked(DefaultGroup) {
 			fresh.groups = append(fresh.groups, DefaultGroup)
 		}
-		s.groups, s.accountOf, s.keys = fresh.groups, fresh.accountOf, fresh.keys
-		s.regions, s.pgBindings = fresh.regions, fresh.pgBindings
+		s.install(fresh)
 		if len(raw) == 0 || string(raw) == "null" {
 			return json.RawMessage(`{"version":1}`), nil
 		}
@@ -73,32 +87,4 @@ func (s *Store) prepareWrite() error {
 		return ErrReadOnly
 	}
 	return nil
-}
-
-func (s *Store) persistSharedLocked() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	return s.shared.Update(ctx, s.sharedKey, func(raw json.RawMessage) (json.RawMessage, error) {
-		if err := s.persistFilesLocked(); err != nil {
-			return nil, err
-		}
-		return json.RawMessage(`{"version":1}`), nil
-	})
-}
-
-func (s *Store) persistAccountBatchLocked(raw []byte) error {
-	if s.readOnly {
-		return ErrReadOnly
-	}
-	if s.shared == nil {
-		return writeFileAtomic(s.accFp, raw)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	return s.shared.Update(ctx, s.sharedKey, func(current json.RawMessage) (json.RawMessage, error) {
-		if err := writeFileAtomic(s.accFp, raw); err != nil {
-			return nil, err
-		}
-		return json.RawMessage(`{"version":1}`), nil
-	})
 }

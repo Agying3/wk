@@ -3,10 +3,14 @@ package groups
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"time"
+
+	"workbuddy2api/internal/provider"
 )
 
 // —— 分组 ——
@@ -57,8 +61,20 @@ func (s *Store) ValidateName(name string) error {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.checkNewGroupNameLocked(name)
+}
+
+// The caller holds s.mu. A missing group referenced by a retained key is a
+// reserved name, not a preauthorization for a future group. An administrator
+// must explicitly rebind/delete that key before creating or renaming to it.
+func (s *Store) checkNewGroupNameLocked(name string) error {
 	if s.hasGroupLocked(name) {
 		return fmt.Errorf("分组已存在")
+	}
+	for _, key := range s.keys {
+		if key.Group == name {
+			return fmt.Errorf("分组名仍被失效密钥引用，请先显式修改密钥归属或删除该密钥")
+		}
 	}
 	return nil
 }
@@ -81,92 +97,53 @@ func (s *Store) Rename(oldName, newName string) error {
 	if !s.hasGroupLocked(oldName) {
 		return ErrNotFound
 	}
-	for i, g := range s.groups {
-		if g == oldName {
-			s.groups[i] = newName
-			break
-		}
-	}
-	for uid, gs := range s.accountOf {
-		for i, g := range gs {
-			if g == oldName {
-				gs[i] = newName
-			}
-		}
-		sort.Strings(gs)
-		s.accountOf[uid] = gs
-	}
-	s.dirtyAcc = true
-	for i := range s.keys {
-		if s.keys[i].Group == oldName {
-			s.keys[i].Group = newName
-		}
-	}
-	s.dirtyKeys = true
-	// 区域与代理绑定跟随改名（键迁移）。
-	if r, ok := s.regions[oldName]; ok {
-		s.regions[newName] = r
-		delete(s.regions, oldName)
-		s.dirtyReg = true
-	}
-	if ids, ok := s.pgBindings[oldName]; ok {
-		s.pgBindings[newName] = ids
-		delete(s.pgBindings, oldName)
-		s.dirtyBind = true
-	}
-	return s.persistLocked()
+	return s.renameLocked(oldName, strings.TrimSpace(newName))
 }
 
 // Delete 删除分组：组内有账号或密钥引用时拒绝（先移出）。
 // 账号归属引用删除的组时只解除引用本身（账号还可能在别的组）；
 // "组内有账号"的判定 = 该组是某些账号的**唯一**归属。
 func (s *Store) Delete(name string) error {
-	if err := s.prepareWrite(); err != nil {
-		return err
-	}
 	if name == DefaultGroup {
 		return ErrImmutable
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.hasGroupLocked(name) {
-		return ErrNotFound
-	}
-	for uid, gs := range s.accountOf {
-		if len(gs) == 1 && gs[0] == name {
-			return fmt.Errorf("账号 %s 仅属于分组 %s，请先把它移到其他分组%w", uid, name, ErrGroupInUse)
+	return s.mutate(func(current *Store) (bool, error) {
+		if !current.hasGroupLocked(name) {
+			return false, ErrNotFound
 		}
-	}
-	for _, k := range s.keys {
-		if k.Group == name {
-			return fmt.Errorf("密钥 %q 仍绑定分组 %s，请先删除或改绑%w", k.Name, name, ErrGroupInUse)
-		}
-	}
-	out := s.groups[:0]
-	for _, g := range s.groups {
-		if g != name {
-			out = append(out, g)
-		}
-	}
-	s.groups = out
-	// 多归属账号解除对该组的引用。
-	for uid, gs := range s.accountOf {
-		next := make([]string, 0, len(gs))
-		for _, g := range gs {
-			if g != name {
-				next = append(next, g)
+		for uid, gs := range current.accountOf {
+			if len(gs) == 1 && gs[0] == name {
+				return false, fmt.Errorf("账号 %s 仅属于分组 %s，请先把它移到其他分组%w", uid, name, ErrGroupInUse)
 			}
 		}
-		s.accountOf[uid] = next
-	}
-	s.dirtyAcc = true
-	// 区域与代理绑定随组删除（绑定引用的代理分组由 server 侧提示清理，
-	// 失效 ID 在解析时被忽略，不产生错误）。
-	delete(s.regions, name)
-	s.dirtyReg = true
-	delete(s.pgBindings, name)
-	s.dirtyBind = true
-	return s.persistLocked()
+		for _, k := range current.keys {
+			if k.Group == name {
+				return false, fmt.Errorf("密钥 %q 仍绑定分组 %s，请先删除或改绑%w", k.Name, name, ErrGroupInUse)
+			}
+		}
+		out := current.groups[:0]
+		for _, g := range current.groups {
+			if g != name {
+				out = append(out, g)
+			}
+		}
+		current.groups = out
+		for uid, gs := range current.accountOf {
+			next := make([]string, 0, len(gs))
+			for _, g := range gs {
+				if g != name {
+					next = append(next, g)
+				}
+			}
+			current.accountOf[uid] = next
+		}
+		current.dirtyAcc = true
+		delete(current.regions, name)
+		current.dirtyReg = true
+		delete(current.pgBindings, name)
+		current.dirtyBind = true
+		return true, nil
+	})
 }
 
 // —— 账号归属 ——
@@ -183,38 +160,165 @@ func (s *Store) AccountGroups(uid string) []string {
 }
 
 func (s *Store) accountGroupsLocked(uid string) []string {
-	if gs, ok := s.accountOf[uid]; ok && len(gs) > 0 {
-		return append([]string(nil), gs...)
+	if gs, ok := s.accountOf[uid]; ok {
+		return append([]string{}, gs...)
 	}
 	return []string{DefaultGroup}
+}
+
+// EnsureDefaultAccount registers a newly seen account without overriding an
+// existing record. In particular, an explicit empty membership means admin-only
+// and must survive re-login. Existence, region validation and the write share
+// the same lock; a failed write does not publish a temporary registration.
+func (s *Store) EnsureDefaultAccount(uid, region string) error {
+	if uid == "" {
+		return fmt.Errorf("账号 UID 不能为空")
+	}
+	return s.changeMemberships(func(current *Store) (map[string][]string, error) {
+		if _, exists := current.accountOf[uid]; exists {
+			return nil, nil
+		}
+		defaultRegion := current.regions[DefaultGroup]
+		if defaultRegion == "" {
+			defaultRegion = RegionAll
+		}
+		if !current.hasGroupLocked(DefaultGroup) || !RegionCompatible(defaultRegion, region) {
+			return nil, fmt.Errorf("账号区域与 default 分组不兼容，请显式设置账号归属")
+		}
+		next := copyMemberships(current.accountOf)
+		next[uid] = []string{DefaultGroup}
+		return next, nil
+	})
+}
+
+// Only the owner calls this while holding the normal authority transaction
+// (or the serial store lock). Initialize an empty/default-only legacy layout,
+// but never interpret a missing core file as permission to discard references
+// to other groups. Read unfiltered files before loadAll can clean any of them.
+func (s *Store) ensureDefaultDefinitionLocked() error {
+	raw, err := os.ReadFile(s.fp)
+	if err == nil {
+		var names []string
+		if err := json.Unmarshal(raw, &names); err != nil {
+			return err
+		}
+		for _, name := range names {
+			if name == DefaultGroup {
+				return nil
+			}
+		}
+		if len(names) != 0 {
+			return fmt.Errorf("groups.json 缺少 default 定义，请保留并核对既有分组后修复")
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	conflict := func() error {
+		return fmt.Errorf("groups.json 缺失或为空但仍有其它分组引用，请保留现有文件并修复定义")
+	}
+	for i, path := range s.renamePaths()[1:] {
+		data, err := os.ReadFile(path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		switch i {
+		case 0:
+			var accounts map[string][]string
+			if err := json.Unmarshal(data, &accounts); err != nil {
+				return err
+			}
+			for _, names := range accounts {
+				for _, name := range names {
+					if name != "" && name != DefaultGroup {
+						return conflict()
+					}
+				}
+			}
+		case 1:
+			var keys []Key
+			if err := json.Unmarshal(data, &keys); err != nil {
+				return err
+			}
+			for _, key := range keys {
+				if key.Group != "" && key.Group != DefaultGroup {
+					return conflict()
+				}
+			}
+		case 2:
+			var regions map[string]string
+			if err := json.Unmarshal(data, &regions); err != nil {
+				return err
+			}
+			for name := range regions {
+				if name != DefaultGroup {
+					return conflict()
+				}
+			}
+		case 3:
+			var bindings map[string][]string
+			if err := json.Unmarshal(data, &bindings); err != nil {
+				return err
+			}
+			for name := range bindings {
+				if name != DefaultGroup {
+					return conflict()
+				}
+			}
+		}
+	}
+	data, _ := json.Marshal([]string{DefaultGroup})
+	return writeFileAtomic(s.fp, append(data, '\n'))
 }
 
 // SetAccountGroups 设置账号归属。空列表 = 清空归属（仅在管理密钥下可用）。
 // 引用的分组必须存在；uid 本身是否在池里由调用方校验。
 func (s *Store) SetAccountGroups(uid string, gs []string) error {
-	if err := s.prepareWrite(); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	valid := map[string]bool{}
-	for _, g := range s.groups {
-		valid[g] = true
-	}
-	clean := cleanGroups(gs, valid)
-	for _, g := range gs {
-		g = strings.TrimSpace(g)
-		if g != "" && !valid[g] {
-			return fmt.Errorf("分组 %s 不存在", g)
+	return s.changeMemberships(func(current *Store) (map[string][]string, error) {
+		valid := map[string]bool{}
+		for _, g := range current.groups {
+			valid[g] = true
 		}
+		clean := cleanGroups(gs, valid)
+		for _, g := range gs {
+			g = strings.TrimSpace(g)
+			if g != "" && !valid[g] {
+				return nil, fmt.Errorf("分组 %s 不存在", g)
+			}
+		}
+		// Absence permits first-login registration; an explicit empty choice does not.
+		next := copyMemberships(current.accountOf)
+		next[uid] = clean
+		return next, nil
+	})
+}
+
+// EnsureAccountGroups initializes only an absent membership in the final write
+// transaction. Login must not erase a concurrent administrator assignment.
+func (s *Store) EnsureAccountGroups(uid string, gs []string) error {
+	if uid == "" {
+		return fmt.Errorf("账号 UID 不能为空")
 	}
-	if _, ok := s.accountOf[uid]; !ok && len(clean) == 0 {
-		// 新登记且清空：不必写文件（等价于不存在该键）。
-		return nil
-	}
-	s.accountOf[uid] = clean
-	s.dirtyAcc = true
-	return s.persistLocked()
+	return s.changeMemberships(func(current *Store) (map[string][]string, error) {
+		if _, exists := current.accountOf[uid]; exists {
+			return nil, nil
+		}
+		valid := make(map[string]bool, len(current.groups))
+		for _, group := range current.groups {
+			valid[group] = true
+		}
+		for _, group := range gs {
+			group = strings.TrimSpace(group)
+			if group != "" && !valid[group] {
+				return nil, fmt.Errorf("分组 %s 不存在", group)
+			}
+		}
+		next := copyMemberships(current.accountOf)
+		next[uid] = cleanGroups(gs, valid)
+		return next, nil
+	})
 }
 
 // AccountsInGroup 返回属于指定分组的账号 uid 集合（多归属账号会同时
@@ -239,16 +343,17 @@ func (s *Store) AccountsInGroup(group string) map[string]bool {
 
 // RemoveAccount 账号被删（auths 文件移除）时清理归属记录。
 func (s *Store) RemoveAccount(uid string) {
-	if err := s.prepareWrite(); err != nil {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.accountOf[uid]; ok {
-		delete(s.accountOf, uid)
-		s.dirtyAcc = true
-		_ = s.persistLocked()
-	}
+	_ = s.RemoveAccountChecked(uid)
+}
+func (s *Store) RemoveAccountChecked(uid string) error {
+	return s.changeMemberships(func(current *Store) (map[string][]string, error) {
+		if _, exists := current.accountOf[uid]; !exists {
+			return nil, nil
+		}
+		next := copyMemberships(current.accountOf)
+		delete(next, uid)
+		return next, nil
+	})
 }
 
 // MigrateUnregistered 把池里存在、但归属表没有记录的账号显式登记进
@@ -264,40 +369,36 @@ func (s *Store) RemoveAccount(uid string) {
 // 兼容（default 为 all，或与账号同区）的账号；区域不匹配的账号保持未
 // 登记（不受绑定限制、也不进 default 计数），由管理员显式归组。
 //
-// 返回补登记的账号数（0 = 无需迁移）。
+// 返回已成功持久化的补登记数（0 = 无需迁移或写入失败）。
 func (s *Store) MigrateUnregistered(uids []string, regionOf func(string) string) int {
-	if err := s.prepareWrite(); err != nil {
-		return 0
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	migrated := 0
-	for _, uid := range uids {
-		if uid == "" {
-			continue
-		}
-		if _, ok := s.accountOf[uid]; !ok {
-			if regionOf != nil {
-				def := s.regions[DefaultGroup]
-				if def == "" {
-					def = RegionAll
-				}
-				if ar := regionOf(uid); !RegionCompatible(def, ar) {
-					continue // 区域不匹配：保持未登记，管理员显式归组
-				}
+	err := s.changeMemberships(func(current *Store) (map[string][]string, error) {
+		next := copyMemberships(current.accountOf)
+		for _, uid := range uids {
+			if uid == "" {
+				continue
 			}
-			s.accountOf[uid] = []string{DefaultGroup}
-			migrated++
+			if _, exists := next[uid]; !exists {
+				if regionOf != nil {
+					def := current.regions[DefaultGroup]
+					if def == "" {
+						def = RegionAll
+					}
+					if ar := regionOf(uid); !RegionCompatible(def, ar) {
+						continue
+					}
+				}
+				next[uid] = []string{DefaultGroup}
+				migrated++
+			}
 		}
-	}
-	if migrated == 0 {
+		if migrated == 0 {
+			return nil, nil
+		}
+		return next, nil
+	})
+	if err != nil {
 		return 0
-	}
-	s.dirtyAcc = true
-	if err := s.persistLocked(); err != nil {
-		// 迁移失败不致命：读取路径的 default 回落仍然兜底。返回补登记数，
-		// 调用方打日志即可。
-		return migrated
 	}
 	return migrated
 }
@@ -325,6 +426,7 @@ type KeyInfo struct {
 	Name      string    `json:"name,omitempty"`
 	Group     string    `json:"group,omitempty"` // 空 = 不限分组（管理密钥语义）
 	CreatedAt time.Time `json:"created_at"`
+	Providers []string  `json:"providers,omitempty"`
 }
 
 func maskKey(k string) string {
@@ -343,7 +445,7 @@ func (s *Store) ListKeys() []KeyInfo {
 	defer s.mu.RUnlock()
 	out := make([]KeyInfo, 0, len(s.keys))
 	for _, k := range s.keys {
-		out = append(out, KeyInfo{ID: k.ID, Key: maskKey(k.Key), Name: k.Name, Group: k.Group, CreatedAt: k.CreatedAt})
+		out = append(out, KeyInfo{ID: k.ID, Key: maskKey(k.Key), Name: k.Name, Group: k.Group, CreatedAt: k.CreatedAt, Providers: append([]string(nil), k.Providers...)})
 	}
 	return out
 }
@@ -351,16 +453,19 @@ func (s *Store) ListKeys() []KeyInfo {
 // CreateKey 生成新密钥并绑定分组（空 = 不限）。返回完整密钥——
 // 只在此处完整出现一次，列表/日志一律脱敏。
 func (s *Store) CreateKey(name, group string) (Key, error) {
-	if err := s.prepareWrite(); err != nil {
+	return s.CreateKeyWithProviders(name, group, nil)
+}
+
+func (s *Store) CreateKeyWithProviders(name, group string, providers []string) (Key, error) {
+	if _, err := provider.Grants(providers); err != nil {
 		return Key{}, err
 	}
-	if group != "" {
-		s.mu.RLock()
-		ok := s.hasGroupLocked(group)
-		s.mu.RUnlock()
-		if !ok {
-			return Key{}, fmt.Errorf("分组 %s 不存在", group)
-		}
+	group = strings.TrimSpace(group)
+	if provider.Allows(providers, provider.Raccoon) && group == "" {
+		return Key{}, fmt.Errorf("Raccoon keys require a group")
+	}
+	if provider.Allows(providers, provider.CodeArts) && (group == "" || group == DefaultGroup) {
+		return Key{}, fmt.Errorf("CodeArts keys require an explicit non-default group")
 	}
 	b := make([]byte, 24)
 	if _, err := rand.Read(b); err != nil {
@@ -372,12 +477,16 @@ func (s *Store) CreateKey(name, group string) (Key, error) {
 		Name:      strings.TrimSpace(name),
 		Group:     strings.TrimSpace(group),
 		CreatedAt: time.Now(),
+		Providers: append([]string(nil), providers...),
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.keys = append(s.keys, k)
-	s.dirtyKeys = true
-	if err := s.persistLocked(); err != nil {
+	if err := s.mutate(func(current *Store) (bool, error) {
+		if group != "" && !current.hasGroupLocked(group) {
+			return false, fmt.Errorf("分组 %s 不存在", group)
+		}
+		current.keys = append(current.keys, k)
+		current.dirtyKeys = true
+		return true, nil
+	}); err != nil {
 		return Key{}, err
 	}
 	return k, nil
@@ -385,52 +494,69 @@ func (s *Store) CreateKey(name, group string) (Key, error) {
 
 // UpdateKey 改备注名或改绑分组。空 group = 不限分组。
 func (s *Store) UpdateKey(id, name, group string) error {
-	if err := s.prepareWrite(); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	idx := -1
-	for i, k := range s.keys {
-		if k.ID == id {
-			idx = i
-			break
+	return s.UpdateKeyWithProviders(id, name, group, nil)
+}
+
+func (s *Store) UpdateKeyWithProviders(id, name, group string, providers *[]string) error {
+	if providers != nil {
+		if _, err := provider.Grants(*providers); err != nil {
+			return err
 		}
 	}
-	if idx < 0 {
-		return ErrNotFound
-	}
-	if group != "" && !s.hasGroupLocked(group) {
-		return fmt.Errorf("分组 %s 不存在", group)
-	}
-	if name != "" {
-		s.keys[idx].Name = strings.TrimSpace(name)
-	}
-	s.keys[idx].Group = strings.TrimSpace(group)
-	s.dirtyKeys = true
-	return s.persistLocked()
+	group = strings.TrimSpace(group)
+	return s.mutate(func(current *Store) (bool, error) {
+		idx := -1
+		for i, k := range current.keys {
+			if k.ID == id {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return false, ErrNotFound
+		}
+		effectiveProviders := current.keys[idx].Providers
+		if providers != nil {
+			effectiveProviders = *providers
+		}
+		if provider.Allows(effectiveProviders, provider.Raccoon) && group == "" {
+			return false, fmt.Errorf("Raccoon keys require a group")
+		}
+		if provider.Allows(effectiveProviders, provider.CodeArts) && (group == "" || group == DefaultGroup) {
+			return false, fmt.Errorf("CodeArts keys require an explicit non-default group")
+		}
+		if group != "" && !current.hasGroupLocked(group) {
+			return false, fmt.Errorf("分组 %s 不存在", group)
+		}
+		if name != "" {
+			current.keys[idx].Name = strings.TrimSpace(name)
+		}
+		current.keys[idx].Group = group
+		if providers != nil {
+			current.keys[idx].Providers = append([]string(nil), (*providers)...)
+		}
+		current.dirtyKeys = true
+		return true, nil
+	})
 }
 
 // DeleteKey 删除密钥。
 func (s *Store) DeleteKey(id string) error {
-	if err := s.prepareWrite(); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	idx := -1
-	for i, k := range s.keys {
-		if k.ID == id {
-			idx = i
-			break
+	return s.mutate(func(current *Store) (bool, error) {
+		idx := -1
+		for i, k := range current.keys {
+			if k.ID == id {
+				idx = i
+				break
+			}
 		}
-	}
-	if idx < 0 {
-		return ErrNotFound
-	}
-	s.keys = append(s.keys[:idx], s.keys[idx+1:]...)
-	s.dirtyKeys = true
-	return s.persistLocked()
+		if idx < 0 {
+			return false, ErrNotFound
+		}
+		current.keys = append(current.keys[:idx], current.keys[idx+1:]...)
+		current.dirtyKeys = true
+		return true, nil
+	})
 }
 
 // LookupKey 按完整密钥查记录；不存在返回 ErrNotFound。
@@ -443,6 +569,10 @@ func (s *Store) LookupKey(key string) (Key, error) {
 	defer s.mu.RUnlock()
 	for _, k := range s.keys {
 		if k.Key == key {
+			if k.Group != "" && !s.hasGroupLocked(k.Group) {
+				return Key{}, ErrNotFound
+			}
+			k.Providers = append([]string(nil), k.Providers...)
 			return k, nil
 		}
 	}

@@ -5,6 +5,7 @@
 package reqproxy
 
 import (
+	"sort"
 	"sync"
 	"time"
 )
@@ -28,8 +29,26 @@ type jobTracker struct {
 
 var tracker = &jobTracker{jobs: map[string]*Job{}}
 
-// StartJob 登记开始。返回任务 ID。
+// StartJob starts an unrestricted job. Single-flight callers use TryStartJob.
 func StartJob(kind, label string) string {
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	return tracker.startLocked(kind, label)
+}
+
+// TryStartJob admits one job per kind atomically. Busy returns the existing ID.
+func TryStartJob(kind, label string) (string, bool) {
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	for _, j := range tracker.jobs {
+		if j.Kind == kind && j.State == "running" {
+			return j.ID, false
+		}
+	}
+	return tracker.startLocked(kind, label), true
+}
+
+func (t *jobTracker) startLocked(kind, label string) string {
 	j := &Job{
 		ID:        newID("job"),
 		Kind:      kind,
@@ -37,19 +56,28 @@ func StartJob(kind, label string) string {
 		State:     "running",
 		StartedAt: time.Now(),
 	}
-	tracker.mu.Lock()
-	tracker.jobs[j.ID] = j
-	// 清理：保留最近 100 条
-	if len(tracker.jobs) > 100 {
-		for id := range tracker.jobs {
-			delete(tracker.jobs, id)
-			if len(tracker.jobs) <= 100 {
-				break
-			}
+	t.jobs[j.ID] = j
+	t.pruneLocked()
+	return j.ID
+}
+
+// Active IDs remain pollable until completion; only terminal history is bounded.
+func (t *jobTracker) pruneLocked() {
+	var completed []*Job
+	for _, j := range t.jobs {
+		if j.State != "running" {
+			completed = append(completed, j)
 		}
 	}
-	tracker.mu.Unlock()
-	return j.ID
+	sort.Slice(completed, func(i, j int) bool {
+		if completed[i].EndedAt.Equal(completed[j].EndedAt) {
+			return completed[i].ID > completed[j].ID
+		}
+		return completed[i].EndedAt.After(completed[j].EndedAt)
+	})
+	for i := 100; i < len(completed); i++ {
+		delete(t.jobs, completed[i].ID)
+	}
 }
 
 // FinishJob 结束任务（note 为结果摘要；errText 非空 = error 态）。
@@ -61,13 +89,14 @@ func FinishJob(id, note, errText string) {
 		return
 	}
 	j.EndedAt = time.Now()
-	j.Note = note
+	j.Note = RedactDiagnostic(note)
 	if errText != "" {
 		j.State = "error"
-		j.Note = errText
+		j.Note = RedactDiagnostic(errText)
 	} else {
 		j.State = "done"
 	}
+	tracker.pruneLocked()
 }
 
 // RunningJob 按 kind 找正在跑的任务（前端刷新后恢复动画用）。
@@ -94,6 +123,9 @@ func RecentJobs(n int) []Job {
 	}
 	// 新的在前
 	sortJobsByStartDesc(out)
+	if n < 0 {
+		n = 0
+	}
 	if len(out) > n {
 		out = out[:n]
 	}

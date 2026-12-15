@@ -19,13 +19,19 @@ import (
 
 // Config 顶层配置。
 type Config struct {
-	GrowthConcurrency int    `json:"growth_concurrency"`
-	Listen            string `json:"listen"`            // ":7863"
-	APIKey            string `json:"api_key"`           // 空 = 不鉴权
-	FrontendPassword  string `json:"frontend_password"` // 前端控制台密码；空 = 不启用
-	AuthDir           string `json:"auth_dir"`          // ./auths
-	StateFile         string `json:"state_file"`        // ./data/state.json
-	Region            string `json:"region"`            // "cn" / "global" / "all"
+	// Remember which version values came from this binary's defaults. The
+	// overlap protocol projects only those defaults to its original schema;
+	// explicit file/environment overrides must still fence incompatible nodes.
+	overlapImplicitVersions map[string]string
+	Raccoon                 *RaccoonConfig  `json:"raccoon,omitempty"`
+	CodeArts                *CodeArtsConfig `json:"codearts,omitempty"`
+	GrowthConcurrency       int             `json:"growth_concurrency"`
+	Listen                  string          `json:"listen"`            // ":7863"
+	APIKey                  string          `json:"api_key"`           // 空 = 不鉴权
+	FrontendPassword        string          `json:"frontend_password"` // 前端控制台密码；空 = 不启用
+	AuthDir                 string          `json:"auth_dir"`          // ./auths
+	StateFile               string          `json:"state_file"`        // ./data/state.json
+	Region                  string          `json:"region"`            // "cn" / "global" / "all"
 	// FrontendDir 静态控制台资源目录，默认 "frontend"（相对进程工作目录）。
 	// 只有 index.html 与 assets/index-<hash>.{js,css} 会被放行。
 	FrontendDir string `json:"frontend_dir"`
@@ -87,6 +93,11 @@ type Config struct {
 		// Restart required. Both options retain an explicit legacy opt-out.
 		TLSFingerprint          bool `json:"tls_fingerprint"`
 		SharedConversationTrace bool `json:"shared_conversation_trace"`
+		ConnPoolPerCredential   bool `json:"conn_pool_per_credential"`
+		ConnPoolMaxIdentities   int  `json:"conn_pool_max_identities"`
+		ConnPoolIdleSeconds     int  `json:"conn_pool_idle_seconds"`
+		// Zero disables the cross-account hold, not restriction classification.
+		RestrictionHoldSeconds int `json:"restriction_hold_seconds"`
 		// TimeoutSeconds 非流式请求的**整请求**上限（含读完响应体），默认 120。
 		// 它同时约束控制面 JSON 调用（刷新 token、对账、签到等）。
 		TimeoutSeconds int `json:"timeout_seconds"`
@@ -307,7 +318,16 @@ func Default() *Config {
 	c.Upstream.TimeoutSeconds = 120
 	c.Upstream.TLSFingerprint = true
 	c.Upstream.ClientSettings = upstream.DefaultClientSettings()
+	c.overlapImplicitVersions = map[string]string{
+		"client_version_cn":     c.Upstream.ClientVersionCN,
+		"client_version_global": c.Upstream.ClientVersionGlobal,
+		"cli_version":           c.Upstream.CLIVersion,
+	}
 	c.Upstream.SharedConversationTrace = true
+	c.Upstream.ConnPoolPerCredential = true
+	c.Upstream.ConnPoolMaxIdentities = 512
+	c.Upstream.ConnPoolIdleSeconds = 300
+	c.Upstream.RestrictionHoldSeconds = 1800
 	// 流式默认不限总时长，只守空闲窗口。这正是本次改造的目的：长回答不再被一个
 	// 整请求超时掐断，而上游卡住时仍会在 StreamIdleSeconds 内失败。
 	c.Upstream.StreamTimeoutSeconds = 0
@@ -364,6 +384,15 @@ func Load(path string) (*Config, error) {
 		}
 		if err := json.Unmarshal(raw, c); err != nil {
 			return nil, fmt.Errorf("parse config: %w", err)
+		}
+		var versionProbe struct {
+			Upstream map[string]json.RawMessage `json:"upstream"`
+		}
+		if err := json.Unmarshal(raw, &versionProbe); err != nil {
+			return nil, fmt.Errorf("parse upstream: %w", err)
+		}
+		for key := range versionProbe.Upstream {
+			delete(c.overlapImplicitVersions, key)
 		}
 		// 兼容旧键名；升级后其数值统一按十进制 MB 使用，新键优先。
 		var bodyLimit struct {
@@ -483,9 +512,37 @@ func applyEnv(c *Config) {
 		"WB2A_CLIENT_VERSION_GLOBAL":  &c.Upstream.ClientVersionGlobal,
 		"WB2A_CLI_VERSION":            &c.Upstream.CLIVersion,
 		"WB2A_REFRESH_IDENTITY_CHECK": &c.Upstream.RefreshIdentityCheck,
+		"WB2A_DEVICE_TOKEN_DIRECTORY": &c.Upstream.DeviceTokenDirectory,
 	} {
 		if v := os.Getenv(name); v != "" {
 			*target = v
+			for key, env := range map[string]string{
+				"client_version_cn":     "WB2A_CLIENT_VERSION_CN",
+				"client_version_global": "WB2A_CLIENT_VERSION_GLOBAL",
+				"cli_version":           "WB2A_CLI_VERSION",
+			} {
+				if name == env {
+					delete(c.overlapImplicitVersions, key)
+				}
+			}
+		}
+	}
+	if v := os.Getenv("WB2A_CONN_POOL_PER_CREDENTIAL"); v != "" {
+		if enabled, err := strconv.ParseBool(v); err == nil {
+			c.Upstream.ConnPoolPerCredential = enabled
+		}
+	}
+	for name, target := range map[string]*int{
+		"WB2A_CONN_POOL_MAX_IDENTITIES": &c.Upstream.ConnPoolMaxIdentities,
+		"WB2A_CONN_POOL_IDLE_SECONDS":   &c.Upstream.ConnPoolIdleSeconds,
+		"WB2A_RESTRICTION_HOLD_SECONDS": &c.Upstream.RestrictionHoldSeconds,
+	} {
+		if v := os.Getenv(name); v != "" {
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				n = -1
+			}
+			*target = n
 		}
 	}
 	if v := os.Getenv("WB2A_MODEL_OPTIMIZATION"); v != "" {
@@ -584,6 +641,31 @@ func applyEnv(c *Config) {
 }
 
 func (c *Config) normalize() error {
+	if c.Upstream.ConnPoolMaxIdentities == 0 {
+		c.Upstream.ConnPoolMaxIdentities = 512
+	}
+	if c.Upstream.ConnPoolIdleSeconds == 0 {
+		c.Upstream.ConnPoolIdleSeconds = 300
+	}
+	if c.Upstream.ConnPoolMaxIdentities < 1 || c.Upstream.ConnPoolMaxIdentities > 32768 {
+		return fmt.Errorf("upstream.conn_pool_max_identities must be between 1 and 32768")
+	}
+	if c.Upstream.ConnPoolIdleSeconds < 1 || c.Upstream.ConnPoolIdleSeconds > 86400 {
+		return fmt.Errorf("upstream.conn_pool_idle_seconds must be between 1 and 86400")
+	}
+	if c.Upstream.RestrictionHoldSeconds < 0 || c.Upstream.RestrictionHoldSeconds > 86400 {
+		return fmt.Errorf("upstream.restriction_hold_seconds must be between 0 and 86400")
+	}
+	if c.Raccoon != nil {
+		if err := c.Raccoon.validate(); err != nil {
+			return err
+		}
+	}
+	if c.CodeArts != nil {
+		if err := c.CodeArts.validate(); err != nil {
+			return err
+		}
+	}
 	if err := c.Upstream.ClientSettings.Validate(); err != nil {
 		return err
 	}

@@ -1,7 +1,7 @@
-// reqproxy 接入：Client 的 DialProxy 钩子 + 按端口缓存 Transport。
+// reqproxy 接入：Client 的 DialProxy 钩子 + 按账号隔离 Transport。
 //
 // 设计文档 3.6：账号级统一路由——绑定账号的一切上游流量走它的槽位端口。
-// DialProxy == nil（模块关闭）时行为与现状逐字节一致（零回归）。
+// DialProxy == nil（模块关闭）时保留原有出口，连接池仍按账号隔离。
 package upstream
 
 import (
@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"sync"
+	"time"
 
 	"workbuddy2api/internal/auth"
 )
@@ -26,10 +27,12 @@ var ErrNoProxyNode = errors.New("无可用代理节点")
 // 返回 (nil, nil) = 直连（模块关闭/空池降级）；err = 无可用节点（不回退直连）。
 type DialProxyFunc func(uid, region string) (*url.URL, error)
 
-// transportCache 按代理地址缓存 Transport（连接池不串）。
+// transportCache is retained for callers of transportFor. Account requests use
+// Client.connectionPools instead: a proxy URL alone is not an account identity.
 type transportCache struct {
 	mu    sync.Mutex
 	cache map[string]*http.Transport
+	used  map[string]time.Time
 }
 
 var proxyTransports = &transportCache{cache: map[string]*http.Transport{}}
@@ -40,16 +43,58 @@ func (t *transportCache) transportFor(proxy *url.URL) *http.Transport {
 		return nil
 	}
 	key := proxy.String()
+	now := time.Now()
 	t.mu.Lock()
-	defer t.mu.Unlock()
+	if t.cache == nil {
+		t.cache = map[string]*http.Transport{}
+	}
+	if t.used == nil {
+		t.used = map[string]time.Time{}
+	}
+	var retired []*http.Transport
+	for k, used := range t.used {
+		if t.cache[k] == nil {
+			delete(t.used, k)
+			continue
+		}
+		if now.Sub(used) >= defaultConnectionPoolIdle {
+			retired = append(retired, t.cache[k])
+			delete(t.cache, k)
+			delete(t.used, k)
+		}
+	}
+	for k := range t.cache {
+		if _, exists := t.used[k]; !exists {
+			t.used[k] = now
+		}
+	}
 	if tr, ok := t.cache[key]; ok {
+		t.used[key] = now
+		t.mu.Unlock()
+		for _, old := range retired {
+			old.CloseIdleConnections()
+		}
 		return tr
 	}
-	base := http.DefaultTransport.(*http.Transport).Clone()
-	base.MaxIdleConns = 512
-	base.MaxIdleConnsPerHost = 256
-	base.Proxy = http.ProxyURL(proxy)
+	if len(t.cache) >= defaultConnectionPoolLimit {
+		var oldestKey string
+		var oldest time.Time
+		for k, used := range t.used {
+			if oldestKey == "" || used.Before(oldest) {
+				oldestKey, oldest = k, used
+			}
+		}
+		retired = append(retired, t.cache[oldestKey])
+		delete(t.cache, oldestKey)
+		delete(t.used, oldestKey)
+	}
+	base := cloneAccountTransport(http.DefaultTransport.(*http.Transport), proxy, true, defaultConnectionPoolIdle)
 	t.cache[key] = base
+	t.used[key] = now
+	t.mu.Unlock()
+	for _, old := range retired {
+		old.CloseIdleConnections()
+	}
 	return base
 }
 
@@ -63,11 +108,12 @@ func authOptOf(a *auth.Auth) *authOpt {
 	if a == nil {
 		return nil
 	}
-	return &authOpt{uid: a.UID, region: a.Region()}
+	s := a.Snapshot()
+	return &authOpt{uid: s.UID, region: authFromCredentials(s).Region()}
 }
 
-// proxyClientFor 返回该账号应使用的 http.Client（直连时为 c.HTTP 原样）。
-// 走代理时基于 c.HTTP 复制并替换 Transport——保留 Timeout 等策略。
+// proxyClientFor 返回该账号应使用的 http.Client 配置快照。
+// 走代理时仅替换 Transport，保留 Timeout 等策略和连接池复用。
 func (c *Client) proxyClientFor(a *auth.Auth) (*http.Client, error) {
 	return c.proxyClientForContext(context.Background(), a)
 }
@@ -80,23 +126,35 @@ func WithProxyObserver(ctx context.Context, observe func(*url.URL)) context.Cont
 	return context.WithValue(ctx, proxyObserverKey{}, observe)
 }
 
+// ObserveSelectedProxy lets an independent provider report its selected route
+// without borrowing a Tencent credential or transport.
+func ObserveSelectedProxy(ctx context.Context, proxy *url.URL) {
+	if observe, ok := ctx.Value(proxyObserverKey{}).(func(*url.URL)); ok && observe != nil {
+		observe(proxy)
+	}
+}
+
 func (c *Client) proxyClientForContext(ctx context.Context, a *auth.Auth) (*http.Client, error) {
 	if route := c.growthRouteFor(a); route != nil {
-		return route.client, route.check()
+		if err := route.check(); err != nil {
+			return nil, err
+		}
+		ObserveSelectedProxy(ctx, route.proxy)
+		return c.wireClient(route.client), nil
 	}
 	observe, _ := ctx.Value(proxyObserverKey{}).(func(*url.URL))
 	if c.DialProxy == nil {
 		if observe != nil {
 			observe(nil)
 		}
-		return c.protocolClient(c.HTTP), nil
+		return c.wireClient(c.accountClientFor(c.HTTP, a, nil)), nil
 	}
 	ao := authOptOf(a)
 	if ao == nil {
 		if observe != nil {
 			observe(nil)
 		}
-		return c.protocolClient(c.HTTP), nil
+		return c.wireClient(c.accountClientFor(c.HTTP, a, nil)), nil
 	}
 	proxy, err := c.DialProxy(ao.uid, ao.region)
 	if err != nil {
@@ -107,10 +165,5 @@ func (c *Client) proxyClientForContext(ctx context.Context, a *auth.Auth) (*http
 	if observe != nil {
 		observe(proxy)
 	}
-	if proxy == nil {
-		return c.protocolClient(c.HTTP), nil // 直连
-	}
-	cli := *c.HTTP
-	cli.Transport = proxyTransports.transportFor(proxy)
-	return c.protocolClient(&cli), nil
+	return c.wireClient(c.accountClientFor(c.HTTP, a, proxy)), nil
 }

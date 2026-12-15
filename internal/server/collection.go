@@ -67,6 +67,12 @@ func (h *Handler) collectionSubmit(w http.ResponseWriter, r *http.Request) {
 	if !decodeCollection(w, r, &req) {
 		return
 	}
+	for _, uid := range req.UIDs {
+		if strings.HasPrefix(uid, "raccoon/") && h.cfg.Raccoon == nil {
+			writeJSON(w, 503, map[string]string{"error": "raccoon_unavailable"})
+			return
+		}
+	}
 	req.Source = "manual"
 	j, err := h.cfg.Collection.Submit(req)
 	if err != nil {
@@ -154,7 +160,14 @@ func (h *Handler) collectionSnapshots(w http.ResponseWriter, r *http.Request) {
 	}
 	out := []collection.Snapshot{}
 	for _, uid := range uids {
-		if h.cfg.Pool.AuthByUID(uid) == nil {
+		if id, rc := strings.CutPrefix(uid, "raccoon/"); rc {
+			if h.cfg.Raccoon == nil {
+				continue
+			}
+			if _, e := h.cfg.Raccoon.Get(r.Context(), id); e != nil {
+				continue
+			}
+		} else if h.cfg.Pool == nil || h.cfg.Pool.AuthByUID(uid) == nil {
 			continue
 		}
 		for _, resource := range collection.Resources {

@@ -29,6 +29,7 @@ type GrowthRoutePlanFunc func(context.Context, string, string) ([]string, bool, 
 
 type growthRouteScope struct {
 	client      *http.Client
+	proxy       *url.URL
 	err         error
 	ctx         context.Context
 	cancel      context.CancelFunc
@@ -195,20 +196,26 @@ func (p *GrowthRoutePlan) acquireRoute() *GrowthRoute {
 	if scope.err == nil {
 		scope.err = scope.check()
 	}
-	base := c.HTTP
-	if base == nil {
-		base = http.DefaultClient
+	if proxy != nil {
+		frozenProxy := *proxy
+		proxy = &frozenProxy
+		scope.proxy = proxy
 	}
+	base := c.httpClientSnapshot(c.HTTP)
 	cli := *base
 	var transport *http.Transport
-	if proxy != nil {
-		if tr, ok := base.Transport.(*http.Transport); ok {
-			transport = tr.Clone()
-		} else {
-			transport = http.DefaultTransport.(*http.Transport).Clone()
+	baseTransport := base.Transport
+	if baseTransport == nil {
+		baseTransport = http.DefaultTransport
+	}
+	if tr, ok := baseTransport.(*http.Transport); ok {
+		// A task keeps this private pool for its entire fixed route. Direct
+		// tasks must not share the global pool across accounts either. Do not
+		// call DialProxy again or replace the route acquired above.
+		if proxy != nil || c.connectionPools.isEnabled() {
+			transport = cloneAccountTransport(tr, proxy, proxy != nil, defaultConnectionPoolIdle)
+			cli.Transport = transport
 		}
-		transport.Proxy = http.ProxyURL(proxy)
-		cli.Transport = transport
 	}
 	pinned := c.protocolClient(&cli)
 	guarded := *pinned

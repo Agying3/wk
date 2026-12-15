@@ -44,7 +44,10 @@ type proxyGroupResolver struct {
 // nil = 不限制；非 nil = 限制到该集合（空集合 = 全部受限，选不到已分组
 // 节点）。
 func (r proxyGroupResolver) AllowedProxyGroups(uid string) map[string]bool {
-	gs := r.h.cfg.Groups.RegisteredGroups(uid)
+	return r.forGroups(r.h.cfg.Groups.RegisteredGroups(uid))
+}
+
+func (r proxyGroupResolver) forGroups(gs []string) map[string]bool {
 	if len(gs) == 0 {
 		return nil // 未登记：不受限（与 keys.json 选号只看归属表一致）
 	}

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"net/http"
 	"net/url"
 	"strings"
@@ -89,6 +90,14 @@ func (h *Handler) accountDetails(w http.ResponseWriter, r *http.Request) {
 	}
 	if a == nil {
 		writeJSON(w, 404, map[string]string{"error": "账号不存在"})
+		return
+	}
+	if err := h.ensureUnambiguousAccountID(r.Context(), uid); err != nil {
+		if errors.Is(err, errAmbiguousAccountID) {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "ambiguous_account_id"})
+		} else {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "account_state_unavailable"})
+		}
 		return
 	}
 	c := a.Snapshot()

@@ -99,6 +99,9 @@ var sessionDeadMarkers = []string{"Offline user session not found", "12153"}
 
 // Classify 按 HTTP 状态码 + body 判定错误类别。
 func Classify(status int, body string) ErrKind {
+	if kind, ok := ClassifyAccountRestriction(status, body); ok {
+		return kind
+	}
 	lower := strings.ToLower(body)
 	if status == http.StatusBadRequest || status == http.StatusUnauthorized || status == http.StatusForbidden {
 		if strings.Contains(lower, "invalid_grant: user disabled") ||
@@ -227,6 +230,8 @@ type apiEnvelope struct {
 
 // Client 上游 HTTP 客户端。Base 字段可覆盖便于测试。
 type Client struct {
+	// Configure HTTP before serving. Runtime timeout updates must use
+	// SetRequestTimeout; request paths use independent configuration snapshots.
 	HTTP *http.Client
 	ClientSettings
 	EndpointProfile string
@@ -239,6 +244,7 @@ type Client struct {
 	TLSFingerprint          bool
 	SharedConversationTrace bool
 	fingerprintTransports   sync.Map // *http.Transport -> http.RoundTripper
+	connectionPools         connectionPoolCache
 	// RewriteSystem is installed before serving requests. Its implementation
 	// takes concurrent rule snapshots and only edits system/developer text.
 	RewriteSystem func(map[string]any) error
@@ -391,12 +397,29 @@ func (c *Client) SetStreamPolicy(p StreamPolicy) {
 }
 
 // SetRequestTimeout 运行时更新非流式整请求上限（WebUI 上游超时设置用）。
-// http.Client.Timeout 文档未承诺并发读写安全，这里经 flagsMu 串行化写；
-// 读侧（RequestPolicy）拿的是瞬时值，撕裂窗口内最多旧值多生效一个请求。
+// Request paths snapshot the client under the same lock; in-flight requests
+// retain their original timeout without holding a lock during network I/O.
 func (c *Client) SetRequestTimeout(d time.Duration) {
 	c.flagsMu.Lock()
 	defer c.flagsMu.Unlock()
 	c.HTTP.Timeout = d
+}
+
+// httpClientSnapshot copies only public configuration, retaining the transport
+// connection pool, cookie jar and redirect policy. Never issue requests through
+// the mutable c.HTTP itself. Other client configuration is startup-only.
+func (c *Client) httpClientSnapshot(base *http.Client) *http.Client {
+	c.flagsMu.Lock()
+	defer c.flagsMu.Unlock()
+	if base == nil {
+		base = http.DefaultClient
+	}
+	return &http.Client{
+		Transport:     base.Transport,
+		CheckRedirect: base.CheckRedirect,
+		Jar:           base.Jar,
+		Timeout:       base.Timeout,
+	}
 }
 
 // streamPolicySnapshot 返回当前流式策略的并发安全快照。

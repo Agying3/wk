@@ -111,7 +111,10 @@ func accountTransferCipher(password string, salt []byte) (cipher.AEAD, error) {
 	return cipher.NewGCM(block)
 }
 func sealAccounts(doc accountTransferDocument, password string) (accountTransferBundle, error) {
-	b := accountTransferBundle{Format: accountTransferFormat, Version: 1, Salt: make([]byte, 16), Nonce: make([]byte, 12)}
+	return sealTransfer(doc, password, accountTransferFormat)
+}
+func sealTransfer(doc any, password, format string) (accountTransferBundle, error) {
+	b := accountTransferBundle{Format: format, Version: 1, Salt: make([]byte, 16), Nonce: make([]byte, 12)}
 	if _, err := rand.Read(b.Salt); err != nil {
 		return b, err
 	}
@@ -129,26 +132,32 @@ func sealAccounts(doc accountTransferDocument, password string) (accountTransfer
 	if err != nil {
 		return b, err
 	}
-	b.Ciphertext = aead.Seal(nil, b.Nonce, raw, []byte(accountTransferFormat+"/v1"))
+	b.Ciphertext = aead.Seal(nil, b.Nonce, raw, []byte(format+"/v1"))
 	return b, nil
 }
 func openAccounts(b accountTransferBundle, password string) (accountTransferDocument, error) {
 	var doc accountTransferDocument
-	if !transferPasswordOK(password) || b.Format != accountTransferFormat || b.Version != 1 || len(b.Salt) != 16 || len(b.Nonce) != 12 || len(b.Ciphertext) < 16 || len(b.Ciphertext) > accountTransferPlainBytes+16 {
-		return doc, errors.New("迁移文件格式或密码无效")
+	if err := openTransfer(b, password, accountTransferFormat, &doc); err != nil {
+		return doc, err
+	}
+	return doc, validateTransferDocument(doc)
+}
+func openTransfer(b accountTransferBundle, password, format string, dst any) error {
+	if !transferPasswordOK(password) || b.Format != format || b.Version != 1 || len(b.Salt) != 16 || len(b.Nonce) != 12 || len(b.Ciphertext) < 16 || len(b.Ciphertext) > accountTransferPlainBytes+16 {
+		return errors.New("迁移文件格式或密码无效")
 	}
 	aead, err := accountTransferCipher(password, b.Salt)
 	if err != nil {
-		return doc, errors.New("无法读取迁移文件")
+		return errors.New("无法读取迁移文件")
 	}
-	raw, err := aead.Open(nil, b.Nonce, b.Ciphertext, []byte(accountTransferFormat+"/v1"))
+	raw, err := aead.Open(nil, b.Nonce, b.Ciphertext, []byte(format+"/v1"))
 	if err != nil {
-		return doc, errors.New("密码错误或迁移文件已损坏")
+		return errors.New("密码错误或迁移文件已损坏")
 	}
-	if json.Unmarshal(raw, &doc) != nil {
-		return doc, errors.New("迁移文件内容无效")
+	if json.Unmarshal(raw, dst) != nil {
+		return errors.New("迁移文件内容无效")
 	}
-	return doc, validateTransferDocument(doc)
+	return nil
 }
 
 // Both export and import use the same limits. Group memberships are bounded by
@@ -191,12 +200,21 @@ func openAccountImport(req accountImportRequest) (accountTransferDocument, error
 	var obj map[string]json.RawMessage
 	var token, account map[string]json.RawMessage
 	if len(req.Credential) > accountCredentialBytes || json.Unmarshal(req.Credential, &obj) != nil ||
-		json.Unmarshal(obj["auth"], &token) != nil || len(token) == 0 ||
-		json.Unmarshal(obj["account"], &account) != nil || len(account) == 0 {
-		return accountTransferDocument{}, errors.New("账号文件须为 auth + account JSON，且不超过 64 KiB")
+		!validImportCredentialShape(obj, &token, &account) {
+		return accountTransferDocument{}, errors.New("账号文件须为有效的嵌套或扁平凭据 JSON，且不超过 64 KiB")
 	}
 	doc := accountTransferDocument{Accounts: []transferredAccount{{Credential: req.Credential, Groups: []string{"default"}}}}
 	return doc, validateTransferDocument(doc)
+}
+
+func validImportCredentialShape(obj map[string]json.RawMessage, token, account *map[string]json.RawMessage) bool {
+	if _, nested := obj["auth"]; nested {
+		return json.Unmarshal(obj["auth"], token) == nil && len(*token) > 0 &&
+			json.Unmarshal(obj["account"], account) == nil && len(*account) > 0
+	}
+	var accessToken, uid string
+	return json.Unmarshal(obj["accessToken"], &accessToken) == nil && strings.TrimSpace(accessToken) != "" &&
+		json.Unmarshal(obj["uid"], &uid) == nil && strings.TrimSpace(uid) != ""
 }
 func (h *Handler) beginAccountTransfer(w http.ResponseWriter) bool {
 	w.Header().Set("Cache-Control", "no-store")
@@ -238,6 +256,15 @@ func (h *Handler) exportAccounts(w http.ResponseWriter, r *http.Request) {
 	doc := accountTransferDocument{CreatedAt: time.Now().UTC()}
 	h.accountAdminMu.Lock()
 	for _, uid := range uids {
+		if err := h.ensureUnambiguousAccountID(r.Context(), uid); err != nil {
+			h.accountAdminMu.Unlock()
+			if errors.Is(err, errAmbiguousAccountID) {
+				transferError(w, 409, "ambiguous_account_id")
+			} else {
+				transferError(w, 503, "account_state_unavailable")
+			}
+			return
+		}
 		a := h.cfg.Pool.AuthByUID(uid)
 		st, ok := h.cfg.Pool.Status(uid)
 		if a == nil || !ok {
@@ -342,6 +369,13 @@ func (h *Handler) handleAccountImport(w http.ResponseWriter, r *http.Request, pr
 		items[a.UID] = item
 		row := accountImportRow{UID: a.UID, Nickname: a.Nickname, Region: a.Region(), Exists: h.importAccountExists(a.UID), SourceDisabled: item.Disabled, DeviceAction: "preserve", DevicePlatform: a.DeviceProfile.Platform}
 		row.Groups, row.Issue = h.resolveImportGroups(a, item.Groups, req)
+		if err := h.ensureWorkBuddyImportID(r.Context(), a.UID); err != nil {
+			if errors.Is(err, errAmbiguousAccountID) {
+				row.Issue = "ambiguous_account_id"
+			} else {
+				row.Issue = "account_state_unavailable"
+			}
+		}
 		if a.DeviceProfile.Version == 0 {
 			row.DeviceAction, row.DevicePlatform = "generate_mac", "macos"
 		}
@@ -397,6 +431,17 @@ func (h *Handler) handleAccountImport(w http.ResponseWriter, r *http.Request, pr
 	for _, uid := range uids {
 		if stop || r.Context().Err() != nil {
 			results = append(results, map[string]any{"uid": uid, "ok": false, "detail": "导入已中止，此账号未处理，请重新预览"})
+			continue
+		}
+		if err := h.ensureWorkBuddyImportID(r.Context(), uid); err != nil {
+			code := "account_state_unavailable"
+			if errors.Is(err, errAmbiguousAccountID) {
+				code = "ambiguous_account_id"
+			}
+			results = append(results, map[string]any{"uid": uid, "ok": false, "detail": code, "code": code})
+			if code != "ambiguous_account_id" {
+				stop = true
+			}
 			continue
 		}
 		exists := h.importAccountExists(uid)

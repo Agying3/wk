@@ -83,11 +83,11 @@ func NewKernelAt(listenIP string) (*Kernel, error) {
 	}
 	inst, err := core.New(cfg)
 	if err != nil {
-		return nil, fmt.Errorf("创建 Xray 实例: %w", err)
+		return nil, kernelFailure("instance.create", "failed")
 	}
 	if err := inst.Start(); err != nil {
 		inst.Close()
-		return nil, fmt.Errorf("启动 Xray 实例: %w", err)
+		return nil, kernelFailure("instance.start", "failed")
 	}
 	return &Kernel{
 		listenIP:  listenIP,
@@ -105,7 +105,9 @@ func (k *Kernel) Close() error {
 	if k.inst != nil {
 		err := k.inst.Close()
 		k.inst = nil
-		return err
+		if err != nil {
+			return kernelFailure("instance.close", "failed")
+		}
 	}
 	return nil
 }
@@ -134,14 +136,14 @@ func (k *Kernel) AddSlot(slotID string, port int, node NodeSpec) error {
 	}`, slotID, k.listenIP, port)
 	var ic conf.InboundDetourConfig
 	if err := json.Unmarshal([]byte(inJSON), &ic); err != nil {
-		return fmt.Errorf("inbound 配置构造: %w", err)
+		return kernelFailure("inbound.decode", "invalid_config")
 	}
 	ih, err := ic.Build()
 	if err != nil {
-		return fmt.Errorf("inbound Build: %w", err)
+		return kernelFailure("inbound.build", "invalid_config")
 	}
 	if err := core.AddInboundHandler(k.inst, ih); err != nil {
-		return fmt.Errorf("AddInbound(%s):%d: %w", slotID, port, err)
+		return kernelFailure("inbound.install", "failed")
 	}
 
 	// 路由规则：inboundTag=slot_id → outboundTag=slot_id
@@ -151,7 +153,7 @@ func (k *Kernel) AddSlot(slotID string, port int, node NodeSpec) error {
 	routedCfg, err := rc.Build()
 	if err != nil {
 		k.removeInboundLocked(slotID)
-		return fmt.Errorf("路由规则 Build: %w", err)
+		return kernelFailure("route.build", "invalid_config")
 	}
 	rm, ok := k.inst.GetFeature(routing.RouterType()).(routing.Router)
 	if !ok {
@@ -160,7 +162,7 @@ func (k *Kernel) AddSlot(slotID string, port int, node NodeSpec) error {
 	}
 	if err := rm.AddRule(serial.ToTypedMessage(routedCfg), true); err != nil {
 		k.removeInboundLocked(slotID)
-		return fmt.Errorf("AddRule(%s): %w", slotID, err)
+		return kernelFailure("route.install", "failed")
 	}
 	k.rules[slotID] = true
 
@@ -243,14 +245,14 @@ func (k *Kernel) addOutboundLocked(tag string, node NodeSpec) error {
 	}
 	var oc conf.OutboundDetourConfig
 	if err := json.Unmarshal(ocJSON, &oc); err != nil {
-		return fmt.Errorf("outbound 配置构造(%s): %w", tag, err)
+		return kernelFailure("outbound.decode", "invalid_config")
 	}
 	oh, err := oc.Build()
 	if err != nil {
-		return fmt.Errorf("outbound Build(%s): %w", tag, err)
+		return kernelFailure("outbound.build", "invalid_config")
 	}
 	if err := core.AddOutboundHandler(k.inst, oh); err != nil {
-		return fmt.Errorf("AddOutbound(%s): %w", tag, err)
+		return kernelFailure("outbound.install", "failed")
 	}
 	k.outbounds[tag] = true
 	return nil
@@ -262,7 +264,7 @@ func (k *Kernel) removeOutboundLocked(tag string) error {
 	}
 	if om, ok := k.inst.GetFeature(outbound.ManagerType()).(outbound.Manager); ok {
 		if err := om.RemoveHandler(k.ctx, tag); err != nil {
-			return fmt.Errorf("RemoveOutbound(%s): %w", tag, err)
+			return kernelFailure("outbound.remove", "failed")
 		}
 	}
 	delete(k.outbounds, tag)
@@ -277,7 +279,7 @@ func buildOutboundJSON(tag string, n NodeSpec) ([]byte, error) {
 	m := map[string]any{"tag": tag, "protocol": n.Protocol}
 	settings, stream, err := outboundParts(n)
 	if err != nil {
-		return nil, err
+		return nil, kernelFailure("outbound.spec", "invalid_config")
 	}
 	if settings != nil {
 		m["settings"] = settings
@@ -285,7 +287,11 @@ func buildOutboundJSON(tag string, n NodeSpec) ([]byte, error) {
 	if stream != nil {
 		m["streamSettings"] = stream
 	}
-	return json.Marshal(m)
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return nil, kernelFailure("outbound.encode", "invalid_config")
+	}
+	return raw, nil
 }
 
 // outboundParts 生成 settings 和 streamSettings 两个 JSON 片段。
@@ -353,7 +359,7 @@ func outboundParts(n NodeSpec) (settings, stream map[string]any, err error) {
 			"reserved":  []int{1, 2, 3},
 		}
 	default:
-		return nil, nil, fmt.Errorf("未知协议 %q", n.Protocol)
+		return nil, nil, kernelFailure("outbound.spec", "unsupported_protocol")
 	}
 
 	// 传输层

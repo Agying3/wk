@@ -75,6 +75,7 @@ type Manager struct {
 	scanDone chan struct{}
 
 	// 内核热替换期间的槽位出站保护
+	nodeUpdateMu sync.Mutex // orders each local node mutation and its kernel diff
 	kernMu       sync.Mutex
 	bgMu         sync.Mutex
 	background   bool
@@ -294,9 +295,10 @@ func (m *Manager) autoTTFBScanLoop() {
 // 抽成方法便于测试（不睡真实间隔）。返回更新后的游标与轮内计数。
 func (m *Manager) scanOneTick(rules Rules, cursor, acctIdx int, roundDone bool, roundOK, roundFail, roundSkip int) (int, int, bool, int, int, int) {
 	// 手动测速在跑：让路（共用账号池，叠加会打满额度）。不排队补测。
-	if m.ttfb.Running() {
+	if !m.ttfb.tryAcquire() {
 		return cursor, acctIdx, roundDone, roundOK, roundFail, roundSkip
 	}
+	defer m.ttfb.release()
 	// 取一批节点（按 ID 排序，游标推进；池变化时游标按 ID 重新对齐）。
 	nodes := m.pool.NodesSnapshot()
 	if len(nodes) == 0 {
@@ -327,7 +329,7 @@ func (m *Manager) scanOneTick(rules Rules, cursor, acctIdx int, roundDone bool, 
 	}
 	acctIdx = (acctIdx + len(batch)) % len(accounts)
 
-	results := m.ttfb.ProbeBatch(batch, picked, rules.TTFBModel, time.Duration(rules.TTFBTimeoutSeconds)*time.Second)
+	results := m.ttfb.probeBatch(context.Background(), batch, picked, rules.TTFBModel, time.Duration(rules.TTFBTimeoutSeconds)*time.Second)
 	for _, r := range results {
 		switch {
 		case r.Error == "":
@@ -550,7 +552,7 @@ func (m *Manager) RefreshSubscription(subID string) error {
 	if err != nil {
 		m.store.Update(func(st *State) {
 			for i := range st.Subscriptions {
-				if st.Subscriptions[i].ID == subID {
+				if st.Subscriptions[i].ID == subID && st.Subscriptions[i].URL == sub.URL {
 					st.Subscriptions[i].LastStatus = "error"
 					st.Subscriptions[i].LastError = err.Error()
 					st.Subscriptions[i].LastRefreshedAt = time.Now()
@@ -564,58 +566,10 @@ func (m *Manager) RefreshSubscription(subID string) error {
 		m.rebuildPool()
 		return err
 	}
-	// 打上订阅源标记 + 专属分组
-	groupID := ""
-	m.store.View(func(st *State) {
-		for i := range st.Subscriptions {
-			if st.Subscriptions[i].ID == subID {
-				groupID = st.Subscriptions[i].GroupID
-			}
-		}
-	})
-	for i := range res.Nodes {
-		res.Nodes[i].Source = subID
-		res.Nodes[i].ID = StableNodeID(subID, res.Nodes[i].Name)
-		res.Nodes[i].GroupID = groupID
+	diff, err := m.replaceSubscriptionNodes(subID, sub.URL, res)
+	if err != nil {
+		return err
 	}
-	// 合并：手动节点 + 该订阅节点 + 其他订阅节点（SetNodes 全量替换，先收集现有其他来源）
-	var all []NodeSpec
-	m.store.View(func(st *State) {
-		for _, mn := range st.ManualNodes {
-			spec, err := ParseLink(mn.Raw)
-			if err != nil || spec == nil {
-				continue
-			}
-			spec.ID = mn.ID
-			spec.Name = mn.Name
-			if mn.RegionTag != "" {
-				spec.Region = mn.RegionTag
-			}
-			spec.Source = "manual"
-			spec.GroupID = mn.GroupID
-			all = append(all, *spec)
-		}
-	})
-	for _, existing := range m.pool.NodesSnapshot() {
-		if existing.Source != subID {
-			all = append(all, existing.NodeSpec)
-		}
-	}
-	all = append(all, res.Nodes...)
-	diff := m.pool.SetNodes(all)
-	m.applyNodeDiff(diff)
-	m.store.Update(func(st *State) {
-		for i := range st.Subscriptions {
-			if st.Subscriptions[i].ID == subID {
-				st.Subscriptions[i].LastStatus = "ok"
-				st.Subscriptions[i].LastError = ""
-				st.Subscriptions[i].LastRefreshedAt = time.Now()
-				if res.Userinfo != nil {
-					st.Subscriptions[i].Userinfo = res.Userinfo
-				}
-			}
-		}
-	})
 	msg := fmt.Sprintf("订阅 %s 刷新: +%d -%d ~%d", sub.Name, len(diff.Added), len(diff.Removed), len(diff.Changed))
 	for _, w := range res.Warnings {
 		msg += "；" + w
@@ -739,7 +693,8 @@ func (m *Manager) TempPort(node NodeSpec, region string) (int, func(), error) {
 		}
 	}
 	// 临时通道：开一个专用槽位（用完删）
-	tag := "probe_" + node.ID
+	// Each lease owns its slot; another probe of this node cannot remove it.
+	tag := newID("probe")
 	if m.store.mu.shared != nil {
 		m.kernMu.Lock()
 		port, err := m.freeLocalPort()
@@ -752,7 +707,14 @@ func (m *Manager) TempPort(node NodeSpec, region string) (int, func(), error) {
 			return 0, nil, err
 		}
 		m.kernMu.Unlock()
-		return port, func() { _ = m.kernel.RemoveSlot(tag) }, nil
+		var once sync.Once
+		return port, func() {
+			once.Do(func() {
+				m.kernMu.Lock()
+				defer m.kernMu.Unlock()
+				_ = m.kernel.RemoveSlot(tag)
+			})
+		}, nil
 	}
 	port, err := m.pool.allocProbePort()
 	if err != nil {
@@ -762,9 +724,12 @@ func (m *Manager) TempPort(node NodeSpec, region string) (int, func(), error) {
 		m.pool.releaseProbePort(port)
 		return 0, nil, err
 	}
+	var once sync.Once
 	release := func() {
-		_ = m.kernel.RemoveSlot(tag)
-		m.pool.releaseProbePort(port)
+		once.Do(func() {
+			_ = m.kernel.RemoveSlot(tag)
+			m.pool.releaseProbePort(port)
+		})
 	}
 	return port, release, nil
 }
@@ -775,7 +740,7 @@ func (m *Manager) emit(kind, msg string) {
 	m.evMu.Lock()
 	defer m.evMu.Unlock()
 	m.evNext++
-	m.events = append(m.events, Event{ID: m.evNext, At: time.Now(), Kind: kind, Msg: msg})
+	m.events = append(m.events, Event{ID: m.evNext, At: time.Now(), Kind: kind, Msg: RedactDiagnostic(msg)})
 	if len(m.events) > 500 {
 		m.events = m.events[len(m.events)-500:]
 	}

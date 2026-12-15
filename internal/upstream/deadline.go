@@ -56,6 +56,12 @@ type timeoutBody struct {
 	closeOnce sync.Once
 }
 
+// WrapStreamBody exposes the vendor-neutral total/idle watchdog to additional
+// providers. It does not prepare payloads, select accounts, or add credentials.
+func WrapStreamBody(rc io.ReadCloser, total, idle time.Duration, onClose func()) io.ReadCloser {
+	return newTimeoutBody(rc, total, idle, onClose)
+}
+
 // newTimeoutBody 按需包装：total 与 idle 都不设时原样返回，不额外起 goroutine。
 func newTimeoutBody(rc io.ReadCloser, total, idle time.Duration, onClose func()) io.ReadCloser {
 	if rc == nil {

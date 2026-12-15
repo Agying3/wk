@@ -14,10 +14,10 @@ func TestClientHeaderProfiles(t *testing.T) {
 		t.Run(region, func(t *testing.T) {
 			c := &Client{ClientSettings: DefaultClientSettings()}
 			a := &auth.Auth{AccessToken: "at", RefreshToken: "rt", UID: "u", Domain: "copilot.tencent.com"}
-			version, chatUA, daemonUA := "5.9.3", "WorkBuddy/5.9.3 WorkBuddy/5.9.3 CLI/2.165.0", "WorkBuddy/5.9.3 WorkBuddy/5.9.3 CLI/2.165.0"
+			version, chatUA, daemonUA := "5.11.3", "WorkBuddy/5.11.3 WorkBuddy/5.11.3 CLI/2.176.0", "WorkBuddy/5.11.3 WorkBuddy/5.11.3 CLI/2.176.0"
 			if region == "global" {
 				a.Domain = "copilot.workbuddy.ai"
-				version, chatUA, daemonUA = "5.9.4", "WorkBuddy/5.9.4 workbuddy-ai/5.9.4 CLI/2.165.0", "workbuddy-ai/5.9.4 workbuddy-ai/5.9.4 CLI/2.165.0"
+				version, chatUA, daemonUA = "5.11.7", "WorkBuddy/5.11.7 workbuddy-ai/5.11.7 CLI/2.176.0", "workbuddy-ai/5.11.7 workbuddy-ai/5.11.7 CLI/2.176.0"
 			}
 			req, _ := http.NewRequest("POST", "https://example.test/v2/chat/completions", strings.NewReader("{}"))
 			req.Header.Set("Origin", "https://legacy.example")
@@ -81,17 +81,17 @@ func TestDesktopReportUsesRegionalVersion(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&events); err != nil {
 			t.Fatal(err)
 		}
-		if len(events) != 1 || events[0]["ideVersion"] != "5.9.4" || events[0]["extVersion"] != "5.9.4" {
+		if len(events) != 1 || events[0]["ideVersion"] != "5.11.7" || events[0]["extVersion"] != "5.11.7" {
 			t.Fatal("event versions diverged")
 		}
-		// 国际版号必须带国际版安装包的构建信息，不能沿用 5.5.6 或国内版的值。
-		if events[0]["commit"] != desktopCommitGlobal {
-			t.Fatalf("commit=%v", events[0]["commit"])
+		// New package build metadata is not verified; never reuse older values.
+		if _, ok := events[0]["commit"]; ok {
+			t.Fatal("new version borrowed an old commit")
 		}
-		if events[0]["releaseDate"] != float64(desktopReleaseDateGlobal) {
-			t.Fatalf("releaseDate=%v", events[0]["releaseDate"])
+		if _, ok := events[0]["releaseDate"]; ok {
+			t.Fatal("new version borrowed an old release date")
 		}
-		if r.Header.Get("User-Agent") != "workbuddy-ai/5.9.4 workbuddy-ai/5.9.4 CLI/2.165.0" || r.Header.Get("Content-Type") != "application/json;charset=UTF-8" || r.Header.Get("X-Enterprise-Id") != "e" || r.Header.Get("X-Tenant-Id") != "e" {
+		if r.Header.Get("User-Agent") != "workbuddy-ai/5.11.7 workbuddy-ai/5.11.7 CLI/2.176.0" || r.Header.Get("Content-Type") != "application/json;charset=UTF-8" || r.Header.Get("X-Enterprise-Id") != "e" || r.Header.Get("X-Tenant-Id") != "e" {
 			t.Fatal("incorrect report headers")
 		}
 		return jsonResp(200, `{"code":0,"data":{}}`), nil
@@ -123,6 +123,8 @@ func TestDesktopReportBuildInfoFollowsRegion(t *testing.T) {
 				return jsonResp(200, `{"code":0,"data":{}}`), nil
 			})
 			c.ClientSettings = DefaultClientSettings()
+			// These are the package versions owning the verified build metadata.
+			c.ClientVersionCN, c.ClientVersionGlobal = "5.9.3", "5.9.4"
 			if err := c.ReportDesktopEvent(&auth.Auth{UID: "u", AccessToken: "at", Domain: tc.domain}, DesktopEvent{"eventCode": "test"}); err != nil {
 				t.Fatal(err)
 			}

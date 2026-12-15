@@ -3,6 +3,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"log"
 	"sync"
 	"time"
@@ -23,7 +24,9 @@ type growthRunner struct {
 	inFlight     map[string]bool
 	running      bool
 	wake         chan struct{}
-	onChange     func([]string)  // called with mu held: snapshot and disk writes are ordered
+	onChange     func([]string) error // called with mu held: snapshot and disk writes are ordered
+	persistErr   error
+	markReadErr  error           // startup failure: never overwrite an unreadable recovery intent
 	gate         *lifecycle.Gate // nil uses the process gate; tests may isolate admission
 	closed       bool
 	dispatchDone chan struct{}
@@ -47,19 +50,26 @@ type accountJobType struct {
 	done       func(bool) // true if cancelled before execution
 }
 
+var errGrowthRunnerClosed = errors.New("成长任务执行队列已停止")
+
 func (g *growthRunner) enqueue(aj accountJobType) bool {
 	return g.enqueueBatch([]accountJobType{aj}, nil) == 1
 }
 
 // Admit the whole batch and set its total before any worker can observe it.
 func (g *growthRunner) enqueueBatch(jobs []accountJobType, admitted func(int)) int {
+	n, _ := g.enqueueBatchChecked(jobs, admitted)
+	return n
+}
+
+func (g *growthRunner) enqueueBatchChecked(jobs []accountJobType, admitted func(int)) (int, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.closed {
 		if admitted != nil {
 			admitted(0)
 		}
-		return 0
+		return 0, errGrowthRunnerClosed
 	}
 	if g.budget == nil {
 		g.budget = growthlimit.New(growthlimit.Default)
@@ -73,7 +83,9 @@ func (g *growthRunner) enqueueBatch(jobs []accountJobType, admitted func(int)) i
 	if g.wake == nil {
 		g.wake = make(chan struct{}, 1)
 	}
+	queueLen, allLen := len(g.queue), len(g.all)
 	n := 0
+	recoverable := false
 	for _, entry := range jobs {
 		if entry.uid == "" || g.inFlight[entry.uid] {
 			continue
@@ -94,12 +106,42 @@ func (g *growthRunner) enqueueBatch(jobs []accountJobType, admitted func(int)) i
 		g.inFlight[aj.uid] = true
 		g.queue = append(g.queue, aj)
 		g.all = append(g.all, aj)
+		recoverable = recoverable || aj.recoverable
 		n++
+	}
+	// No dispatcher can see this batch until its recovery intent is durable.
+	// On failure, roll back only this admission; existing active work continues.
+	if recoverable {
+		if err := g.syncLocked(); err != nil {
+			for _, aj := range g.queue[queueLen:] {
+				aj.stopCancel()
+				delete(g.inFlight, aj.uid)
+			}
+			g.queue, g.all = g.queue[:queueLen], g.all[:allLen]
+			if admitted != nil {
+				admitted(0)
+			}
+			return 0, err
+		}
+		// A manual retry can take over a UID whose delayed restore failed.
+		// Transfer that intent only after the same UID is durably in g.all.
+		transferred := map[string]bool{}
+		for _, aj := range g.queue[queueLen:] {
+			if aj.recoverable {
+				transferred[aj.uid] = true
+			}
+		}
+		remaining := g.restoring[:0]
+		for _, uid := range g.restoring {
+			if !transferred[uid] {
+				remaining = append(remaining, uid)
+			}
+		}
+		g.restoring = remaining
 	}
 	if admitted != nil {
 		admitted(n)
 	}
-	g.syncLocked()
 	if n > 0 && !g.running {
 		g.running = true
 		dispatched := make(chan struct{})
@@ -107,7 +149,7 @@ func (g *growthRunner) enqueueBatch(jobs []accountJobType, admitted func(int)) i
 		go func() { defer close(dispatched); g.drain() }()
 	}
 	g.signalLocked()
-	return n
+	return n, nil
 }
 
 func (g *growthRunner) signalLocked() {
@@ -326,7 +368,7 @@ func (g *growthRunner) pending() []string {
 	defer g.mu.Unlock()
 	return g.pendingLocked()
 }
-func (g *growthRunner) syncLocked() {
+func (g *growthRunner) syncLocked() error {
 	if g.onChange != nil {
 		pending := make([]string, 0, len(g.all))
 		seen := map[string]bool{}
@@ -342,8 +384,15 @@ func (g *growthRunner) syncLocked() {
 				pending = append(pending, aj.uid)
 			}
 		}
-		g.onChange(pending)
+		err := g.onChange(pending)
+		if err != nil && g.persistErr == nil {
+			// Do not expose filesystem paths or underlying OS errors to clients.
+			log.Printf("growth: 恢复标记持久化失败；新流水线将拒绝入队，重启可能重新检查旧队列")
+		}
+		g.persistErr = err
+		return err
 	}
+	return nil
 }
 
 func (h *Handler) initGrowthRunner() {
@@ -355,12 +404,14 @@ func (h *Handler) initGrowthRunner() {
 			g.budget = growthlimit.New(growthlimit.Default)
 		}
 	}
-	g.onChange = func(pending []string) {
-		if len(pending) == 0 {
-			h.clearGrowthJobMark()
-		} else {
-			h.writeGrowthJobMark(pending)
+	g.onChange = func(pending []string) error {
+		if g.markReadErr != nil {
+			return g.markReadErr
 		}
+		if len(pending) == 0 {
+			return h.clearGrowthJobMark()
+		}
+		return h.writeGrowthJobMark(pending)
 	}
 	g.mu.Unlock()
 }
@@ -461,7 +512,11 @@ func (h *Handler) growthSubmitAll(job *growthJob, accounts []*auth.Auth) int {
 		})
 		jobs = append(jobs, aj)
 	}
-	n := h.growthRunner.enqueueBatch(jobs, job.setTotal)
+	n, err := h.growthRunner.enqueueBatchChecked(jobs, job.setTotal)
+	if err != nil {
+		job.rejectAdmission(err)
+		return 0
+	}
 	if n == 0 {
 		job.finish("done", "全部账号已在执行队列中（与进行中的批跑重复）")
 	}
@@ -491,14 +546,32 @@ func (h *Handler) growthAccountAllClaimed(uid string) bool {
 
 func (h *Handler) growthSubmitAccount(job *growthJob, a *auth.Auth) bool {
 	h.initGrowthRunner()
-	return h.growthRunner.enqueue(h.growthAccountJob(context.Background(), job, a, func(frozen *auth.Auth) {
+	aj := h.growthAccountJob(context.Background(), job, a, func(frozen *auth.Auth) {
 		h.runGrowthAllWithJob(frozen, job)
-	}, nil))
+	}, nil)
+	n, err := h.growthRunner.enqueueBatchChecked([]accountJobType{aj}, nil)
+	if err != nil {
+		job.rejectAdmission(err)
+	} else if n == 0 {
+		job.finish("failed", "该账号已在执行队列中，请等本轮结束后再试")
+	}
+	return n == 1
 }
 
 func (h *Handler) growthSubmitTask(ctx context.Context, job *growthJob, a *auth.Auth, run func(*auth.Auth)) bool {
+	return h.growthSubmitTaskWithCompletion(ctx, job, a, run, nil)
+}
+
+// A synchronous action may publish its upstream result before route.Release
+// returns. Notify its HTTP waiter only after the runner has released that
+// action's resources and removed its UID from inFlight. Existing asynchronous
+// callers do not need this notification.
+func (h *Handler) growthSubmitTaskWithCompletion(ctx context.Context, job *growthJob, a *auth.Auth, run func(*auth.Auth), completed chan<- struct{}) bool {
 	h.initGrowthRunner()
 	return h.growthRunner.enqueue(h.growthAccountJob(ctx, job, a, run, func(cancelled bool) {
+		if completed != nil {
+			defer close(completed)
+		}
 		if cancelled {
 			job.finish("cancelled", ctx.Err().Error())
 		} else {
@@ -514,8 +587,26 @@ func (h *Handler) growthSubmitTask(ctx context.Context, job *growthJob, a *auth.
 
 // Snapshot and disk write share the runner mutex; a late writer cannot revive
 // a completed marker or omit another worker that is still active.
-func (h *Handler) syncGrowthMark() {
+func (h *Handler) syncGrowthMark() error {
 	h.growthRunner.mu.Lock()
 	defer h.growthRunner.mu.Unlock()
-	h.growthRunner.syncLocked()
+	return h.growthRunner.syncLocked()
+}
+
+func (h *Handler) growthRecoveryError() string {
+	message, _ := h.growthRecoveryStatus()
+	return message
+}
+
+func (h *Handler) growthRecoveryStatus() (string, string) {
+	h.growthRunner.mu.Lock()
+	defer h.growthRunner.mu.Unlock()
+	message := "恢复标记不可用；新流水线不会入队。已有任务的重启恢复清单可能过期，重启可能重新检查旧队列，请恢复存储后核对"
+	if h.growthRunner.markReadErr != nil {
+		return message, "growth_marker_read_failed"
+	}
+	if h.growthRunner.persistErr != nil {
+		return message, "growth_marker_write_failed"
+	}
+	return "", ""
 }

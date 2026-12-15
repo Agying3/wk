@@ -6,6 +6,7 @@ import {
   CheckCircleOutlined, KeyOutlined, SafetyOutlined, SendOutlined, ToolOutlined, UnlockOutlined,
 } from '@ant-design/icons';
 import { orderCaptchaOptions, runTencentCaptcha } from '../captcha';
+import CodeArtsAccounts from '../components/CodeArtsAccounts';
 
 const { Text, Paragraph } = Typography;
 
@@ -414,6 +415,7 @@ export default function AccountSettings({ api, refresh, region }) {
               : <Text type="secondary">填错验证码不会作废会话，可直接重填</Text>}
         </Space>
       </Card>
+      <CodeArtsAccounts api={api} refresh={refresh} />
     </Card>
   );
 }

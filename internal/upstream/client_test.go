@@ -36,10 +36,10 @@ func TestClassify(t *testing.T) {
 		{503, `all accounts unavailable (cooling/disabled): upstream soft_rate (http 429): {"code":6004,"msg":"将在 2026-09-11 17:58:44 UTC+8 重置"}`, ErrSoftRate},
 		{401, `Offline user session not found`, ErrSessionDead},
 		{401, `{"code":12153,"msg":"Offline user session not found"}`, ErrSessionDead},
-		// 11140 账号级风控：线上实测形态（顶层 code + request illegal）。
-		// 此前误归 ErrClient（只换号不罚），被标记的号永远显示健康。
-		{403, `{"code":11140,"msg":"request illegal","requestId":"35e3ff4d-2c18-4fb3-b248-dcf42181f404","displayMsg":{"en":"The content did not pass the safety review. Please adjust and retry.","zh":"内容未通过安全审核，请调整后重试。"}}`, ErrRiskFlag},
-		{403, `{"error":{"data":{"code":11140,"msg":"request illegal"}}}`, ErrRiskFlag},
+		// Explicit 11140 authorization restrictions stop before another account
+		// receives the same request, including nested provider envelopes.
+		{403, `{"code":11140,"msg":"request illegal","requestId":"35e3ff4d-2c18-4fb3-b248-dcf42181f404","displayMsg":{"en":"The content did not pass the safety review. Please adjust and retry.","zh":"内容未通过安全审核，请调整后重试。"}}`, ErrAccountDisabled},
+		{403, `{"error":{"data":{"code":11140,"msg":"request illegal"}}}`, ErrAccountDisabled},
 		// 文本副信道（措辞漂移兜底）。
 		{403, `内容未通过安全审核，请调整后重试。`, ErrRiskFlag},
 		{403, `The content did not pass the safety review.`, ErrRiskFlag},

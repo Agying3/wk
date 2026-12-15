@@ -3,16 +3,17 @@ package lifecycle
 import (
 	"encoding/json"
 	"fmt"
-	"net"
 	"net/http"
 	"os"
 	"sync"
 )
 
-// ListenControl never removes an existing socket: an operator must first prove
-// its owner has exited. The parent directory must be private to the service.
+// ListenControl retains exclusive socket ownership for the listener's lifetime.
+// Linux may reclaim a refused stale socket under that lock; all uncertain or
+// live owners fail closed. The parent directory must belong to the service user
+// and must not be writable by group/others (0700 is recommended).
 func ListenControl(path string, handler http.Handler) (*http.Server, error) {
-	l, err := net.Listen("unix", path)
+	l, err := listenControlSocket(path)
 	if err != nil {
 		return nil, err
 	}

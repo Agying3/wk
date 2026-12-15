@@ -168,6 +168,9 @@ def package(root, output, vendor, manifest=None):
                     archive.add(path, arcname=path.relative_to(root).as_posix(), recursive=False)
         add_bytes(archive, "SOURCE_FILES.txt", ("\n".join(names) + "\n").encode())
         add_bytes(archive, "SOURCE_MANIFEST.json", json.dumps({"license": "AGPL-3.0-only", "sha256": fingerprints}, indent=2).encode())
+    # This archive contains only reviewed source, and is served by the non-root
+    # runtime account after Docker COPY. Do not inherit a builder's umask 077.
+    output.chmod(0o644)
     return hashlib.sha256(output.read_bytes()).hexdigest()
 
 

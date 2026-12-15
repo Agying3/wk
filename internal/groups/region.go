@@ -15,7 +15,10 @@
 package groups
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -71,10 +74,42 @@ func (s *Store) CreateWithRegion(name, region string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.groups = append(s.groups, name)
-	s.regions[name] = region
-	s.dirtyReg = true
-	return s.persistLocked()
+	if s.readOnly {
+		return ErrReadOnly
+	}
+	run := func() error {
+		if err := s.recoverRename(true); err != nil {
+			return err
+		}
+		if err := s.ensureDefaultDefinitionLocked(); err != nil {
+			return err
+		}
+		fresh := s.fresh()
+		if err := fresh.loadAll(); err != nil {
+			return err
+		}
+		if err := fresh.checkNewGroupNameLocked(name); err != nil {
+			return err
+		}
+		fresh.groups = append(fresh.groups, name)
+		fresh.regions[name] = region
+		if err := fresh.persistFilesLocked(); err != nil {
+			return err
+		}
+		s.install(fresh)
+		return nil
+	}
+	if s.shared == nil {
+		return run()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	return s.shared.Update(ctx, s.sharedKey, func(raw json.RawMessage) (json.RawMessage, error) {
+		if err := run(); err != nil {
+			return nil, err
+		}
+		return json.RawMessage(`{"version":1}`), nil
+	})
 }
 
 // Create 新建分组（区域 all——兼容旧调用方；迁移后应改用 CreateWithRegion）。
@@ -97,23 +132,28 @@ func (s *Store) RegionOf(name string) string {
 
 // SetGroupRegion 设置分组区域。default 名字不可改但区域可改（迁移需要）。
 //
-// 成员校验由调用方（server 层）完成——这里只管存储；理由：成员账号区域
-// 需要 Pool/Auth 依赖，groups 包不引入。
+// 账号区域由 server 查询。小浣熊的成员键直接表明中国区归属，提交时再检查一次。
 func (s *Store) SetGroupRegion(name, region string) error {
-	if err := s.prepareWrite(); err != nil {
-		return err
-	}
 	if !ValidRegion(region, true) {
 		return fmt.Errorf("分组区域不合法（cn/global/all）: %q", region)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.hasGroupLocked(name) {
-		return ErrNotFound
-	}
-	s.regions[name] = region
-	s.dirtyReg = true
-	return s.persistLocked()
+	return s.mutate(func(current *Store) (bool, error) {
+		if !current.hasGroupLocked(name) {
+			return false, ErrNotFound
+		}
+		// Check inside the same write as the region change. A concurrent
+		// membership update must not leave a CN-only Raccoon account in a global group.
+		if region == RegionGlobal {
+			for uid, memberships := range current.accountOf {
+				if strings.HasPrefix(uid, "raccoon/") && slices.Contains(memberships, name) {
+					return false, fmt.Errorf("分组内含小浣熊中国区账号，请先移出")
+				}
+			}
+		}
+		current.regions[name] = region
+		current.dirtyReg = true
+		return true, nil
+	})
 }
 
 // ListDetailed 全部分组 + 区域 + 代理绑定（管理页渲染）。
@@ -152,14 +192,6 @@ func (s *Store) ListDetailed() []GroupInfo {
 // 分组必须存在；pgID 不做存在性校验（reqproxy 侧的状态，groups 包不依赖），
 // 失效引用由解析方忽略、删除代理分组时由 server 调 RemoveProxyGroupRef 清理。
 func (s *Store) SetProxyBindings(group string, pgIDs []string) error {
-	if err := s.prepareWrite(); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.hasGroupLocked(group) {
-		return ErrNotFound
-	}
 	seen := map[string]bool{}
 	clean := make([]string, 0, len(pgIDs))
 	for _, id := range pgIDs {
@@ -174,12 +206,17 @@ func (s *Store) SetProxyBindings(group string, pgIDs []string) error {
 	// 显式清空（传入非 nil 空列表 / 有内容的空结果）要落盘：保留空列表
 	// 让"管理员清空过绑定"与"从未绑定"可区分（后者会被 default 种子重新
 	// 写入）。nil 入参（调用方未提供）且键不存在时才视为无变化。
-	if len(clean) == 0 && !s.hasBindingLocked(group) && pgIDs == nil {
-		return nil
-	}
-	s.pgBindings[group] = clean
-	s.dirtyBind = true
-	return s.persistLocked()
+	return s.mutate(func(current *Store) (bool, error) {
+		if !current.hasGroupLocked(group) {
+			return false, ErrNotFound
+		}
+		if len(clean) == 0 && !current.hasBindingLocked(group) && pgIDs == nil {
+			return false, nil
+		}
+		current.pgBindings[group] = clean
+		current.dirtyBind = true
+		return true, nil
+	})
 }
 
 // ProxyBindingsOf 查询账号分组绑定的代理分组 ID（快照）。
@@ -222,30 +259,29 @@ func (s *Store) SnapshotProxyBindings() map[string][]string {
 // RemoveProxyGroupRef 从所有账号分组的绑定里移除对某代理分组的引用。
 // 返回受影响的账号分组数（删除代理分组后清理用）。
 func (s *Store) RemoveProxyGroupRef(pgID string) int {
-	if err := s.prepareWrite(); err != nil {
-		return 0
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	affected := 0
-	for g, ids := range s.pgBindings {
-		next := make([]string, 0, len(ids))
-		for _, id := range ids {
-			if id != pgID {
-				next = append(next, id)
+	err := s.mutate(func(current *Store) (bool, error) {
+		for g, ids := range current.pgBindings {
+			next := make([]string, 0, len(ids))
+			for _, id := range ids {
+				if id != pgID {
+					next = append(next, id)
+				}
+			}
+			if len(next) != len(ids) {
+				affected++
+				if len(next) == 0 {
+					delete(current.pgBindings, g)
+				} else {
+					current.pgBindings[g] = next
+				}
 			}
 		}
-		if len(next) != len(ids) {
-			affected++
-			if len(next) == 0 {
-				delete(s.pgBindings, g)
-			} else {
-				s.pgBindings[g] = next
-			}
-		}
-	}
-	if affected > 0 {
-		_ = s.persistLocked()
+		current.dirtyBind = affected > 0
+		return affected > 0, nil
+	})
+	if err != nil {
+		return 0
 	}
 	return affected
 }

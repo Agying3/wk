@@ -4,6 +4,7 @@ import {
   Switch, Table, Tabs, Tag, Timeline, Tooltip, Typography, message,
 } from 'antd';
 import { ReloadOutlined, PlusOutlined, ThunderboltOutlined } from '@ant-design/icons';
+import { createProxyJobTracker, subscriptionUpdate } from '../lib/consoleState';
 
 const { Text, Paragraph } = Typography;
 
@@ -66,13 +67,18 @@ function nodeStatus(n) {
  */
 export default function ReqProxy({ api }) {
   const [cfg, setCfg] = useState(null);
-  const [subs, setSubs] = useState([]);
-  const [nodes, setNodes] = useState([]);
-  const [slots, setSlots] = useState([]);
-  const [proxyGroups, setProxyGroups] = useState([]);
+  const [subList, setSubs] = useState(null);
+  const [nodeList, setNodes] = useState(null);
+  const [slotList, setSlots] = useState(null);
+  const [groupList, setProxyGroups] = useState(null);
+  const subs = subList ?? [];
+  const nodes = nodeList ?? [];
+  const slots = slotList ?? [];
+  const proxyGroups = groupList ?? [];
   const [events, setEvents] = useState([]);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState('');
+  const [loadErrors, setLoadErrors] = useState({});
+  const loadController = useRef(null);
   const [subModal, setSubModal] = useState(null); // {mode:'add'|'edit', sub}
   const [importOpen, setImportOpen] = useState(false);
   const [importText, setImportText] = useState('');
@@ -93,25 +99,43 @@ export default function ReqProxy({ api }) {
   const [form] = Form.useForm();
 
   const load = async () => {
+    loadController.current?.abort();
+    const controller = new AbortController();
+    loadController.current = controller;
     setLoading(true);
+    setLoadErrors({});
+    const timeout = setTimeout(() => controller.abort(), 10000);
     try {
-      const [config, subList, nodeList, slotList, pgList] = await Promise.all([
-        api('/admin/reqproxy/config'),
-        api('/admin/reqproxy/subscriptions').catch(() => ({ data: [] })),
-        api('/admin/reqproxy/nodes').catch(() => ({ data: [] })),
-        api('/admin/reqproxy/slots').catch(() => ({ data: [] })),
-        api('/admin/reqproxy/groups').catch(() => ({ data: [] })),
-      ]);
-      setCfg(config);
-      setSubs(subList.data || []);
-      setNodes(nodeList.data || []);
-      setSlots(slotList.data || []);
-      setProxyGroups(pgList.data || []);
-      setError('');
-    } catch (err) {
-      setError(err.message);
+      await Promise.all([
+        ['config', '代理状态', setCfg],
+        ['subscriptions', '订阅', setSubs],
+        ['nodes', '节点', setNodes],
+        ['slots', '槽位', setSlots],
+        ['groups', '分组', setProxyGroups],
+      ].map(async ([path, label, update]) => {
+        try {
+          const body = await api(`/admin/reqproxy/${path}`, { signal: controller.signal });
+          if (loadController.current !== controller) return;
+          if (controller.signal.aborted) throw new Error('请求超时');
+          if (path === 'config') {
+            if (typeof body.enabled !== 'boolean') throw new Error('响应缺少代理状态');
+            update(body);
+          } else {
+            if (body.data !== null && !Array.isArray(body.data)) throw new Error('列表响应无效');
+            update(body.data ?? []);
+          }
+        } catch (err) {
+          if (loadController.current !== controller) return;
+          const reason = controller.signal.aborted ? '请求超时' : err.message;
+          setLoadErrors(previous => ({ ...previous, [path]: `${label}（${reason}）` }));
+        }
+      }));
     } finally {
-      setLoading(false);
+      clearTimeout(timeout);
+      if (loadController.current === controller) {
+        loadController.current = null;
+        setLoading(false);
+      }
     }
   };
 
@@ -131,8 +155,9 @@ export default function ReqProxy({ api }) {
   // → 30 秒宽限后放弃。UI 的 running = 服务端 running ∪ 乐观标记。
   // 这样晚到的旧响应（不含新任务）不会把动画提前关掉。
   const optimisticRef = useRef({}); // job_id → { kind, at }
-  const notifiedRef = useRef({});   // job_id → true（已弹过结果）
-  const lastRunningRef = useRef({}); // 上一帧服务端 running（完成检测用）
+  const jobTracker = useRef(null);
+  if (!jobTracker.current) jobTracker.current = createProxyJobTracker();
+  const runningJobsRef = useRef({});
   // 启动窗口保护：kind → true。按钮点击到 POST 返回、job_id 登记
   // optimisticRef 之间（百毫秒级）并发的 pollJobs 会用服务端快照覆盖
   // runningJobs，把刚点的动画清掉——启动窗口内的 kind 不参与覆盖。
@@ -143,52 +168,16 @@ export default function ReqProxy({ api }) {
     try {
       const body = await api('/admin/reqproxy/jobs?limit=50');
       jobs = body.data || [];
-    } catch { /* 拉取失败：保持现状继续轮询 */ }
+    } catch { return Object.keys(runningJobsRef.current).length > 0; }
 
-    const byID = {};
-    jobs.forEach(j => { byID[j.id] = j; });
-
-    // 乐观标记结算
-    const now = Date.now();
-    Object.entries(optimisticRef.current).forEach(([id, info]) => {
-      const j = byID[id];
-      if (j && j.state === 'running') {
-        delete optimisticRef.current[id]; // 服务端已确认，后续由服务端状态接管
-      } else if (j && j.state !== 'running') {
-        // 完成得比轮询还快：直接弹结果
-        if (!notifiedRef.current[id]) {
-          notifiedRef.current[id] = true;
-          if (j.state === 'error') message.error(`${j.label}失败：${j.note}`);
-          else message.success(`${j.label}完成：${j.note}`);
-          load();
-        }
-        delete optimisticRef.current[id];
-      } else if (now - info.at > 30000) {
-        delete optimisticRef.current[id]; // 宽限超时（登记竞态/列表裁剪）
-      }
-    });
-
-    // 完成→弹结果（针对服务端确认过的 running 任务）
-    const running = {};
-    jobs.forEach(j => {
-      if (j.state === 'running') running[j.kind] = j;
-      else if (lastRunningRef.current[j.id] && !notifiedRef.current[j.id]) {
-        notifiedRef.current[j.id] = true;
-        if (j.state === 'error') message.error(`${j.label}失败：${j.note}`);
-        else message.success(`${j.label}完成：${j.note}`);
-        load();
-      }
-    });
-    lastRunningRef.current = running;
-
-    // UI 状态 = 服务端 running ∪ 乐观标记 ∪ 启动窗口保护
-    const ui = { ...running };
-    Object.values(optimisticRef.current).forEach(info => {
-      if (!ui[info.kind]) ui[info.kind] = { kind: info.kind, state: 'running' };
-    });
-    Object.keys(startingRef.current).forEach(kind => {
-      if (!ui[kind]) ui[kind] = { kind, state: 'running' };
-    });
+    // Completion identity is a job ID; buttons are grouped independently by kind.
+    const { running: ui, completed } = jobTracker.current.read(jobs, optimisticRef.current, startingRef.current);
+    for (const job of completed) {
+      if (job.state === 'error') message.error(`${job.label}失败：${job.note}`);
+      else message.success(`${job.label}完成：${job.note}`);
+    }
+    if (completed.length) load();
+    runningJobsRef.current = ui;
     setRunningJobs(ui);
 
     return Object.keys(ui).length > 0;
@@ -208,7 +197,15 @@ export default function ReqProxy({ api }) {
     return () => { stopped = true; clearTimeout(timer); };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  useEffect(() => { load(); loadEvents(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    load();
+    loadEvents();
+    return () => {
+      const controller = loadController.current;
+      loadController.current = null;
+      controller?.abort();
+    };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ---- 订阅操作 ----
   const saveSub = async values => {
@@ -230,7 +227,7 @@ export default function ReqProxy({ api }) {
       } else {
         await api(`/admin/reqproxy/subscriptions/${subModal.sub.id}`, {
           method: 'PUT', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(values),
+          body: JSON.stringify(subscriptionUpdate(values, subModal.sub)),
         });
         message.success('订阅已更新');
       }
@@ -759,14 +756,14 @@ export default function ReqProxy({ api }) {
             {guard(<Button type="primary" icon={<PlusOutlined />} disabled={busy} onClick={() => { form.resetFields(); setSubModal({ mode: 'add' }); }}>添加订阅</Button>)}
             <Button onClick={() => { setPreviewData(null); setPreviewURL(''); setPreviewOpen(true); }}>预览订阅</Button>
           </Space>
-          {subs.length
+          {!subList ? <Text type="secondary">{loadErrors.subscriptions ? '订阅暂不可用' : '正在读取订阅…'}</Text> : subs.length
             ? <Table rowKey="id" columns={subColumns} dataSource={subs} pagination={false} />
             : <Empty description="尚无订阅。添加一个 v2rayN 订阅地址，或到「分组与节点」手动导入。" />}
         </Space>
       ),
     },
     {
-      key: 'groupnodes', label: `分组与节点（${proxyGroups.length} / ${nodes.length}）`, children: (
+      key: 'groupnodes', label: `分组与节点（${groupList?.length ?? '—'} / ${nodeList?.length ?? '—'}）`, children: (
         <Space direction="vertical" size={12} style={{ width: '100%' }}>
           {/* 池级操作条：不属于任何单个分组 */}
           <Space wrap>
@@ -924,8 +921,8 @@ export default function ReqProxy({ api }) {
       ),
     },
     {
-      key: 'slots', label: `槽位与绑定（${slots.length}）`, children: (
-        slots.length
+      key: 'slots', label: `槽位与绑定（${slotList?.length ?? cfg?.slots ?? '—'}）`, children: (
+        !slotList ? <Text type="secondary">{loadErrors.slots ? '槽位暂不可用' : '正在读取槽位…'}</Text> : slots.length
           ? <Table rowKey="id" columns={slotColumns} dataSource={slots} pagination={false} />
           : <Empty description="尚无槽位。启用模块后，账号第一次发请求时会自动分配。" />
       ),
@@ -947,28 +944,32 @@ export default function ReqProxy({ api }) {
     },
   ];
 
-  if (error) return <Alert type="error" message={error} showIcon />;
+  const failures = Object.values(loadErrors);
 
   return (
     <Space direction="vertical" size={14} style={{ width: '100%' }}>
       <Card size="small">
         <Space wrap size={16}>
           <Space>
-            <Tooltip title={busy ? `${busyLabel}进行中，暂不能切换` : ''}>
-              <Switch checked={enabled} disabled={busy} onChange={toggleEnabled} />
-            </Tooltip>
-            <Text strong>{enabled ? '请求代理：已启用' : '请求代理：已停用（全部直连）'}</Text>
+            {cfg && (
+              <Tooltip title={busy ? `${busyLabel}进行中，暂不能切换` : ''}>
+                <Switch checked={enabled} disabled={busy || !!loadErrors.config} onChange={toggleEnabled} />
+              </Tooltip>
+            )}
+            <Text strong>{cfg
+              ? (enabled ? '请求代理：已启用' : '请求代理：已停用（全部直连）')
+              : (loadErrors.config ? '请求代理状态暂不可用' : '正在读取请求代理状态…')}</Text>
           </Space>
           {cfg && (
-            <>
-              <Text type="secondary">订阅 {cfg.subscriptions} · 手动节点 {cfg.manual_nodes} · 槽位 {cfg.slots} · 绑定 {cfg.bindings}</Text>
-              <Button size="small" icon={<ReloadOutlined />} onClick={() => { load(); loadEvents(); }} loading={loading}>刷新</Button>
-            </>
+            <Text type="secondary">订阅 {cfg.subscriptions} · 手动节点 {cfg.manual_nodes} · 槽位 {cfg.slots} · 绑定 {cfg.bindings}</Text>
           )}
+          <Button size="small" icon={<ReloadOutlined />} onClick={() => { load(); loadEvents(); }} loading={loading}>刷新</Button>
         </Space>
       </Card>
 
-      {!enabled && subs.length > 0 && (
+      {failures.length > 0 && <Alert type="warning" showIcon message={`读取失败：${failures.join('、')}`} />}
+
+      {cfg && !enabled && subs.length > 0 && (
         <Alert type="info" showIcon message="模块未启用：账号请求全部直连。启用后，绑定账号的流量将走其槽位的代理出口。" />
       )}
 

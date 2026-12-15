@@ -1,11 +1,13 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Alert, App, Button, Card, Empty, Form, Input, Modal, Popconfirm, Select,
   Space, Table, Tag, Tooltip, Typography,
 } from 'antd';
 import { DeleteOutlined, EditOutlined, PlusOutlined, ReloadOutlined, ThunderboltOutlined } from '@ant-design/icons';
+import { createLatestQuery } from '../lib/consoleState';
 
 const { Text, Paragraph } = Typography;
+const providersList = [{ value: 'workbuddy', label: 'WorkBuddy' }, { value: 'codearts', label: '华为云码道' }, { value: 'raccoon', label: '商汤小浣熊' }];
 
 // 区域标签。
 const regionTag = region => {
@@ -29,7 +31,11 @@ const REGION_EDIT_OPTIONS = REGION_OPTIONS; // 编辑时 all 也允许（回退�
 export default function GroupsAndKeysPage({ api }) {
   const { message } = App.useApp();
   const [groups, setGroups] = useState(null);
-  const [keys, setKeys] = useState(null);
+  const [keysState, setKeysState] = useState({ data: null, loading: true, error: '' });
+  const keysQuery = useRef(null);
+  if (!keysQuery.current) keysQuery.current = createLatestQuery(setKeysState);
+  const keys = keysState.data?.keys || [];
+  const [groupsError, setGroupsError] = useState('');
   const [proxyGroups, setProxyGroups] = useState([]);
   const [loading, setLoading] = useState(false);
   // groupModal: {mode:'create'|'rename', name?}
@@ -43,14 +49,15 @@ export default function GroupsAndKeysPage({ api }) {
   const [keyForm] = Form.useForm();
   const [bindForm] = Form.useForm();
 
+  const loadKeys = useCallback(() => keysQuery.current.load('keys', signal => api('/admin/keys', { signal })), [api]);
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const reqs = [api('/admin/groups'), api('/admin/keys')];
+      const reqs = [api('/admin/groups'), loadKeys()];
       // 代理分组列表可选（reqproxy 模块未启用时 503，绑定编辑器降级隐藏）。
       const results = await Promise.allSettled(reqs);
       setGroups(results[0].status === 'fulfilled' ? results[0].value.groups || [] : null);
-      setKeys(results[1].status === 'fulfilled' ? results[1].value.keys || [] : null);
+      setGroupsError(results[0].status === 'rejected' ? results[0].reason.message || '分组读取失败' : '');
       setProxyGroups([]);
       try {
         const pg = await api('/admin/reqproxy/groups');
@@ -61,9 +68,10 @@ export default function GroupsAndKeysPage({ api }) {
     } finally {
       setLoading(false);
     }
-  }, [api, message]);
+  }, [api, message, loadKeys]);
 
   useEffect(() => { load(); }, [load]);
+  useEffect(() => () => keysQuery.current.cancel(), []);
 
   const groupName = name => (name === 'default' ? <Space><Tag color="blue">default</Tag><Text type="secondary">默认分组</Text></Space> : <Tag>{name}</Tag>);
 
@@ -135,7 +143,7 @@ export default function GroupsAndKeysPage({ api }) {
   const submitKey = async () => {
     const values = await keyForm.validateFields();
     try {
-      const created = await api('/admin/keys', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: values.name || '', group: values.group }) });
+      const created = await api('/admin/keys', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: values.name || '', group: values.group, providers: values.providers }) });
       setKeyModal(null);
       setCreatedKey(created);
       await load();
@@ -145,12 +153,14 @@ export default function GroupsAndKeysPage({ api }) {
   };
 
   const editKey = record => {
+    let providers = record.providers || ['workbuddy'];
     Modal.confirm({
       title: `改绑密钥 ${record.key}`,
       content: (
         <div style={{ marginTop: 12 }}>
           <Paragraph type="secondary">该密钥只能使用所选分组里的账号。</Paragraph>
           <Input defaultValue={record.name} id="key-name-input" placeholder="备注名（可选）" style={{ marginBottom: 8 }} />
+          <Select mode="multiple" aria-label="修改供应商授权" style={{ width: '100%', marginBottom: 8 }} options={providersList} defaultValue={providers} onChange={v => { providers = v; }} />
           <Input defaultValue={record.group || 'default'} id="key-group-input" placeholder="绑定分组" />
         </div>
       ),
@@ -160,7 +170,7 @@ export default function GroupsAndKeysPage({ api }) {
         const name = document.getElementById('key-name-input').value.trim();
         const group = document.getElementById('key-group-input').value.trim() || 'default';
         try {
-          await api(`/admin/keys/${encodeURIComponent(record.id)}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, group }) });
+          await api(`/admin/keys/${encodeURIComponent(record.id)}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, group, providers }) });
           message.success('密钥已更新');
           await load();
         } catch (err) {
@@ -182,7 +192,7 @@ export default function GroupsAndKeysPage({ api }) {
   };
 
   if (groups === null) {
-    return <Card loading />;
+    return <Card loading={loading}>{groupsError && <Alert type="error" showIcon message={groupsError} action={<Button onClick={load}>重试</Button>} />}</Card>;
   }
   if (!groups.length) {
     return <Empty description="分组存储未启用" />;
@@ -218,6 +228,7 @@ export default function GroupsAndKeysPage({ api }) {
   ];
 
   const keyColumns = [
+    { title: '供应商', dataIndex: 'providers', render: values => (values || ['workbuddy']).map(id => <Tag key={id}>{providersList.find(p => p.value === id)?.label || id}</Tag>) },
     { title: '密钥', dataIndex: 'key', render: v => <Text code copyable={{ text: v }}>{v}</Text> },
     { title: '备注', dataIndex: 'name', render: v => v || <Text type="secondary">-</Text> },
     { title: '分组', dataIndex: 'group', render: v => <Tag color={v === 'default' ? 'blue' : 'purple'}>{v || '不限'}</Tag> },
@@ -294,9 +305,10 @@ export default function GroupsAndKeysPage({ api }) {
         extra={<Button type="primary" icon={<PlusOutlined />} onClick={() => { setKeyModal(true); keyForm.resetFields(); keyForm.setFieldsValue({ group: 'default' }); }}>新建密钥</Button>}
       >
         <Paragraph type="secondary">分组密钥只能使用绑定分组的账号；config 里的管理员密钥（api_key）不受分组限制，也不会出现在此列表。</Paragraph>
-        {keys.length
+        {keysState.error && <Alert type="error" showIcon message={`密钥列表读取失败：${keysState.error}`} action={<Button onClick={loadKeys}>重试</Button>} style={{ marginBottom: 12 }} />}
+        {keysState.loading ? <Card loading /> : keys.length
           ? <Table rowKey="id" size="small" pagination={false} columns={keyColumns} dataSource={keys} />
-          : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="还没有创建密钥" />}
+          : !keysState.error && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="还没有创建密钥" />}
       </Card>
 
       <Modal
@@ -360,7 +372,8 @@ export default function GroupsAndKeysPage({ api }) {
         okText="创建"
         cancelText="取消"
       >
-        <Form form={keyForm} layout="vertical">
+        <Form form={keyForm} layout="vertical" initialValues={{ providers: ['workbuddy'] }}>
+          <Form.Item name="providers" label="供应商授权" rules={[{ required: true, message: '请选择供应商' }]}><Select mode="multiple" options={providersList} /></Form.Item>
           <Form.Item name="name" label="备注名（可选）">
             <Input placeholder="例如：给 NewAPI 的中转密钥" maxLength={64} />
           </Form.Item>

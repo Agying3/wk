@@ -13,9 +13,11 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"workbuddy2api/internal/auth"
 	"workbuddy2api/internal/pool"
+	"workbuddy2api/internal/provider"
 	"workbuddy2api/internal/upstream"
 )
 
@@ -27,6 +29,8 @@ type playgroundRequest struct {
 
 type playgroundAccount struct {
 	UID               string   `json:"uid"`
+	Provider          string   `json:"provider"`
+	Models            []string `json:"models,omitempty"`
 	Nickname          string   `json:"nickname"`
 	Region            string   `json:"region"`
 	Groups            []string `json:"groups"`
@@ -56,7 +60,7 @@ func playgroundContext(r *http.Request) *playgroundInvocation {
 // Selection snapshots contain metadata only. Routing still acquires capacity
 // through the existing pool and rechecks disabled/model cooldown state.
 func (h *Handler) playgroundSnapshot(local bool) ([]playgroundGroup, []playgroundAccount, error) {
-	if h.cfg.Pool == nil {
+	if h.cfg.Pool == nil && h.cfg.CodeArts == nil && h.cfg.Raccoon == nil {
 		return nil, nil, errors.New("account pool unavailable")
 	}
 	if !local && h.cfg.Groups != nil && h.cfg.Groups.CheckShared() != nil {
@@ -76,10 +80,14 @@ func (h *Handler) playgroundSnapshot(local bool) ([]playgroundGroup, []playgroun
 		}
 	}
 	states := map[string]pool.RoutingState{}
-	statuses, routingStates := h.cfg.Pool.PlaygroundSnapshot()
-	if !local {
-		routingStates = h.cfg.Pool.RoutingStates("", nil)
-		statuses = h.cfg.Pool.List()
+	var statuses []pool.Status
+	var routingStates []pool.RoutingState
+	if h.cfg.Pool != nil {
+		statuses, routingStates = h.cfg.Pool.PlaygroundSnapshot()
+		if !local {
+			routingStates = h.cfg.Pool.RoutingStates("", nil)
+			statuses = h.cfg.Pool.List()
+		}
 	}
 	for _, s := range routingStates {
 		states[s.UID] = s
@@ -105,7 +113,7 @@ func (h *Handler) playgroundSnapshot(local bool) ([]playgroundGroup, []playgroun
 		case s.Waiting > 0:
 			reason = "queued"
 		}
-		accounts = append(accounts, playgroundAccount{UID: a.UID, Nickname: a.Nickname, Region: a.Region, Groups: memberships, Disabled: a.Disabled, Available: reason == "", UnavailableReason: reason})
+		accounts = append(accounts, playgroundAccount{UID: a.UID, Provider: provider.WorkBuddy, Nickname: a.Nickname, Region: a.Region, Groups: memberships, Disabled: a.Disabled, Available: reason == "", UnavailableReason: reason})
 		for i := range gs {
 			for _, name := range memberships {
 				if gs[i].Name == name {
@@ -115,11 +123,55 @@ func (h *Handler) playgroundSnapshot(local bool) ([]playgroundGroup, []playgroun
 			}
 		}
 	}
-	if !local && h.cfg.Pool.SharedError() != nil {
+	if h.cfg.CodeArts != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		codeArtsAccounts, err := h.cfg.CodeArts.List(ctx)
+		cancel()
+		// A failed optional provider must not prevent WorkBuddy selection. A
+		// CodeArts invocation below separately requires its authority to be read.
+		if err == nil {
+			if !local && h.cfg.Groups != nil {
+				membershipsByUID = h.cfg.Groups.SnapshotAccountGroups()
+			}
+			for _, account := range codeArtsAccounts {
+				memberships := append([]string{}, membershipsByUID[account.ID]...)
+				reason := ""
+				switch {
+				case !account.Enabled:
+					reason = "disabled"
+				case len(account.Models) == 0:
+					reason = "model_restricted"
+				case account.State != "ready" && account.State != "refreshing" && account.State != "refresh_uncertain":
+					reason = "credential_unavailable"
+				}
+				accounts = append(accounts, playgroundAccount{UID: account.ID, Provider: provider.CodeArts, Nickname: account.Label, Region: "cn", Models: append([]string{}, account.Models...), Groups: memberships, Disabled: !account.Enabled, Available: reason == "", UnavailableReason: reason})
+				for i := range gs {
+					for _, name := range memberships {
+						if gs[i].Name == name {
+							gs[i].Accounts++
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+	if !local && h.cfg.Pool != nil && h.cfg.Pool.SharedError() != nil {
 		return nil, nil, errors.New("account storage unavailable")
 	}
 	if !local && h.cfg.Groups != nil && h.cfg.Groups.CheckShared() != nil {
 		return nil, nil, errors.New("group storage unavailable")
+	}
+	if h.cfg.Raccoon != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if all, e := h.cfg.Raccoon.List(ctx); e == nil {
+			for _, a := range all {
+				row := raccoonRow(a)
+				reason := a.Reason("")
+				accounts = append(accounts, playgroundAccount{UID: a.ID, Provider: provider.Raccoon, Nickname: a.Label, Region: "cn", Models: row["models"].([]string), Groups: membershipsByUID[provider.GroupKey(provider.Raccoon, a.ID)], Disabled: !a.Enabled, Available: reason == "", UnavailableReason: reason})
+			}
+		}
 	}
 	sort.Slice(accounts, func(i, j int) bool { return accounts[i].UID < accounts[j].UID })
 	sort.Slice(gs, func(i, j int) bool { return gs[i].Name < gs[j].Name })
@@ -186,7 +238,7 @@ func (h *Handler) servePlayground(w http.ResponseWriter, r *http.Request, next h
 			writeOpenAIError(w, 400, "invalid_request", "unable to read request body")
 			return
 		}
-		if !playgroundValidJSON(raw) {
+		if !validUniqueJSON(raw) {
 			writeOpenAIError(w, 400, "invalid_request", "request must contain valid JSON without duplicate fields")
 			return
 		}
@@ -206,6 +258,21 @@ func (h *Handler) servePlayground(w http.ResponseWriter, r *http.Request, next h
 		if json.Unmarshal(doc["model"], &model) != nil || strings.TrimSpace(model) == "" {
 			writeOpenAIError(w, 400, "invalid_request", "request.model must be a non-empty string")
 			return
+		}
+		modelRef, err := provider.Parse(model)
+		if err != nil {
+			writeOpenAIError(w, 400, "invalid_model", "request.model is not a valid provider model")
+			return
+		}
+		if modelRef.Provider == provider.CodeArts {
+			if h.cfg.CodeArts == nil {
+				writeOpenAIError(w, 503, "playground_storage_unavailable", "CodeArts account storage unavailable")
+				return
+			}
+			if _, err := h.cfg.CodeArts.List(r.Context()); err != nil {
+				writeOpenAIError(w, 503, "playground_storage_unavailable", "CodeArts account storage unavailable")
+				return
+			}
 		}
 		if value, ok := doc["stream"]; ok && string(value) != "true" && string(value) != "false" {
 			writeOpenAIError(w, 400, "invalid_request", "request.stream must be a boolean")
@@ -240,6 +307,13 @@ func (h *Handler) servePlayground(w http.ResponseWriter, r *http.Request, next h
 				continue
 			}
 			foundAccount = true
+			if a.Provider != modelRef.Provider {
+				if scope.accountUID != "" {
+					writeOpenAIError(w, 409, "account_provider_mismatch", "selected account belongs to a different model provider")
+					return
+				}
+				continue
+			}
 			inGroup := scope.group == ""
 			for _, g := range a.Groups {
 				inGroup = inGroup || g == scope.group
@@ -252,8 +326,10 @@ func (h *Handler) servePlayground(w http.ResponseWriter, r *http.Request, next h
 				return
 			}
 			scope.selection[a.UID] = true
-			if a := h.cfg.Pool.AuthByUID(a.UID); a != nil {
-				inv.accounts = append(inv.accounts, a)
+			if h.cfg.Pool != nil && a.Provider == provider.WorkBuddy {
+				if account := h.cfg.Pool.AuthByUID(a.UID); account != nil {
+					inv.accounts = append(inv.accounts, account)
+				}
 			}
 		}
 		if !foundAccount {
@@ -268,13 +344,31 @@ func (h *Handler) servePlayground(w http.ResponseWriter, r *http.Request, next h
 			writeOpenAIError(w, 409, code, message)
 			return
 		}
-		if h.cfg.Pool.SharedError() != nil {
+		if modelRef.Provider == provider.WorkBuddy && h.cfg.Pool != nil && h.cfg.Pool.SharedError() != nil {
 			writeOpenAIError(w, 503, "playground_storage_unavailable", "account storage unavailable")
 			return
 		}
-		if scope.accountUID != "" && !h.cfg.Pool.HealthyForModel(scope.accountUID, model) {
-			writeOpenAIError(w, 409, "account_unavailable", "selected account is cooling, restricted for this model, or otherwise unavailable")
-			return
+		if scope.accountUID != "" {
+			available := false
+			if modelRef.Provider == provider.WorkBuddy && h.cfg.Pool != nil {
+				available = h.cfg.Pool.HealthyForModel(scope.accountUID, model)
+			} else if modelRef.Provider == provider.Raccoon && h.cfg.Raccoon != nil {
+				a, e := h.cfg.Raccoon.Get(r.Context(), scope.accountUID)
+				available = e == nil && a.Reason(modelRef.Native) == ""
+			} else if modelRef.Provider == provider.CodeArts {
+				models, err := h.cfg.CodeArts.Models(r.Context(), map[string]bool{scope.accountUID: true})
+				if err != nil {
+					writeOpenAIError(w, 503, "playground_storage_unavailable", "CodeArts account storage unavailable")
+					return
+				}
+				for _, permitted := range models {
+					available = available || permitted.NativeID == modelRef.Native
+				}
+			}
+			if !available {
+				writeOpenAIError(w, 409, "account_unavailable", "selected account is cooling, restricted for this model, or otherwise unavailable")
+				return
+			}
 		}
 		if r.Context().Err() != nil {
 			writeOpenAIError(w, 408, "request_cancelled", "request cancelled before inference")
@@ -314,7 +408,7 @@ func (h *Handler) playgroundSameOrigin(r *http.Request) bool {
 
 func (h *Handler) playgroundAllow(s requestScope) map[string]bool {
 	out := map[string]bool{}
-	if h.cfg.Pool == nil {
+	if h.cfg.Pool == nil && h.cfg.CodeArts == nil && h.cfg.Raccoon == nil {
 		return out
 	}
 	if h.cfg.Groups != nil && h.cfg.Groups.CheckShared() != nil {
@@ -324,11 +418,14 @@ func (h *Handler) playgroundAllow(s requestScope) map[string]bool {
 		if !yes || s.accountUID != "" && uid != s.accountUID {
 			continue
 		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, source, err := h.managedAccountRegion(ctx, uid)
+		cancel()
+		if err != nil {
+			continue
+		}
 		if s.group != "" {
-			memberships := []string{"default"}
-			if h.cfg.Groups != nil {
-				memberships = h.cfg.Groups.AccountGroups(uid)
-			}
+			memberships := h.managedAccountGroups(uid, source)
 			found := false
 			for _, g := range memberships {
 				found = found || g == s.group
@@ -405,7 +502,7 @@ func finishPlaygroundError(w http.ResponseWriter, r *http.Request, st *chatStat,
 
 // Reject ambiguous duplicate keys and deeply nested input before either the
 // envelope or protocol decoder applies its own interpretation.
-func playgroundValidJSON(raw []byte) bool {
+func validUniqueJSON(raw []byte) bool {
 	d := json.NewDecoder(bytes.NewReader(raw))
 	d.UseNumber()
 	var value func(int) bool

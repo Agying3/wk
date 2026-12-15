@@ -29,7 +29,7 @@ func TestNetworkOptionsDefaultsAndExplicitOptOut(t *testing.T) {
 
 func TestClientSettingsDefaultsFileAndEnvironment(t *testing.T) {
 	c := Default()
-	if c.Upstream.HeaderProfile != "desktop" || c.Upstream.ClientVersionCN != "5.9.3" || c.Upstream.ClientVersionGlobal != "5.9.4" || c.Upstream.CLIVersion != "2.165.0" || c.Upstream.ModelOptimization || c.Upstream.RefreshIdentityCheck != "best_effort" {
+	if c.Upstream.HeaderProfile != "desktop" || c.Upstream.ClientVersionCN != "5.11.3" || c.Upstream.ClientVersionGlobal != "5.11.7" || c.Upstream.CLIVersion != "2.176.0" || c.Upstream.ModelOptimization || c.Upstream.RefreshIdentityCheck != "best_effort" {
 		t.Fatal("client settings defaults")
 	}
 	path := filepath.Join(t.TempDir(), "config.json")

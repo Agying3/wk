@@ -41,17 +41,15 @@ func (m *Manager) NodeLoads() map[string]int64 { return m.pool.NodeLoadsSnapshot
 // Views 槽位 + 绑定视图。
 func (m *Manager) Views() ([]Slot, []BindingView) { return m.pool.Views() }
 
-// HealthOf 节点健康快照（无记录返回零值）。
-func (m *Manager) HealthOf(nodeID string) NodeHealth {
+// HealthSnapshot reads the whole health map under one shared state transaction.
+func (m *Manager) HealthSnapshot() map[string]NodeHealth {
+	var out map[string]NodeHealth
 	m.store.View(func(st *State) {
-		if h, ok := st.Health[nodeID]; ok {
-			_ = h
-		}
-	})
-	var out NodeHealth
-	m.store.View(func(st *State) {
-		if h, ok := st.Health[nodeID]; ok && h != nil {
-			out = *h
+		out = make(map[string]NodeHealth, len(st.Health))
+		for id, health := range st.Health {
+			if health != nil {
+				out[id] = *health
+			}
 		}
 	})
 	return out
@@ -124,47 +122,74 @@ func (m *Manager) DeleteManualNode(id string) {
 // GroupID 重新派生（订阅节点 = 订阅当前关联分组；手动 = mn.GroupID），
 // 分组定义变化（区域调整/订阅换组）经此传播到池。
 func (m *Manager) rebuildPool() {
-	var all []NodeSpec
-	m.store.View(func(st *State) {
-		for _, mn := range st.ManualNodes {
-			spec, err := ParseLink(mn.Raw)
-			if err != nil || spec == nil {
-				continue
-			}
-			spec.ID = mn.ID
-			spec.Name = mn.Name
-			if mn.RegionTag != "" {
-				spec.Region = mn.RegionTag
-			}
-			spec.Source = "manual"
-			spec.GroupID = mn.GroupID
-			all = append(all, *spec)
-		}
-	})
-	// 现有池里保留非 manual 且订阅仍存在的节点；GroupID 以订阅当前关联为准
-	// （订阅换组/改区域后刷新传播）。
-	type subGroup struct{ sub, group string }
-	var liveGroups []subGroup
-	m.store.View(func(st *State) {
-		for _, s := range st.Subscriptions {
-			liveGroups = append(liveGroups, subGroup{s.ID, s.GroupID})
-		}
-	})
-	groupOf := map[string]string{}
-	for _, sg := range liveGroups {
-		groupOf[sg.sub] = sg.group
+	_, _ = m.replaceSubscriptionNodes("", "", nil)
+}
+
+// replaceSubscriptionNodes reads the latest authority and merges a single source
+// inside one Store/Pool transaction. Local mutation and kernel diffs stay ordered.
+func (m *Manager) replaceSubscriptionNodes(subID, fetchedURL string, res *SubscriptionResult) (NodeDiff, error) {
+	m.nodeUpdateMu.Lock()
+	defer m.nodeUpdateMu.Unlock()
+	p := m.pool
+	p.mu.Lock()
+	if p.mu.err != nil {
+		p.mu.Unlock()
+		return NodeDiff{}, m.SharedError()
 	}
-	for _, n := range m.pool.NodesSnapshot() {
-		if n.Source == "manual" {
+	st := m.store.st
+	groups := map[string]string{}
+	var current *Subscription
+	for i := range st.Subscriptions {
+		sub := &st.Subscriptions[i]
+		groups[sub.ID] = sub.GroupID
+		if sub.ID == subID {
+			current = sub
+		}
+	}
+	if res != nil && (current == nil || current.URL != fetchedURL) {
+		p.mu.Unlock()
+		return NodeDiff{}, fmt.Errorf("订阅已删除或地址已变更，忽略过期刷新结果")
+	}
+	var all []NodeSpec
+	for _, mn := range st.ManualNodes {
+		spec, err := ParseLink(mn.Raw)
+		if err != nil || spec == nil {
 			continue
 		}
-		if g, ok := groupOf[n.Source]; ok {
-			n.NodeSpec.GroupID = g
-			all = append(all, n.NodeSpec)
+		spec.ID, spec.Name, spec.Source, spec.GroupID = mn.ID, mn.Name, "manual", mn.GroupID
+		if mn.RegionTag != "" {
+			spec.Region = mn.RegionTag
+		}
+		all = append(all, *spec)
+	}
+	for _, n := range p.nodes {
+		if n.Source == "manual" || (res != nil && n.Source == subID) {
+			continue
+		}
+		if group, live := groups[n.Source]; live {
+			spec := n.NodeSpec
+			spec.GroupID = group
+			all = append(all, spec)
 		}
 	}
-	diff := m.pool.SetNodes(all)
+	if res != nil {
+		for _, spec := range res.Nodes {
+			spec.Source, spec.ID, spec.GroupID = subID, StableNodeID(subID, spec.Name), current.GroupID
+			all = append(all, spec)
+		}
+		current.LastStatus, current.LastError, current.LastRefreshedAt = "ok", "", time.Now()
+		if res.Userinfo != nil {
+			current.Userinfo = res.Userinfo
+		}
+		m.store.dirty = true
+	}
+	diff := p.setNodesLocked(all)
+	p.mu.Unlock()
+	if err := m.SharedError(); err != nil {
+		return NodeDiff{}, err
+	}
 	m.applyNodeDiff(diff)
+	return diff, nil
 }
 
 // UnbindAccount 解绑账号。
@@ -222,10 +247,10 @@ func (m *Manager) ManualRetarget(slotID, nodeID string) error {
 // 返回任务 ID 供前端轮询。
 func (m *Manager) RunHealthOnce() string {
 	// 同类任务已在跑：直接返回（前端动画保持）
-	if RunningJob("health-run") != nil {
+	id, started := TryStartJob("health-run", "全量测速")
+	if !started {
 		return ""
 	}
-	id := StartJob("health-run", "全量测速")
 	lifecycle.Go(func() {
 		ok, fail := m.health.RunOnce()
 		note := fmt.Sprintf("测速完成：%d 成功 / %d 失败", ok, fail)
@@ -240,10 +265,10 @@ func (m *Manager) RunHealthOnce() string {
 
 // RebalanceNow 手动触发一轮负载再平衡（带任务跟踪）。返回 (任务ID, 迁移数)。
 func (m *Manager) RebalanceNow() (string, int) {
-	if RunningJob("rebalance") != nil {
+	id, started := TryStartJob("rebalance", "负载再平衡")
+	if !started {
 		return "", 0
 	}
-	id := StartJob("rebalance", "负载再平衡")
 	lifecycle.Go(func() {
 		n := m.Rebalance()
 		FinishJob(id, fmt.Sprintf("迁移 %d 个账号", n), "")
@@ -253,10 +278,10 @@ func (m *Manager) RebalanceNow() (string, int) {
 
 // PrewarmNow 手动预热（带任务跟踪）。
 func (m *Manager) PrewarmNow() string {
-	if RunningJob("prewarm") != nil {
+	id, started := TryStartJob("prewarm", "账号预热")
+	if !started {
 		return ""
 	}
-	id := StartJob("prewarm", "账号预热")
 	lifecycle.Go(func() {
 		bound, failed := m.PrewarmAll()
 		FinishJob(id, fmt.Sprintf("新建 %d 个槽位，%d 个账号暂无合格节点", bound, failed), "")
@@ -267,10 +292,10 @@ func (m *Manager) PrewarmNow() string {
 // CompactNow 槽位整合（"整合槽位"按钮，带任务跟踪）：同节点多槽合并、
 // 删空槽。不动节点选择，只收敛拓扑。
 func (m *Manager) CompactNow() string {
-	if RunningJob("compact") != nil {
+	id, started := TryStartJob("compact", "整合槽位")
+	if !started {
 		return ""
 	}
-	id := StartJob("compact", "整合槽位")
 	lifecycle.Go(func() {
 		merged, removed, _, removeOps := m.pool.CompactSlots()
 		// 同节点合并不会产生 add（槽位已在内核）；remove 释放端口
@@ -290,10 +315,10 @@ func (m *Manager) CompactNow() string {
 // 清空全部槽位/绑定 → 按当前节点池+规则从头分配 → 恢复 pin。
 // 用于规则大改后重排 / 清理历史散乱槽位。端口全量重建。
 func (m *Manager) ReassignNow() string {
-	if RunningJob("reassign") != nil {
+	id, started := TryStartJob("reassign", "重新分配槽位")
+	if !started {
 		return ""
 	}
-	id := StartJob("reassign", "重新分配槽位")
 	lifecycle.Go(func() {
 		n, errText := m.reassignAll()
 		FinishJob(id, fmt.Sprintf("重分配 %d 个账号", n), errText)
@@ -355,10 +380,10 @@ func (m *Manager) reassignAll() (int, string) {
 
 // RefreshSubscriptionJob 订阅刷新（带任务跟踪）。返回任务 ID。
 func (m *Manager) RefreshSubscriptionJob(subID string) string {
-	if RunningJob("sub-refresh") != nil {
+	id, started := TryStartJob("sub-refresh", "订阅刷新")
+	if !started {
 		return ""
 	}
-	id := StartJob("sub-refresh", "订阅刷新")
 	lifecycle.Go(func() {
 		if err := m.RefreshSubscription(subID); err != nil {
 			FinishJob(id, "", err.Error())
@@ -392,10 +417,10 @@ func (m *Manager) RunTTFB(group, model string, concurrency int, timeout time.Dur
 	if m.ttfb == nil {
 		return "", fmt.Errorf("首字测速未初始化")
 	}
-	if RunningJob("ttfb-run") != nil {
+	id, started := TryStartJob("ttfb-run", "真实首字测速")
+	if !started {
 		return "", nil
 	}
-	id := StartJob("ttfb-run", "真实首字测速")
 	lifecycle.Go(func() {
 		ok, fail, err := m.ttfb.Run(group, model, concurrency, timeout)
 		if err != nil {
@@ -473,8 +498,9 @@ func (m *Manager) PreviewRules(draft *Rules) *RulesPreview {
 	}
 	m.pool.mu.Unlock()
 
+	health := m.HealthSnapshot()
 	for _, n := range nodes {
-		h := m.HealthOf(n.ID)
+		h := health[n.ID]
 		switch {
 		case h.Unhealthy:
 			out.FilteredOut["unhealthy"]++

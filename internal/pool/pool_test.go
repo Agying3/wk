@@ -943,6 +943,51 @@ func TestStatusCoolKindDefaultsWhenNotCooling(t *testing.T) {
 	}
 }
 
+func TestSafeClearCooldownPreservesAuthenticationHardAndModelFacts(t *testing.T) {
+	for _, kind := range []CoolKind{CoolHard, CoolRateLimit} {
+		p := New("")
+		p.Add(&auth.Auth{UID: "u"})
+		p.Cooldown("u", kind, time.Hour, "retained")
+		if !p.SafeClearCooldown("u") {
+			t.Fatal("existing account was not found")
+		}
+		st, _ := p.Status("u")
+		if !st.Cooling || st.Reason != "retained" {
+			t.Fatalf("kind %v was cleared: %+v", kind, st)
+		}
+	}
+	p := New("")
+	p.Add(&auth.Auth{UID: "u"})
+	p.Cooldown("u", CoolSoft, time.Hour, "temporary")
+	if !p.SafeClearCooldown("u") {
+		t.Fatal("existing account was not found")
+	}
+	st, _ := p.Status("u")
+	if st.Cooling || st.Reason != "" {
+		t.Fatalf("soft cooldown remains: %+v", st)
+	}
+	p.CooldownModel("u", "limited-model", time.Hour, "quota window")
+	if !p.SafeClearCooldown("u") {
+		t.Fatal("existing account was not found")
+	}
+	st, _ = p.Status("u")
+	if st.ModelCooldowns["limited-model"].RemainingSec == 0 {
+		t.Fatal("model quota cooldown was cleared")
+	}
+	p.Cooldown("u", CoolSoft, time.Hour, "temporary")
+	p.mu.Lock()
+	p.byUID["u"].authUntil = time.Now().Add(time.Hour)
+	p.byUID["u"].authRecovering = true
+	p.mu.Unlock()
+	if !p.SafeClearCooldown("u") {
+		t.Fatal("existing account was not found")
+	}
+	st, _ = p.Status("u")
+	if !st.Cooling || st.CoolKind != "auth" {
+		t.Fatalf("authentication isolation was cleared: %+v", st)
+	}
+}
+
 func TestNextDay4AMBoundaries(t *testing.T) {
 	cases := []struct {
 		name string

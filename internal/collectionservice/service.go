@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"time"
+	rr "workbuddy2api/internal/raccoonruntime"
 
 	"workbuddy2api/internal/auth"
 	"workbuddy2api/internal/collection"
@@ -21,6 +23,7 @@ import (
 
 type Service struct {
 	Manager  *collection.Manager
+	Raccoon  *rr.Runtime
 	Pool     *pool.Pool
 	Upstream *upstream.Client
 	Metrics  metricsstore.Backend
@@ -33,11 +36,14 @@ func New(store collection.Store, p *pool.Pool, up *upstream.Client, metrics metr
 	return NewWithOptions(store, p, up, metrics, lock, false)
 }
 
-func NewWithOptions(store collection.Store, p *pool.Pool, up *upstream.Client, metrics metricsstore.Backend, lock *sync.Mutex, startPaused bool) (*Service, error) {
+func NewWithOptions(store collection.Store, p *pool.Pool, up *upstream.Client, metrics metricsstore.Backend, lock *sync.Mutex, startPaused bool, runtimes ...*rr.Runtime) (*Service, error) {
 	if lock == nil {
 		lock = &sync.Mutex{}
 	}
 	s := &Service{Pool: p, Upstream: up, Metrics: metrics, AccountLock: lock}
+	if len(runtimes) > 0 {
+		s.Raccoon = runtimes[0]
+	}
 	m, err := collection.New(collection.Options{StartPaused: startPaused, Store: store, Run: s.run, UIDs: func() []string {
 		out := []string{}
 		for _, st := range p.List() {
@@ -45,6 +51,15 @@ func NewWithOptions(store collection.Store, p *pool.Pool, up *upstream.Client, m
 		}
 		return out
 	}, Eligible: func(uid string, allow bool) bool {
+		if id, ok := strings.CutPrefix(uid, "raccoon/"); ok {
+			if s.Raccoon == nil {
+				return false
+			}
+			ctx, stop := context.WithTimeout(context.Background(), 3*time.Second)
+			defer stop()
+			a, e := s.Raccoon.Get(ctx, id)
+			return e == nil && !a.Deleted && (allow || a.Enabled)
+		}
 		a := p.AuthByUID(uid)
 		return a != nil && (allow || !p.IsDisabled(uid))
 	}})
@@ -113,6 +128,33 @@ func (s *Service) refresh(ctx context.Context, a *auth.Auth, rejectedToken strin
 	return nil
 }
 func (s *Service) run(ctx context.Context, t collection.Target, previous collection.Snapshot) (json.RawMessage, error) {
+	if id, ok := strings.CutPrefix(t.UID, "raccoon/"); ok {
+		if s.Raccoon == nil {
+			return nil, obsolete()
+		}
+		if e := s.read(ctx, func() error {
+			return s.Raccoon.Refresh(ctx, id, t.Resource, collection.IncludesDisabled(ctx))
+		}); e != nil {
+			f := rr.Failure(e)
+			return nil, &collection.Failure{Kind: f.Code, Message: f.Code, Retryable: f.Code == "account_busy" || f.Code == "raccoon_network_error" || f.Code == "raccoon_upstream_error" || f.Code == "proxy_unavailable"}
+		}
+		a, e := s.Raccoon.Get(ctx, id)
+		if e != nil {
+			return nil, obsolete()
+		}
+		switch t.Resource {
+		case "tasks":
+			return marshal(a.Claim)
+		case "usage":
+			return marshal(map[string]any{"pages": 1, "records": len(a.Bills), "items": a.Bills, "updated_at": a.BillsAt})
+		case "models":
+			return marshal(a.Models)
+		case "balance":
+			return marshal(map[string]any{"available_points": a.Balance, "updated_at": a.BalanceAt})
+		default:
+			return marshal(map[string]any{"expires_at": a.Expires, "verified": !a.AuthFailed})
+		}
+	}
 	a := s.Pool.AuthByUID(t.UID)
 	if a == nil {
 		return nil, obsolete()

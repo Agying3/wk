@@ -1,6 +1,9 @@
 package server
 
 import (
+	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"strings"
 )
@@ -8,25 +11,43 @@ import (
 const maxAccountBatch = 100
 
 type accountBatchRequest struct {
-	UIDs   []string `json:"uids"`
-	Action string   `json:"action"`
-	Groups []string `json:"groups"`
-	Mode   string   `json:"mode"`
+	UIDs     []string            `json:"uids"`
+	Accounts *[]accountReference `json:"accounts"`
+	Action   string              `json:"action"`
+	Groups   []string            `json:"groups"`
+	Mode     string              `json:"mode"`
 }
 
 type accountBatchRow struct {
-	UID    string `json:"uid"`
-	Status string `json:"status"`
-	Detail string `json:"detail"`
+	UID       string `json:"uid"`
+	Provider  string `json:"provider,omitempty"`
+	AccountID string `json:"account_id,omitempty"`
+	Status    string `json:"status"`
+	Detail    string `json:"detail"`
+	Code      string `json:"code,omitempty"`
+	Retryable bool   `json:"retryable,omitempty"`
 }
 
-// Local mutations only: no provider requests, credentials or destructive
-// account deletion. Each request performs at most one persistence operation.
+// Local mutations only. The legacy uid branch preserves its one-write
+// persistence behavior; composite references use per-account receipts.
 func (h *Handler) accountBatch(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	var req accountBatchRequest
-	if err := jsonDecodeLimited(r, &req); err != nil {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
+	if err := decoder.Decode(&req); err != nil {
 		writeJSON(w, 400, map[string]string{"error": "请求格式不正确"})
+		return
+	}
+	if decoder.Decode(new(any)) != io.EOF {
+		writeJSON(w, 400, map[string]string{"error": "请求格式不正确"})
+		return
+	}
+	if req.Accounts != nil {
+		if len(req.UIDs) != 0 {
+			writeJSON(w, 400, map[string]string{"error": "accounts 与 uids 不能同时指定"})
+			return
+		}
+		h.accountReferenceBatch(w, r, req)
 		return
 	}
 	if len(req.UIDs) == 0 || len(req.UIDs) > maxAccountBatch {
@@ -67,6 +88,19 @@ func (h *Handler) accountBatch(w http.ResponseWriter, r *http.Request) {
 		account := h.cfg.Pool.AuthByUID(uid)
 		if account == nil {
 			row.Status, row.Detail = "failed", "账号不存在"
+		} else if req.Action == "groups" {
+			if err := h.ensureUnambiguousAccountID(r.Context(), uid); err != nil {
+				row.Status = "failed"
+				if errors.Is(err, errAmbiguousAccountID) {
+					row.Detail = "ambiguous_account_id"
+					row.Code = "ambiguous_account_id"
+				} else {
+					row.Detail = "账号状态暂不可用"
+					row.Code = "account_state_unavailable"
+				}
+			} else {
+				regions[uid] = account.Region()
+			}
 		} else {
 			regions[uid] = account.Region()
 		}
@@ -120,6 +154,72 @@ func (h *Handler) accountBatch(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+	}
+	writeJSON(w, 200, map[string]any{"results": rows, "stop": stop})
+}
+
+// Composite references are intentionally separate from the compatibility
+// branch above: a mixed batch has per-provider transactions and receipts.
+func (h *Handler) accountReferenceBatch(w http.ResponseWriter, r *http.Request, req accountBatchRequest) {
+	refs, err := normalizedRegistryRefs(*req.Accounts, maxAccountBatch)
+	if err != nil {
+		writeRegistryActionError(w, err)
+		return
+	}
+	switch req.Action {
+	case "enable", "disable", "clear-cooldown", "groups", "delete":
+	default:
+		writeJSON(w, 400, map[string]string{"error": "unsupported_account_action"})
+		return
+	}
+	mode := registryGroupMode(req.Mode)
+	if req.Action == "groups" && mode != "replace" && mode != "add" && mode != "remove" {
+		writeJSON(w, 400, map[string]string{"error": "invalid_group_mode"})
+		return
+	}
+	rows := make([]accountBatchRow, 0, len(refs))
+	stop := false
+	for _, ref := range refs {
+		if r.Context().Err() != nil {
+			stop = true
+			break
+		}
+		row := accountBatchRow{Provider: ref.Provider, AccountID: ref.AccountID, Status: "success", Detail: "操作成功"}
+		if req.Action == "clear-cooldown" {
+			if ref.Provider == "workbuddy" {
+				row.Detail = "冷却与熔断已清除"
+			} else if ref.Provider == "raccoon" {
+				row.Detail = "已清除本地冷却和熔断，保留授权、余额及上游账号和模型限制"
+			} else {
+				row.Detail = "已清临时冷却；认证、余额、显式配额窗口及熔断状态保留"
+			}
+		}
+		if ref.Provider == "workbuddy" {
+			row.UID = ref.AccountID
+		}
+		if err := h.registryLocalAction(r, ref, req.Action, req.Groups, mode); err != nil {
+			e := registryError(err)
+			row.Status = "failed"
+			row.Detail = e.code
+			row.Code = e.code
+			row.Retryable = e.retryable
+			if e.status >= 500 {
+				stop = true
+			}
+		}
+		rows = append(rows, row)
+		if stop {
+			break
+		}
+	}
+	// Every selected item has an identity-bearing receipt, including work not
+	// attempted after cancellation or a storage failure.
+	for _, ref := range refs[len(rows):] {
+		row := accountBatchRow{Provider: ref.Provider, AccountID: ref.AccountID, Status: "skipped", Detail: "batch_stopped", Code: "batch_stopped", Retryable: true}
+		if ref.Provider == "workbuddy" {
+			row.UID = ref.AccountID
+		}
+		rows = append(rows, row)
 	}
 	writeJSON(w, 200, map[string]any{"results": rows, "stop": stop})
 }

@@ -34,6 +34,7 @@ import PromptGuardPage, { PromptGuardNotice } from './pages/PromptGuard';
 import RequestSummaryNotice from './components/RequestSummaryNotice';
 import { buildRequestQuery, hasRequestSummary, statisticsFromSummary } from './lib/requestStatistics';
 import { loadDashboardData } from './lib/dashboardLoad';
+import { createScheduleDraft } from './lib/consoleState';
 
 const { Header, Sider, Content } = Layout;
 const { Title, Text, Paragraph } = Typography;
@@ -96,6 +97,8 @@ function Console() {
   // 表现为"点了按钮没有任何反馈"。必须改用 App 上下文提供的实例。
   const { message } = AntApp.useApp();
   const [form] = Form.useForm();
+  const scheduleDraft = useRef(null);
+  if (!scheduleDraft.current) scheduleDraft.current = createScheduleDraft();
   // apiKey 只保存在组件状态里（不落 Web Storage，见文件顶部说明）：
   // 刷新页面后需要重新输入，这是有意的取舍 —— 换取 key 不被同源脚本读取。
   const [apiKey, setApiKey] = useState('');
@@ -133,8 +136,10 @@ function Console() {
       // existing/disabled 用于"该手机号已在号池中"的确认弹窗。
       const error = Error(body?.error?.message || body?.error || `${response.status}`);
       error.status = response.status;
+      error.code = typeof body?.error?.code === 'string' && /^[a-z][a-z0-9_]{0,80}$/.test(body.error.code) ? body.error.code : '';
       error.retryable = body?.retryable === true;
       error.reason = body?.reason || '';
+      error.jobID = typeof body?.job_id === 'string' ? body.job_id : '';
       error.existing = body?.existing === true;
       error.existingUid = body?.uid || '';
       error.existingNickname = body?.nickname || '';
@@ -242,12 +247,7 @@ function Console() {
   }, [apiKey, dashboardWindow, locked]);
 
   useEffect(() => {
-    form.setFieldsValue({
-      checkin: (config.checkin_hours || []).join(','),
-      keepalive: (config.keepalive_hours || []).join(','),
-      travel: (config.travel_hours || []).join(','),
-      activity: (config.activity_hours || []).join(','),
-    });
+    form.setFieldsValue(scheduleDraft.current.sync(config));
   }, [config, form]);
 
   // hash 路由：切换页面时写回地址栏；浏览器前进/后退（hashchange）时同步
@@ -317,6 +317,7 @@ function Console() {
       const result = await api('/admin/config', {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(nextConfig),
       });
+      scheduleDraft.current.saved(values, form.getFieldsValue());
       setConfig(current => ({ ...current, ...(result.schedule || nextConfig) }));
       message.success(result.restart_required ? '配置已保存，重启后生效' : '配置已保存并即时生效');
     } catch (error) {
@@ -661,7 +662,7 @@ function Console() {
       children: (
         <Space direction="vertical" size={16} style={{ width: '100%' }}>
           <Card title="定时任务">
-            <Form form={form} layout="inline" onFinish={saveConfig}>
+            <Form form={form} layout="inline" onFinish={saveConfig} onValuesChange={changed => scheduleDraft.current.changed(changed)}>
               <Form.Item name="checkin" label="签到小时"><Input placeholder="9,21" style={{ width: 90 }} /></Form.Item>
               <Form.Item name="travel" label="旅行小时"><Input placeholder="9,21" style={{ width: 90 }} /></Form.Item>
               <Form.Item name="activity" label="活跃上报小时"><Input placeholder="10" style={{ width: 70 }} /></Form.Item>

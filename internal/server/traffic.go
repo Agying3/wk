@@ -8,8 +8,10 @@ import (
 	"net/url"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
+	"workbuddy2api/internal/codeartsruntime"
 	"workbuddy2api/internal/reqproxy"
 	"workbuddy2api/internal/traffic"
 	"workbuddy2api/internal/upstream"
@@ -105,6 +107,22 @@ func (h *Handler) beginTrafficAttempt(ctx context.Context, st *chatStat, uid, na
 	})
 }
 
+// Protocol setup selects the route before runtime admission finishes. Capture
+// that choice without starting traffic accounting until a real send begins.
+func (h *Handler) codeArtsTrafficContext(ctx context.Context, st *chatStat, uid, name string) context.Context {
+	var selected *url.URL
+	ctx = upstream.WithProxyObserver(ctx, func(proxy *url.URL) { selected = proxy })
+	return codeartsruntime.WithChatAttemptObserver(ctx, func() func(error) {
+		attemptCtx := h.beginTrafficAttempt(ctx, st, uid, name, time.Now())
+		upstream.ObserveSelectedProxy(attemptCtx, selected)
+		return func(err error) {
+			if err != nil {
+				st.finishTrafficAttempt(traffic.Counters{Completed: 1, Failures: 1, CreditUnknownRequests: 1})
+			}
+		}
+	})
+}
+
 func (s *chatStat) finishTraffic(status int, elapsed time.Duration) {
 	c := traffic.Counters{Completed: 1, InputTokens: int64(s.inputTokens), OutputTokens: int64(maxInt(s.toks, 0)), TotalTokens: int64(s.totalTokens),
 		CacheReadTokens: int64(s.cacheRead), CacheWriteTokens: int64(s.cacheWrite), ToolCalls: int64(s.toolCalls), LatencyMillis: elapsed.Seconds() * 1000}
@@ -121,7 +139,13 @@ func (s *chatStat) finishTraffic(status int, elapsed time.Duration) {
 		c.TTFBSamples = 1
 		c.TTFBMillis = s.ttfb.Seconds() * 1000
 	}
-	switch s.creditSource {
+	// Legacy traffic counters aggregate WorkBuddy credits across accounts and
+	// providers. Raccoon points have a separate request-log summary.
+	source := s.creditSource
+	if strings.HasPrefix(s.model, "raccoon/") {
+		source = "unknown"
+	}
+	switch source {
 	case "upstream":
 		c.CreditsUpstream = s.creditsConsumed
 	case "estimated":

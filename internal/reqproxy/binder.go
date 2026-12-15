@@ -176,6 +176,11 @@ type NodeDiff struct {
 func (p *Pool) SetNodes(nodes []NodeSpec) NodeDiff {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.setNodesLocked(nodes)
+}
+
+// setNodesLocked requires the shared Store/Pool transaction to already be held.
+func (p *Pool) setNodesLocked(nodes []NodeSpec) NodeDiff {
 	// 节点池整体替换前刷新分组索引：GroupID 变化判重依赖最新的 region 定义。
 	p.rebuildGroupIndexLocked()
 	diff := NodeDiff{}
@@ -352,69 +357,7 @@ func (p *Pool) Assign(uid, region string) (int, *KernelOp, error) {
 		return 0, nil, ErrNoNode
 	}
 
-	// 槽位选择（流量预算模型，v2）：
-	//   剩余预算 = slot_budget_rpm − slotRPM − 节点侧约束 nodeRPM/节点槽数
-	//   热账号（uidRPM 高）只能进剩余预算足够的槽；冷账号可填充。
-	//   accounts_per_node 退化为硬上限兜底（窗口信号失灵时不至于全挤一个槽）。
-	//   窗口全零（冷启动/重启）时自然退化为旧行为，几分钟内信号出现。
-	// 槽位过滤追加分组约束（D3+D4）：槽位指向的节点必须能服务该 region
-	// 且在该账号允许的分组内。
-	apn := p.store.st.Rules.AccountsPerNode
-	budget := p.store.st.Rules.SlotBudgetRPM
-	if budget <= 0 {
-		budget = 60
-	}
-	uidRPM := p.uidRPMLocked(uid) // -1 = 新账号无历史
-	if uidRPM < 0 {
-		uidRPM = float64(budget) / 10 // 冷启动占位：中位数试探，首个窗口后自动修正
-	}
-
-	var target *Slot
-	var joinable []*Slot
-	for _, s := range p.slots {
-		if s.Region != region {
-			continue
-		}
-		if s.NodeID == "" {
-			continue
-		}
-		n, alive := p.nodes[s.NodeID]
-		if !alive {
-			continue
-		}
-		if !p.nodeServesRegionLocked(*n, region) || !nodeAllowedGroup(*n, allowed) {
-			continue
-		}
-		joinable = append(joinable, s)
-	}
-	// 评分 = 剩余预算（大者优先）；并列时账号占用少者优先；再并列槽位 ID（确定性）
-	nodeSlotCount := map[string]int{}
-	for _, s := range joinable {
-		nodeSlotCount[s.NodeID]++
-	}
-	slotBudgetLeft := func(s *Slot) float64 {
-		nodeShare := 0.0 // 节点侧占用：把节点流量均摊到它的槽位数上
-		if c := nodeSlotCount[s.NodeID]; c > 0 {
-			nodeShare = p.nodeRPMLocked(s.NodeID) / float64(c)
-		}
-		return float64(budget) - p.slotRPMLocked(s.ID) - nodeShare
-	}
-	var bestLeft float64
-	for _, s := range joinable {
-		if apn > 0 && p.slotCountLocked(s.ID) >= apn {
-			continue // 硬上限
-		}
-		left := slotBudgetLeft(s)
-		if left < uidRPM {
-			continue // 预算不足以容纳该账号的当前热度
-		}
-		if target == nil || left > bestLeft ||
-			(left == bestLeft && p.slotCountLocked(s.ID) < p.slotCountLocked(target.ID)) ||
-			(left == bestLeft && p.slotCountLocked(s.ID) == p.slotCountLocked(target.ID) && s.ID < target.ID) {
-			target = s
-			bestLeft = left
-		}
-	}
+	target := p.joinableSlotLocked(uid, region, allowed, "", 0)
 
 	if target != nil {
 		p.bindngs[uid] = Binding{SlotID: target.ID, Since: time.Now()}
@@ -949,4 +892,117 @@ func (p *Pool) RollbackAssign(uid, slotID string) string {
 // StableNodeID 导出稳定 ID 构造（Manager 用）。
 func StableNodeID(subID, name string) string {
 	return fmt.Sprintf("node_%s_%s", shortHash(subID+"|"+name), sanitize(name))
+}
+
+func (p *Pool) joinableSlotLocked(uid, region string, allowed map[string]bool, requested string, pending int) *Slot {
+	// 槽位选择（流量预算模型，v2）：
+	//   剩余预算 = slot_budget_rpm − slotRPM − 节点侧约束 nodeRPM/节点槽数
+	//   热账号（uidRPM 高）只能进剩余预算足够的槽；冷账号可填充。
+	//   accounts_per_node 退化为硬上限兜底（窗口信号失灵时不至于全挤一个槽）。
+	//   窗口全零（冷启动/重启）时自然退化为旧行为，几分钟内信号出现。
+	// 槽位过滤追加分组约束（D3+D4）：槽位指向的节点必须能服务该 region
+	// 且在该账号允许的分组内。
+	apn := p.store.st.Rules.AccountsPerNode
+	budget := p.store.st.Rules.SlotBudgetRPM
+	if budget <= 0 {
+		budget = 60
+	}
+	uidRPM := p.uidRPMLocked(uid) // -1 = 新账号无历史
+	if uidRPM < 0 {
+		uidRPM = float64(budget) / 10 // 冷启动占位：中位数试探，首个窗口后自动修正
+	}
+
+	var target *Slot
+	var joinable []*Slot
+	for _, s := range p.slots {
+		if s.Region != region {
+			continue
+		}
+		if s.NodeID == "" {
+			continue
+		}
+		n, alive := p.nodes[s.NodeID]
+		if !alive {
+			continue
+		}
+		if !p.nodeServesRegionLocked(*n, region) || !nodeAllowedGroup(*n, allowed) {
+			continue
+		}
+		joinable = append(joinable, s)
+	}
+	// 评分 = 剩余预算（大者优先）；并列时账号占用少者优先；再并列槽位 ID（确定性）
+	nodeSlotCount := map[string]int{}
+	for _, s := range joinable {
+		nodeSlotCount[s.NodeID]++
+	}
+	slotBudgetLeft := func(s *Slot) float64 {
+		nodeShare := 0.0 // 节点侧占用：把节点流量均摊到它的槽位数上
+		if c := nodeSlotCount[s.NodeID]; c > 0 {
+			nodeShare = p.nodeRPMLocked(s.NodeID) / float64(c)
+		}
+		return float64(budget) - p.slotRPMLocked(s.ID) - nodeShare
+	}
+	var bestLeft float64
+	for _, s := range joinable {
+		if requested != "" && s.ID != requested {
+			continue
+		}
+		if apn > 0 && p.slotCountLocked(s.ID)+pending >= apn {
+			continue // 硬上限
+		}
+		left := slotBudgetLeft(s)
+		if left < uidRPM {
+			continue // 预算不足以容纳该账号的当前热度
+		}
+		if target == nil || left > bestLeft ||
+			(left == bestLeft && p.slotCountLocked(s.ID) < p.slotCountLocked(target.ID)) ||
+			(left == bestLeft && p.slotCountLocked(s.ID) == p.slotCountLocked(target.ID) && s.ID < target.ID) {
+			target = s
+			bestLeft = left
+		}
+	}
+
+	return target
+}
+
+// MatchImportSlot never creates a slot, changes a node or overrides a binding.
+// Preview checks the proposed groups. Commit checks current membership as well.
+func (m *Manager) MatchImportSlot(uid, region, slot string, allowed map[string]bool, commit bool, pending int) bool {
+	if slot == "" || uid == "" {
+		return false
+	}
+	matched := m.pool.matchImportSlot(uid, region, slot, allowed, commit, pending)
+	return matched && m.SharedError() == nil
+}
+
+func (p *Pool) matchImportSlot(uid, region, slot string, allowed map[string]bool, commit bool, pending int) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.mu.err != nil || !p.store.st.Enabled || slot == "" {
+		return false
+	}
+	if _, bound := p.bindngs[uid]; bound {
+		return false
+	}
+	if commit || pending < 0 {
+		pending = 0
+	}
+	target := p.joinableSlotLocked(uid, region, allowed, slot, pending)
+	if target == nil {
+		return false
+	}
+	if commit && p.groupResolver != nil && !nodeAllowedGroup(*p.nodes[target.NodeID], p.groupResolver.AllowedProxyGroups(uid)) {
+		return false
+	}
+	for _, n := range p.candidatesLocked(region, allowed) {
+		if n.ID != target.NodeID {
+			continue
+		}
+		if commit {
+			p.bindngs[uid] = Binding{SlotID: target.ID, Since: time.Now()}
+			p.persistLocked()
+		}
+		return true
+	}
+	return false
 }

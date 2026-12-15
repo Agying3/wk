@@ -79,6 +79,8 @@ func AggregateWithID(r io.Reader, fallbackID string) (map[string]any, error) {
 		refusal       strings.Builder
 		role          = "assistant"
 		finishReason  = "stop"
+		finished      bool
+		gotDone       bool
 		usage         map[string]any
 		gotAnyContent bool
 		validEvents   int
@@ -98,6 +100,16 @@ func AggregateWithID(r io.Reader, fallbackID string) (map[string]any, error) {
 		accumulated += len(s)
 		return nil
 	}
+	mergeCall := func(merged, delta map[string]any) error {
+		fn, _ := delta["function"].(map[string]any)
+		args, _ := fn["arguments"].(string)
+		if accumulated+len(args) > maxAccumulatedBytes {
+			return errAccumulatedTooLarge
+		}
+		accumulated += len(args)
+		mergeToolCallDelta(merged, delta)
+		return nil
+	}
 	for {
 		line, err := readBoundedLine(br, maxSSELineBytes)
 		if err != nil && err != io.EOF {
@@ -108,11 +120,12 @@ func AggregateWithID(r io.Reader, fallbackID string) (map[string]any, error) {
 			payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 			if payload == "[DONE]" {
 				// 上游显式结束：停止读取，DONE 之后的任何数据一律忽略。
+				gotDone = true
 				break
 			} else {
 				var chunk map[string]any
 				if json.Unmarshal([]byte(payload), &chunk) == nil {
-					if rawErr, ok := chunk["error"]; ok {
+					if rawErr, failed := sseError(chunk, []byte(payload)); failed {
 						return nil, fmt.Errorf("upstream returned an error: %v", rawErr)
 					}
 					// 有效事件计数：仅 JSON 解析成功的数据帧计入（解析失败沿用静默 continue）。
@@ -140,6 +153,7 @@ func AggregateWithID(r io.Reader, fallbackID string) (map[string]any, error) {
 							}
 							if fr, ok := c["finish_reason"].(string); ok && fr != "" {
 								finishReason = fr
+								finished = true
 							}
 							if delta, ok := c["delta"].(map[string]any); ok {
 								if r2, ok := delta["role"].(string); ok && r2 != "" {
@@ -177,7 +191,9 @@ func AggregateWithID(r io.Reader, fallbackID string) (map[string]any, error) {
 											toolCalls[idx] = merged
 											toolOrder = append(toolOrder, idx)
 										}
-										mergeToolCallDelta(merged, call)
+										if err := mergeCall(merged, call); err != nil {
+											return nil, err
+										}
 									}
 								}
 								if _, modern := delta["tool_calls"]; !modern {
@@ -196,7 +212,9 @@ func AggregateWithID(r io.Reader, fallbackID string) (map[string]any, error) {
 											toolCalls[idx] = merged
 											toolOrder = append(toolOrder, idx)
 										}
-										mergeToolCallDelta(merged, call)
+										if err := mergeCall(merged, call); err != nil {
+											return nil, err
+										}
 									}
 								}
 							}
@@ -234,7 +252,9 @@ func AggregateWithID(r io.Reader, fallbackID string) (map[string]any, error) {
 											toolCalls[idx] = merged
 											toolOrder = append(toolOrder, idx)
 										}
-										mergeToolCallDelta(merged, call)
+										if err := mergeCall(merged, call); err != nil {
+											return nil, err
+										}
 									}
 								}
 							}
@@ -251,6 +271,21 @@ func AggregateWithID(r io.Reader, fallbackID string) (map[string]any, error) {
 		// 上游返回 200 但没有任何有效数据事件（空流/只有 [DONE]/只有注释行）：
 		// 不再合成空 content 的假成功响应，直接报错，由 handler 映射为 502 upstream_parse。
 		return nil, fmt.Errorf("upstream stream contained no valid data events")
+	}
+	if len(toolOrder) > 0 {
+		if !finished {
+			return nil, fmt.Errorf("upstream stream contained a truncated tool call")
+		}
+		for _, call := range toolCalls {
+			fn, _ := call["function"].(map[string]any)
+			args, _ := fn["arguments"].(string)
+			if !json.Valid([]byte(args)) {
+				return nil, fmt.Errorf("upstream stream contained a truncated tool call")
+			}
+		}
+	}
+	if !finished && !gotDone {
+		return nil, fmt.Errorf("upstream stream ended before completion")
 	}
 	// Some reasoning models occasionally finish without a normal content
 	// delta, while returning useful text only in refusal or reasoning_content.
@@ -363,6 +398,26 @@ func mergeToolCallDelta(merged, delta map[string]any) {
 			mf["arguments"] = v
 		}
 	}
+}
+
+// sseError recognizes the provider's business envelope as well as OpenAI errors.
+// It does not classify account health or introduce a retry policy. Content and
+// tool arguments are never searched: BusinessCode only walks envelope fields.
+func sseError(obj map[string]any, raw []byte) (any, bool) {
+	if value := obj["error"]; value != nil {
+		return value, true
+	}
+	if code := BusinessCode(raw); code != 0 {
+		message, _ := obj["msg"].(string)
+		if message == "" {
+			message, _ = obj["message"].(string)
+		}
+		if message == "" {
+			message = fmt.Sprintf("upstream returned business error %d", code)
+		}
+		return map[string]any{"type": "upstream_error", "code": code, "message": message}, true
+	}
+	return nil, false
 }
 
 // sortInts 升序排序（避免引 sort 包只为三行）。
@@ -604,8 +659,12 @@ func streamNormalizedWithID(w http.ResponseWriter, r io.Reader, fallbackID strin
 		var obj map[string]any
 		valid := 0
 		if json.Unmarshal([]byte(payload), &obj) == nil {
-			if rawErr, ok := obj["error"]; ok {
+			if rawErr, failed := sseError(obj, []byte(payload)); failed {
 				protocolError = fmt.Sprint(rawErr)
+				if obj["error"] == nil {
+					raw, _ := json.Marshal(map[string]any{"error": rawErr})
+					payload = string(raw)
+				}
 				if err := writeRawPayload(w, payload, fl); err != nil {
 					return 0, err
 				}

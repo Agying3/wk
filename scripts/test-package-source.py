@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 import importlib.util
 import json
+import os
 from pathlib import Path
 import tarfile
 import tempfile
@@ -43,7 +44,12 @@ class SourceInventoryTests(unittest.TestCase):
             vendor.mkdir()
             (vendor / "modules.txt").write_text("# vendored fixture")
             output = Path(temporary) / "source.tar.gz"
-            module.package(root.resolve(), output, vendor)
+            previous_umask = os.umask(0o077)
+            try:
+                module.package(root.resolve(), output, vendor)
+            finally:
+                os.umask(previous_umask)
+            self.assertEqual(output.stat().st_mode & 0o777, 0o644)
             with tarfile.open(output) as archive:
                 names = archive.getnames()
                 self.assertNotIn("config.json", names)

@@ -4,6 +4,7 @@ import { CloudSyncOutlined } from '@ant-design/icons';
 import { freshness, isActive, pollCollection, progress, resourceLabels, stateLabels } from '../lib/collection';
 
 const { Text } = Typography;
+const raccoonLabels = { ...resourceLabels, usage: '最近积分流水（最多 60 条）', tasks: '每日积分领取状态', credential: '检查凭据（不续期）' };
 const colors = { success: 'green', completed: 'green', failed: 'red', interrupted: 'orange', running: 'blue', backoff: 'orange' };
 export const CollectionTag = ({ status }) => <Tag color={colors[status]}>{stateLabels[status] || status}</Tag>;
 export const JobProgress = ({ job }) => <div className="collection-progress"><Progress percent={progress(job)} status={isActive(job) ? 'active' : job.failed ? 'exception' : 'normal'} /><Space wrap><span>已处理 {job.done} / {job.total}</span><Tag color="blue">执行中 {job.running}</Tag><Tag color="green">成功 {job.success}</Tag><Tag color="red">失败 {job.failed}</Tag><Tag>跳过 {job.skipped}</Tag><Tag>取消 {job.cancelled}</Tag></Space></div>;
@@ -28,7 +29,7 @@ export function CollectionJob({ api, id, onClose, onComplete }) {
     {body ? <><Space wrap><CollectionTag status={body.job.status} /><Text copyable>{id}</Text><Tag>{body.job.source === 'manual' ? '管理员发起' : body.job.source === 'startup' ? '启动采集' : body.job.source === 'action' ? '操作后采集' : '定时采集'}</Tag></Space><JobProgress job={body.job} /><Space wrap style={{ margin: '16px 0' }}>{isActive(body.job) ? <Button onClick={cancel} disabled={body.job.status === 'cancelling'}>取消尚未开始项</Button> : <Button disabled={!body.job.failed} onClick={retry}>重试失败项</Button>}<Select aria-label="采集结果筛选" value={status} onChange={v => { setStatus(v); setPage(1); }} options={[{ value: '', label: '全部结果' }, ...['queued', 'running', 'backoff', 'success', 'failed', 'skipped', 'cancelled', 'interrupted'].map(value => ({ value, label: stateLabels[value] }))]} /></Space>
       <Alert type="info" showIcon message="任务在服务器执行，离开页面后继续。取消只停止尚未开始项；服务重启后未完成项会标记为中断。" />
       <Table rowKey={i => `${i.uid}/${i.resource}`} size="small" scroll={{ x: 650 }} dataSource={body.items} pagination={{ current: page, total: body.total_items, pageSize: 25, showSizeChanger: false, onChange: setPage }} columns={[
-        { title: '账号 UID', dataIndex: 'uid', ellipsis: true, width: 200 }, { title: '资源', dataIndex: 'resource', render: r => resourceLabels[r], width: 120 }, { title: '状态', dataIndex: 'status', render: s => <CollectionTag status={s} />, width: 110 }, { title: '尝试', dataIndex: 'attempts', width: 70 }, { title: '结果 / 原因', render: (_, i) => i.error || (i.next_retry_at ? `下次重试 ${new Date(i.next_retry_at * 1000).toLocaleTimeString()}` : '—') },
+        { title: '账号 UID', dataIndex: 'uid', ellipsis: true, width: 200 }, { title: '资源', dataIndex: 'resource', render: (r, row) => (row.uid?.startsWith('raccoon/') ? raccoonLabels : resourceLabels)[r], width: 120 }, { title: '状态', dataIndex: 'status', render: s => <CollectionTag status={s} />, width: 110 }, { title: '尝试', dataIndex: 'attempts', width: 70 }, { title: '结果 / 原因', render: (_, i) => i.error || (i.next_retry_at ? `下次重试 ${new Date(i.next_retry_at * 1000).toLocaleTimeString()}` : '—') },
       ]} /></> : <Empty description={error ? '无法读取任务' : '正在读取任务…'} />}
   </Drawer>;
 }
@@ -36,6 +37,7 @@ export function CollectionJob({ api, id, onClose, onComplete }) {
 export function CollectionLaunch({ api, uids = [], title = '全部账号', initialResources = ['balance'], onComplete, children, disabled }) {
   const { message } = App.useApp();
   const [open, setOpen] = useState(false), [resources, setResources] = useState(initialResources), [includeDisabled, setIncludeDisabled] = useState(false), [busy, setBusy] = useState(false), [jobID, setJobID] = useState('');
+  const raccoon = uids.length > 0 && uids.every(uid => uid.startsWith('raccoon/'));
   const submit = async () => {
     setBusy(true);
     try { const result = await api('/admin/collection/jobs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ uids, resources, include_disabled: includeDisabled }) }); setJobID(result.job_id); setOpen(false); window.dispatchEvent(new CustomEvent('collection-started', { detail: result.job_id })); }
@@ -44,9 +46,9 @@ export function CollectionLaunch({ api, uids = [], title = '全部账号', initi
   return <><Button aria-label={typeof children === 'string' ? children : '在线采集'} icon={<CloudSyncOutlined />} disabled={disabled} onClick={() => setOpen(true)}>{children || '在线采集'}</Button>
     <Modal zIndex={1350} title="在线采集上游数据" open={open} onCancel={() => setOpen(false)} onOk={submit} confirmLoading={busy} okText="开始采集" cancelText="取消" okButtonProps={{ disabled: !resources.length }}>
       <p>范围：<strong>{title}</strong>{uids.length > 0 && `（${uids.length} 个账号）`}</p>
-      <Checkbox.Group value={resources} onChange={setResources} options={Object.entries(resourceLabels).map(([value, label]) => ({ value, label }))} />
+      <Checkbox.Group value={resources} onChange={setResources} options={Object.entries(raccoon ? raccoonLabels : resourceLabels).map(([value, label]) => ({ value, label }))} />
       <div style={{ margin: '20px 0' }}><Space><Switch aria-label="包含禁用账号" checked={includeDisabled} onChange={setIncludeDisabled} /><span>包含禁用账号（仅查询，不启用）</span></Space></div>
-      <Alert type="info" showIcon message="会发送真实上游查询。凭证即将到期时会续期并保存，禁用账号仅检查现有凭证。不会签到、领奖或发送对话。" />
+      <Alert type="info" showIcon message={raccoon ? "将向商汤查询所选数据。凭据检查会读取模型目录，只查询领取状态，不会领取积分、续期或发送对话。" : "会发送真实上游查询。凭证即将到期时会续期并保存，禁用账号仅检查现有凭证。不会签到、领奖或发送对话。"} />
     </Modal><CollectionJob api={api} id={jobID} onClose={() => setJobID('')} onComplete={onComplete} /></>;
 }
 

@@ -8,14 +8,17 @@
 //	GET  /admin/growth/jobs/{id}              → 进度快照（可反复查，幂等）
 //	GET  /admin/growth/jobs?active=1          → 进行中的任务（页面加载时恢复进度条）
 //
-// 任务注册表在内存（单副本部署，重启丢进度可接受——动作本身幂等，重跑即恢复）。
+// 进度注册表在内存；账号流水线另有持久恢复意图，重启先重查上游/台账。
+// 标记不是每个上游动作的事务日志，不能保证崩溃边界上的动作恰好执行一次。
 package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"sort"
 	"sync"
 	"time"
@@ -46,7 +49,9 @@ type growthJob struct {
 	// phase 粗粒度阶段：running / done / failed / cancelled。
 	phase string
 	// error 整体失败原因（列表拉不到之类）。
-	errMsg string
+	errMsg        string
+	admissionErr  string
+	admissionCode string
 }
 
 // growthJobItem 单项结果。
@@ -87,6 +92,9 @@ func (j *growthJob) snapshot() map[string]any {
 	}
 	if j.errMsg != "" {
 		snap["error"] = j.errMsg
+	}
+	if j.admissionCode != "" {
+		snap["error_code"] = j.admissionCode
 	}
 	return snap
 }
@@ -150,6 +158,29 @@ func (j *growthJob) finish(phase, errMsg string) {
 	j.finishedAt = time.Now()
 	j.current = ""
 	j.mu.Unlock()
+}
+
+func (j *growthJob) rejectAdmission(err error) {
+	j.mu.Lock()
+	j.admissionCode = "growth_marker_unavailable"
+	j.admissionErr = "成长任务未入队：恢复标记或执行队列不可用，请恢复存储并核对后重试"
+	if errors.Is(err, errGrowthRunnerClosed) {
+		j.admissionCode, j.admissionErr = "growth_queue_closed", "成长任务未入队：执行队列已停止，请稍后重试"
+	}
+	j.phase, j.errMsg, j.finishedAt = "failed", j.admissionErr, time.Now()
+	j.mu.Unlock()
+}
+
+func (j *growthJob) admissionErrorCode() string {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.admissionCode
+}
+
+func (j *growthJob) admissionFailure() string {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.admissionErr
 }
 
 // ---------------------------------------------------------------------------
@@ -249,52 +280,142 @@ func (h *Handler) growthJobMarkPath() string { return h.cfg.GrowthJobMarkPath }
 
 // writeGrowthJobMark 原子写标记文件（待跑清单快照）。空清单不写文件
 // （避免残留 {"pending":[]}——恢复读不到即视为无任务，与删除语义一致）。
-func (h *Handler) writeGrowthJobMark(pending []string) {
-	path := h.growthJobMarkPath()
-	if path == "" || len(pending) == 0 {
-		return
+func (h *Handler) writeGrowthJobMark(pending []string) error {
+	if h.growthJobMarkPath() == "" || len(pending) == 0 {
+		return nil
 	}
+	return h.writeGrowthJobMarkSnapshot(pending)
+}
+
+func (h *Handler) writeGrowthJobMarkSnapshot(pending []string) error {
+	path := h.growthJobMarkPath()
 	mark := growthJobMark{Mode: "all", Pending: pending, Started: time.Now().Format(time.RFC3339)}
 	raw, err := json.MarshalIndent(mark, "", "  ")
 	if err != nil {
-		return
+		return err
 	}
-	_ = writeFileAtomic(path, append(raw, '\n'), 0600)
+	// Unlike mounted config files, a recovery marker must never fall back to
+	// truncating the old intent in place when atomic replacement fails.
+	f, err := os.CreateTemp(filepath.Dir(path), ".growth-job-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if err = f.Chmod(0600); err == nil {
+		_, err = f.Write(append(raw, '\n'))
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(f.Name(), path)
 }
 
 // clearGrowthJobMark 批跑全部结束时删除标记。
-func (h *Handler) clearGrowthJobMark() {
-	path := h.growthJobMarkPath()
-	if path == "" {
-		return
-	}
-	_ = os.Remove(path)
+func (h *Handler) clearGrowthJobMark() error {
+	return h.clearGrowthJobMarkWith(os.Remove)
 }
 
-// readGrowthJobMark 读启动残留标记（无文件/损坏返回 nil）。
-func (h *Handler) readGrowthJobMark() *growthJobMark {
+func (h *Handler) clearGrowthJobMarkWith(remove func(string) error) error {
 	path := h.growthJobMarkPath()
 	if path == "" {
 		return nil
 	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
+	// Persist an empty intent before unlinking. If unlink fails, restart sees
+	// a completed queue instead of replaying an obsolete account list.
+	if err := h.writeGrowthJobMarkEmpty(); err != nil {
+		return err
+	}
+	err := remove(path)
+	if os.IsNotExist(err) {
 		return nil
+	}
+	return err
+}
+
+// Empty tombstones are valid completed queues (including a failed unlink).
+func (h *Handler) writeGrowthJobMarkEmpty() error {
+	path := h.growthJobMarkPath()
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	return h.writeGrowthJobMarkSnapshot(nil)
+}
+
+// readGrowthJobMark retains the compact helper used by offline assertions.
+func (h *Handler) readGrowthJobMark() *growthJobMark {
+	mark, _ := h.readGrowthJobMarkChecked()
+	return mark
+}
+
+// Missing is normal; unreadable, malformed and unsupported intents are errors.
+func (h *Handler) readGrowthJobMarkChecked() (*growthJobMark, error) {
+	path := h.growthJobMarkPath()
+	if path == "" {
+		return nil, nil
+	}
+	raw, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
 	}
 	var mark growthJobMark
-	if json.Unmarshal(raw, &mark) != nil || len(mark.Pending) == 0 {
-		return nil
+	if err := json.Unmarshal(raw, &mark); err != nil {
+		return nil, err
 	}
-	return &mark
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, err
+	}
+	if _, ok := fields["pending"]; !ok {
+		return nil, fmt.Errorf("missing growth recovery pending accounts")
+	}
+	if mark.Mode != "all" {
+		return nil, fmt.Errorf("unsupported growth recovery mode")
+	}
+	seen := map[string]bool{}
+	unique := make([]string, 0, len(mark.Pending))
+	for _, uid := range mark.Pending {
+		if uid == "" {
+			return nil, fmt.Errorf("invalid growth recovery account")
+		}
+		if !seen[uid] {
+			seen[uid] = true
+			unique = append(unique, uid)
+		}
+	}
+	mark.Pending = unique
+	if len(unique) == 0 {
+		return nil, nil
+	}
+	return &mark, nil
 }
 
 // ResumeGrowthJobsAfterRestart 重启恢复入口（main 启动完成后调用）。
 // 检测到残留标记（上次进程死在批跑半路）时，把剩余账号重新提交到执行池：
-//   - 账号按标记里的 Pending 顺序重查（禁用/移除/global 的自然过滤）
-//   - 动作幂等：上次已完成的项这次秒级跳过
-//   - 立即清除旧标记并入队（入队即同步标记），避免二次重启叠加
+//   - 账号按 Pending 顺序重查（移除/无凭证/global 的自然过滤）
+//   - 上游/台账已确认完成的项跳过；未确认的动作不承诺恰好执行一次
+//   - 保留旧意图，待重新入队持久化成功后再移交恢复清单
 func (h *Handler) ResumeGrowthJobsAfterRestart() {
-	mark := h.readGrowthJobMark()
+	mark, err := h.readGrowthJobMarkChecked()
+	if err != nil {
+		h.initGrowthRunner()
+		h.growthRunner.mu.Lock()
+		h.growthRunner.markReadErr, h.growthRunner.persistErr = err, err
+		h.growthRunner.mu.Unlock()
+		log.Printf("growth: 恢复标记不可读或损坏；保留原文件并拒绝新流水线，请恢复存储后核对")
+		return
+	}
 	if mark == nil {
 		return
 	}
@@ -312,8 +433,9 @@ func (h *Handler) ResumeGrowthJobsAfterRestart() {
 	log.Printf("growth: 检测到重启前未完成的批跑标记（%d 个待跑账号），自动恢复", len(mark.Pending))
 	if len(accounts) == 0 {
 		h.initGrowthRunner()
-		h.syncGrowthMark()
-		log.Printf("growth: 待跑账号均已不可用，标记清除")
+		if err := h.syncGrowthMark(); err == nil {
+			log.Printf("growth: 待跑账号均已不可用，标记清除")
+		}
 		return
 	}
 	job := h.growthJobs.newJob("", "all")
@@ -324,8 +446,12 @@ func (h *Handler) ResumeGrowthJobsAfterRestart() {
 	for _, a := range accounts {
 		h.growthRunner.restoring = append(h.growthRunner.restoring, a.Snapshot().UID)
 	}
-	h.growthRunner.syncLocked()
+	err = h.growthRunner.syncLocked()
 	h.growthRunner.mu.Unlock()
+	if err != nil {
+		job.rejectAdmission(err)
+		return
+	}
 	// 延迟几秒再入队：让服务先把监听/健康检查立起来，部署脚本不误判启动失败。
 	lifecycle.Go(func() {
 		time.Sleep(5 * time.Second)
@@ -339,7 +465,7 @@ func (h *Handler) submitRestoredGrowthJobs(job *growthJob, accounts []*auth.Auth
 	defer h.growthRunner.mu.Unlock()
 	// Shutdown may reject admission during the startup delay. Never erase the
 	// only recovery intent merely because no new worker can be started now.
-	if h.growthRunner.closed {
+	if h.growthRunner.closed || job.admissionFailure() != "" {
 		return
 	}
 	h.growthRunner.restoring = nil

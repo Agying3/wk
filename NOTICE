@@ -47,6 +47,23 @@ Provenance and retained notices
 
 Network users and binary recipients
 -----------------------------------
+The account connection isolation, restriction handling and desktop HTTP header
+adapters include ideas and adaptations from misakano7545/workbuddy2api-panel,
+revision 0d040ef7435293ae57ef4534bb7cc40afecaf1aa:
+https://github.com/misakano7545/workbuddy2api-panel
+Copyright (c) 2026 Sliverkiss, linguo2625469 and misakano7545.
+Its retained MIT grant and disclaimer are in
+LICENSES/misakano-workbuddy-panel-MIT.txt.
+
+The CodeArts protocol adapter includes adaptations from HITZY2002/codearts2api,
+revision 4047d1ff7eaf7f6850b06c6e581fe367b7687a89, Copyright (c) 2026 HITZY2002.
+The retained MIT grant and disclaimer are in LICENSES/codearts2api-MIT.txt.
+
+The CodeArts entitlement and model metadata wire adapters were also informed by
+the local Jet codearts-hub reference snapshot, revision
+38e235e463a791852a3c0bccfdafc3fe7f40aeb4, Copyright (c) 2026 Jet.
+The retained MIT grant and disclaimer are in LICENSES/codearts-hub-MIT.txt.
+
 The public /legal page supplies this notice, license texts, and a download of
 the corresponding source archive. API responses advertise /legal using a Link
 header. The release source archive must match the running binary, including

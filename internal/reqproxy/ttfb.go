@@ -98,6 +98,22 @@ func (p *TTFBProber) Running() bool {
 	return p.running
 }
 
+func (p *TTFBProber) tryAcquire() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.running {
+		return false
+	}
+	p.running = true
+	return true
+}
+
+func (p *TTFBProber) release() {
+	p.mu.Lock()
+	p.running = false
+	p.mu.Unlock()
+}
+
 // accounts 取分组账号（自动扫描循环用；src 未注入时返回空）。
 func (p *TTFBProber) accounts(group string) []TTFBAccount {
 	p.mu.Lock()
@@ -128,31 +144,34 @@ func (p *TTFBProber) Results() map[string]TTFBResult {
 //
 // 返回 (测出首字的节点数, 失败数)。
 func (p *TTFBProber) Run(group, model string, concurrency int, timeout time.Duration) (ok, fail int, err error) {
-	p.mu.Lock()
-	if p.running {
-		p.mu.Unlock()
+	return p.RunContext(context.Background(), group, model, concurrency, timeout)
+}
+
+// RunContext shares admission with automatic batches, including on cancellation.
+func (p *TTFBProber) RunContext(ctx context.Context, group, model string, concurrency int, timeout time.Duration) (ok, fail int, err error) {
+	if !p.tryAcquire() {
 		return 0, 0, fmt.Errorf("首字测速已在进行中")
 	}
-	if p.src == nil {
-		p.mu.Unlock()
+	defer p.release()
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
+	}
+	p.mu.Lock()
+	src := p.src
+	p.mu.Unlock()
+	if src == nil {
 		return 0, 0, fmt.Errorf("首字测速未配置账号来源")
 	}
-	accounts := p.src.AccountsForGroup(group)
+	accounts := src.AccountsForGroup(group)
 	if len(accounts) == 0 {
-		p.mu.Unlock()
 		if group == "" {
 			return 0, 0, fmt.Errorf("没有可用账号")
 		}
 		return 0, 0, fmt.Errorf("分组 %q 里没有可用账号", group)
 	}
-	p.running = true
+	p.mu.Lock()
 	p.results = map[string]TTFBResult{}
 	p.mu.Unlock()
-	defer func() {
-		p.mu.Lock()
-		p.running = false
-		p.mu.Unlock()
-	}()
 
 	if concurrency <= 0 {
 		concurrency = 4
@@ -168,12 +187,17 @@ func (p *TTFBProber) Run(group, model string, concurrency int, timeout time.Dura
 	var mu sync.Mutex
 	for i, n := range nodes {
 		acct := accounts[i%len(accounts)]
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			wg.Wait()
+			return ok, fail, ctx.Err()
+		}
 		wg.Add(1)
-		sem <- struct{}{}
 		go func(n Node, acct TTFBAccount) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			res := p.probeWithRetry(n, acct, accounts, body, timeout)
+			res := p.probeWithRetryContext(ctx, n, acct, accounts, body, timeout)
 			p.recordResult(n.ID, res)
 			mu.Lock()
 			if res.Error == "" {
@@ -185,16 +209,31 @@ func (p *TTFBProber) Run(group, model string, concurrency int, timeout time.Dura
 		}(n, acct)
 	}
 	wg.Wait()
-	return ok, fail, nil
+	return ok, fail, ctx.Err()
 }
 
 // ProbeBatch 自动扫描循环的一拍：探测 nodes 这一批（并发执行），结果直接
 // 落健康记录。账号从 accounts 轮换取号（调用方负责分组与轮转游标）。
 // 返回每个节点的结果（顺序与入参一致）。
 //
-// 与 Run 的差异：不持有 running 全程锁（自动循环自身保证互斥）、不重置
-// results 快照（节点表数据来自健康记录，快照仅手动轮展示用）。
+// Uses the same atomic lease as Run; a busy batch is skipped without queuing.
 func (p *TTFBProber) ProbeBatch(nodes []Node, accounts []TTFBAccount, model string, timeout time.Duration) []TTFBResult {
+	return p.ProbeBatchContext(context.Background(), nodes, accounts, model, timeout)
+}
+
+func (p *TTFBProber) ProbeBatchContext(ctx context.Context, nodes []Node, accounts []TTFBAccount, model string, timeout time.Duration) []TTFBResult {
+	if !p.tryAcquire() {
+		return nil
+	}
+	defer p.release()
+	if ctx.Err() != nil {
+		return nil
+	}
+	return p.probeBatch(ctx, nodes, accounts, model, timeout)
+}
+
+// probeBatch requires the caller to own the TTFB lease.
+func (p *TTFBProber) probeBatch(ctx context.Context, nodes []Node, accounts []TTFBAccount, model string, timeout time.Duration) []TTFBResult {
 	if timeout <= 0 {
 		timeout = 60 * time.Second
 	}
@@ -208,7 +247,7 @@ func (p *TTFBProber) ProbeBatch(nodes []Node, accounts []TTFBAccount, model stri
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			out[i] = p.probeWithRetry(nodes[i], accounts[i%len(accounts)], accounts, body, timeout)
+			out[i] = p.probeWithRetryContext(ctx, nodes[i], accounts[i%len(accounts)], accounts, body, timeout)
 			p.recordResult(nodes[i].ID, out[i])
 		}(i)
 	}
@@ -218,6 +257,7 @@ func (p *TTFBProber) ProbeBatch(nodes []Node, accounts []TTFBAccount, model stri
 
 // recordResult 统一落库 + 快照更新。
 func (p *TTFBProber) recordResult(nodeID string, res TTFBResult) {
+	res.Error = RedactDiagnostic(res.Error)
 	checked, _ := time.Parse(time.RFC3339, res.CheckedAt)
 	if res.Skipped {
 		// 账号侧原因：只更新 TTFB 展示字段，不动 FailStreak/Unhealthy。
@@ -235,7 +275,11 @@ func (p *TTFBProber) recordResult(nodeID string, res TTFBResult) {
 // primary 的下一个位置开始取。全部尝试都是账号侧失败 → Skipped 结果
 // （节点不定罪）。节点侧失败直接返回，不换号（换号也会失败，白烧额度）。
 func (p *TTFBProber) probeWithRetry(n Node, primary TTFBAccount, candidates []TTFBAccount, body []byte, timeout time.Duration) TTFBResult {
-	res := p.probeNode(n, primary, body, timeout)
+	return p.probeWithRetryContext(context.Background(), n, primary, candidates, body, timeout)
+}
+
+func (p *TTFBProber) probeWithRetryContext(ctx context.Context, n Node, primary TTFBAccount, candidates []TTFBAccount, body []byte, timeout time.Duration) TTFBResult {
+	res := p.probeNodeContext(ctx, n, primary, body, timeout)
 	if res.Error == "" || !res.Skipped {
 		return res // 成功 / 节点侧失败：都不换号
 	}
@@ -252,11 +296,14 @@ func (p *TTFBProber) probeWithRetry(n Node, primary TTFBAccount, candidates []TT
 	}
 	last := res
 	for k := 0; k < 2 && k < len(candidates); k++ {
+		if ctx.Err() != nil {
+			return last
+		}
 		next := candidates[(startIdx+k)%len(candidates)]
 		if next.Auth == nil || (primary.Auth != nil && next.Auth.UID == primary.Auth.UID) {
 			continue
 		}
-		retry := p.probeNode(n, next, body, timeout)
+		retry := p.probeNodeContext(ctx, n, next, body, timeout)
 		if retry.Error == "" {
 			return retry // 换号成功：就是账号的问题
 		}
@@ -275,11 +322,19 @@ func (p *TTFBProber) probeWithRetry(n Node, primary TTFBAccount, candidates []TT
 //   - 账号侧失败（Skipped=true）：刷新失败、401/403 账号类、额度类——
 //     调用方应换号重试而不是定罪节点
 func (p *TTFBProber) probeNode(n Node, acct TTFBAccount, body []byte, timeout time.Duration) TTFBResult {
+	return p.probeNodeContext(context.Background(), n, acct, body, timeout)
+}
+
+func (p *TTFBProber) probeNodeContext(parent context.Context, n Node, acct TTFBAccount, body []byte, timeout time.Duration) TTFBResult {
 	res := TTFBResult{
 		NodeID:    n.ID,
 		Name:      n.Name,
 		TTFBMs:    -1,
 		CheckedAt: time.Now().Format(time.RFC3339),
+	}
+	if parent.Err() != nil {
+		res.Error, res.Skipped = requestFailure(parent.Err()), true
+		return res
 	}
 	if acct.Auth == nil {
 		res.Error = "无可用账号"
@@ -289,12 +344,19 @@ func (p *TTFBProber) probeNode(n Node, acct TTFBAccount, body []byte, timeout ti
 	res.UID = acct.Auth.UID
 	// 探测前按需刷新：token 过期的号打出去只会得到一排 401，
 	// 全被记成节点失败就冤枉节点了。刷新失败按账号侧失败处理。
-	if p.refresh != nil {
-		if err := p.refresh.EnsureFresh(acct.Auth); err != nil {
-			res.Error = "账号刷新失败: " + err.Error()
+	p.mu.Lock()
+	refresh := p.refresh
+	p.mu.Unlock()
+	if refresh != nil {
+		if err := refresh.EnsureFresh(acct.Auth); err != nil {
+			res.Error = "账号刷新失败: " + requestFailure(err)
 			res.Skipped = true
 			return res
 		}
+	}
+	if parent.Err() != nil {
+		res.Error, res.Skipped = requestFailure(parent.Err()), true
+		return res
 	}
 	if p.temp == nil {
 		res.Error = "内核未启用"
@@ -306,7 +368,7 @@ func (p *TTFBProber) probeNode(n Node, acct TTFBAccount, body []byte, timeout ti
 	}
 	port, release, err := p.temp.TempPort(n.NodeSpec, region)
 	if err != nil {
-		res.Error = "无测速通道: " + err.Error()
+		res.Error = "无测速通道: " + requestFailure(err)
 		return res
 	}
 	if release != nil {
@@ -317,11 +379,11 @@ func (p *TTFBProber) probeNode(n Node, acct TTFBAccount, body []byte, timeout ti
 	if region == "global" {
 		base = "https://www.workbuddy.ai"
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/v2/chat/completions", bytes.NewReader(body))
 	if err != nil {
-		res.Error = err.Error()
+		res.Error = requestFailure(err)
 		return res
 	}
 	upstream.ChatHeaders(req, acct.Auth)
@@ -337,14 +399,15 @@ func (p *TTFBProber) probeNode(n Node, acct TTFBAccount, body []byte, timeout ti
 	resp, err := client.Do(req)
 	res.HeaderMs = time.Since(start).Milliseconds()
 	if err != nil {
-		res.Error = err.Error()
+		res.Error = requestFailure(err)
+		res.Skipped = parent.Err() != nil
 		return res
 	}
 	defer resp.Body.Close()
 	res.Status = resp.StatusCode
 	if resp.StatusCode >= 400 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		res.Error = fmt.Sprintf("上游 %d: %s", resp.StatusCode, truncateStr(string(raw), 160))
+		res.Error = fmt.Sprintf("上游 HTTP %d", resp.StatusCode)
 		// 账号侧错误分类（复用线上请求的同一套判定）：换号重试。
 		if probeErrIsAccountSide(resp.StatusCode, string(raw)) {
 			res.Skipped = true
@@ -353,7 +416,8 @@ func (p *TTFBProber) probeNode(n Node, acct TTFBAccount, body []byte, timeout ti
 	}
 	ttfb, err := firstFrame(resp.Body, start)
 	if err != nil {
-		res.Error = err.Error()
+		res.Error = requestFailure(err)
+		res.Skipped = parent.Err() != nil
 		return res
 	}
 	res.TTFBMs = ttfb

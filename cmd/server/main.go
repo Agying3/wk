@@ -73,7 +73,7 @@ func (m metricsAdapter) RecordCompletion(record server.RequestLog, ttfbObserved 
 	if ttfbObserved {
 		delta.TTFBSamples = 1
 	}
-	if record.CreditsConsumed > 0 && record.CreditSource != "unknown" {
+	if record.CreditsConsumed > 0 && record.CreditSource != "unknown" && record.CostUnit != "raccoon_point" {
 		delta.CreditsConsumed = record.CreditsConsumed
 		delta.CreditRequests = 1
 		if record.CreditSource == "upstream" {
@@ -88,6 +88,8 @@ func (m metricsAdapter) RecordCompletion(record server.RequestLog, ttfbObserved 
 
 func requestRecord(record server.RequestLog) metricsstore.RequestRecord {
 	return metricsstore.RequestRecord{
+		UpstreamAttempts:      record.UpstreamAttempts,
+		QueueWaitMillis:       record.QueueWaitMillis,
 		ID:                    record.ID,
 		CreatedAt:             record.CreatedAt,
 		Route:                 record.Route,
@@ -145,6 +147,7 @@ func (m metricsAdapter) SummarizeRequests(filter server.RequestLogFilter) (serve
 		return server.RequestSummary{}, err
 	}
 	result := server.RequestSummary{
+		RaccoonPointsUpstream: summary.RaccoonPointsUpstream, RaccoonPointsEstimated: summary.RaccoonPointsEstimated, RaccoonKnownRequests: summary.RaccoonKnownRequests,
 		Requests: summary.Requests, Successes: summary.Successes, Failures: summary.Failures,
 		InputTokens: summary.InputTokens, OutputTokens: summary.OutputTokens, TotalTokens: summary.TotalTokens,
 		CacheReadTokens: summary.CacheReadTokens, CacheWriteTokens: summary.CacheWriteTokens,
@@ -175,7 +178,9 @@ func requestLogFilter(filter server.RequestLogFilter) metricsstore.RequestFilter
 }
 
 func serverRequestLog(record metricsstore.RequestRecord) server.RequestLog {
-	return server.RequestLog{
+	return (server.RequestLog{
+		UpstreamAttempts:      record.UpstreamAttempts,
+		QueueWaitMillis:       record.QueueWaitMillis,
 		ID:                    record.ID,
 		CreatedAt:             record.CreatedAt,
 		Route:                 record.Route,
@@ -198,7 +203,7 @@ func serverRequestLog(record metricsstore.RequestRecord) server.RequestLog {
 		Passthrough:           record.Passthrough,
 		ErrorCode:             record.ErrorCode,
 		ErrorMessage:          record.ErrorMessage,
-	}
+	}).WithProviderMetadata()
 }
 
 func (m metricsAdapter) SnapshotMetrics() map[string]any {
@@ -222,12 +227,19 @@ func (m metricsAdapter) SnapshotMetrics() map[string]any {
 func main() {
 	cfgPath := flag.String("config", "config.json", "path to config json")
 	preflight := flag.Bool("preflight", false, "validate configuration without starting services or writing state")
+	healthcheck := flag.Bool("healthcheck", false, "check this container's application process readiness without initializing services")
 	release := flag.String("release", "", "immutable release identifier")
 	controlPath := flag.String("control", "", "private Unix lifecycle control socket")
 	stateLock := flag.String("state-lock", "", "shared local exclusive lock path")
 	upgradeMode := flag.String("upgrade-mode", "serial", "upgrade coordination mode: serial or overlap")
 	coordinationDir := flag.String("coordination-dir", "", "private host-local shared overlap membership directory")
 	flag.Parse()
+	if *healthcheck {
+		if err := containerHealthcheck(); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 
 	cfg, err := Load(*cfgPath)
 	if err != nil {
@@ -503,8 +515,10 @@ func main() {
 		log.Fatalf("upstream endpoints: %v", err)
 	}
 	up.TLSFingerprint = cfg.Upstream.TLSFingerprint
+	up.ConfigureConnPool(cfg.Upstream.ConnPoolPerCredential, cfg.Upstream.ConnPoolMaxIdentities, cfg.Upstream.ConnPoolIdleSeconds)
 	up.SharedConversationTrace = cfg.Upstream.SharedConversationTrace
 	log.Printf("upstream network: tls_fingerprint=%t shared_conversation_trace=%t (restart required)", up.TLSFingerprint, up.SharedConversationTrace)
+	log.Printf("upstream protection: account_connections=%t pool_limit=%d pool_idle=%ds restriction_hold_cap=%ds (restart required)", cfg.Upstream.ConnPoolPerCredential, cfg.Upstream.ConnPoolMaxIdentities, cfg.Upstream.ConnPoolIdleSeconds, cfg.Upstream.RestrictionHoldSeconds)
 	// 非流式/控制面：整请求（含读完响应体）上限。
 	up.HTTP.Timeout = time.Duration(cfg.Upstream.TimeoutSeconds) * time.Second
 	// 流式：独立策略，不再受上面那个整请求超时约束。默认不限总时长、只守 120s 空闲，
@@ -547,9 +561,14 @@ func main() {
 	}
 
 	accountControl := &sync.Mutex{}
+	raccoonRuntime, closeRaccoon, raccoonErr := openRaccoon(cfg, authority, reqProxyMgr)
+	if raccoonErr != nil {
+		log.Printf("Raccoon disabled: secure backend or account authority unavailable")
+	}
+	defer closeRaccoon()
 	var collectionManager *collection.Manager
 	if stateDB != nil {
-		service, e := collectionservice.NewWithOptions(stateDB, p, up, metricsDB, accountControl, overlap && !initialOwner)
+		service, e := collectionservice.NewWithOptions(stateDB, p, up, metricsDB, accountControl, overlap && !initialOwner, raccoonRuntime)
 		if e != nil {
 			log.Printf("collection unavailable: %v", e)
 		} else {
@@ -586,15 +605,12 @@ func main() {
 	// "只有管理员密钥"——那会让所有分组密钥静默失效。
 	var groupStore *groups.Store
 	if overlap {
-		groupStore, err = groups.NewReadOnly(groupsStoreDir(cfg))
+		groupStore, err = groups.NewShared(groupsStoreDir(cfg), authority, initialOwner)
 	} else {
 		groupStore, err = groups.New(groupsStoreDir(cfg))
 	}
 	if err != nil {
 		log.Fatalf("groups store: %v", err)
-	}
-	if overlap {
-		groupStore.SetSharedAuthority(authority, initialOwner)
 	}
 	// 存量账号显式迁移进 default：读取路径有"未登记=default"的兜底，
 	// 但选号过滤和分组计数只看归属表，不迁移的话 default 密钥会
@@ -632,7 +648,17 @@ func main() {
 			log.Printf("prompt guard: Codex/DSH settings migrated to editable rules")
 		}
 	}
+	codeArtsRuntime, closeCodeArts, codeArtsErr := openCodeArts(cfg, authority, reqProxyMgr)
+	if codeArtsErr != nil {
+		log.Printf("CodeArts disabled: secure backend or account authority unavailable")
+	}
+	defer closeCodeArts()
+
 	h := server.NewHandler(server.Config{
+		RestrictionHold: time.Duration(cfg.Upstream.RestrictionHoldSeconds) * time.Second,
+		Raccoon:         raccoonRuntime, RaccoonEnabled: cfg.Raccoon != nil && cfg.Raccoon.Enabled,
+		CodeArts:           codeArtsRuntime,
+		CodeArtsEnabled:    cfg.CodeArts != nil && cfg.CodeArts.Enabled,
 		Authority:          webAuthority,
 		RelayOnly:          overlap && !initialOwner,
 		Collection:         collectionManager,
@@ -817,6 +843,8 @@ func main() {
 		}
 	}
 	schedulerDone := make(chan struct{})
+	raccoonDone := make(chan struct{})
+	codeArtsModelsDone := make(chan struct{})
 	var backgroundStarted atomic.Bool
 	var startBackground sync.Once
 	activateManagement := func() error {
@@ -839,6 +867,9 @@ func main() {
 			return err
 		}
 		groupStore.SetWritable(true)
+		if err := groupStore.CheckShared(); err != nil {
+			return err
+		}
 		overlapState.owner.Store(true)
 		return nil
 	}
@@ -872,6 +903,19 @@ func main() {
 			}
 			backgroundStarted.Store(true)
 			go func() { defer close(schedulerDone); sch.Run(ctx) }()
+			go func() {
+				defer close(raccoonDone)
+				runRaccoonRefresh(ctx, raccoonRuntime, collectionManager)
+			}()
+			go func() {
+				defer close(codeArtsModelsDone)
+				if codeArtsRuntime == nil {
+					return
+				}
+				ticker := time.NewTicker(time.Minute)
+				defer ticker.Stop()
+				runCodeArtsModelRefresh(ctx, codeArtsRuntime, ticker.C)
+			}()
 			if w := h.UIDWatcher(); w != nil {
 				w.Start()
 			}
@@ -909,7 +953,7 @@ func main() {
 
 	ready := func() bool {
 		paused, _ := foreground.Status()
-		return serving.Load() && !paused && (!overlap || p.SharedError() == nil && (promptManager == nil || promptManager.SharedError() == nil)) && (reqProxyMgr == nil || reqProxyMgr.Ready())
+		return serving.Load() && !paused && groupStore.CheckShared() == nil && (!overlap || !overlapState.managementUncertain.Load() && p.SharedError() == nil && (promptManager == nil || promptManager.SharedError() == nil)) && (reqProxyMgr == nil || reqProxyMgr.Ready())
 	}
 	var business http.Handler = h
 	if overlap {
@@ -985,7 +1029,7 @@ func main() {
 				if !overlap {
 					return nil
 				}
-				return map[string]any{"mode": "overlap", "overlap_protocol": 1, "coordination_domain": overlapState.member.Domain, "background_owner": backgroundStarted.Load()}
+				return map[string]any{"mode": "overlap", "overlap_protocol": 1, "coordination_domain": overlapState.member.Domain, "background_owner": backgroundStarted.Load(), "management_commit_uncertain": overlapState.managementUncertain.Load()}
 			},
 			ActivateBackground: activateBackground,
 			ActivateManagement: activateManagement,
@@ -1013,11 +1057,16 @@ func main() {
 		}
 		if backgroundStarted.Load() {
 			<-schedulerDone
+			<-codeArtsModelsDone
+			<-raccoonDone
 		}
 		<-trafficDone
 		// Already admitted async work is allowed to finish. Complex long-running
 		// tasks may delay shutdown; planned upgrades abort earlier at the gateway.
 		_ = lifecycle.Default.Wait(context.Background())
+		if codeArtsRuntime != nil {
+			_ = codeArtsRuntime.Shutdown(context.Background())
+		}
 		if collectionManager != nil {
 			collectionManager.Close()
 		}
@@ -1102,7 +1151,12 @@ func newReqProxyManagerWithOverlap(cfg *Config, overlap *overlapRuntime, owner b
 	}
 	var mgr *reqproxy.Manager
 	if overlap != nil {
-		mgr, err = reqproxy.NewSharedManager(rc, kernel, overlap.store, overlap.member.ListenIP, owner)
+		shared, ok := overlap.store.(*coordination.Store)
+		if !ok {
+			kernel.Close()
+			return nil, nil, fmt.Errorf("shared proxy requires PostgreSQL coordinator")
+		}
+		mgr, err = reqproxy.NewSharedManager(rc, kernel, shared, overlap.member.ListenIP, owner)
 	} else {
 		mgr, err = reqproxy.NewManager(rc, kernel)
 	}

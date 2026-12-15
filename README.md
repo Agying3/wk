@@ -2,7 +2,108 @@
 
 ## 快速开始
 
+### 商汤小浣熊 Raccoon（可选）
+
+服务直接连接小浣熊，无需另起 Coding2API。默认关闭。启用时将下面的 `raccoon` 段合并到现有配置，按服务用户实际使用的凭据库调整路径。不要在配置中填写会话凭据。
+
+```json
+{
+  "raccoon": {
+    "enabled": true,
+    "credential_backend": "pass",
+    "backend_identity": "workbuddy2api-raccoon",
+    "pass_directory": "/var/lib/workbuddy2api/raccoon/pass",
+    "gnupg_home": "/var/lib/workbuddy2api/raccoon/gnupg",
+    "max_in_flight": 1,
+    "collection_interval": "",
+    "recovery_interval": "30m",
+    "collect_bills": false,
+    "collect_daily_claim": false,
+    "check_session": false
+  }
+}
+```
+
+Linux 需事先初始化带 `.gpg-id` 的 pass 库，确保运行用户可非交互加解密。容器需持久挂载该库和 GPG 目录。Windows 可将 `credential_backend` 改为 `windows-credential-manager`，移除两个 Linux 路径。多实例共享同一个协调域时须能访问同一凭据库，保持 `backend_identity` 不变。单机模式在状态文件旁的 `raccoon/runtime.json` 保存账号状态与凭据引用。
+
+1. 在账号列表选择「导入商汤小浣熊」，粘贴或批量选择完整导出 JSON（`version: 1`、`realm: "raccoon"`、`count` 与 `accounts` 数量一致）。也可每行输入一条已获授权的 JWT，或提供含 `access_token` 的对象或数组。每批最多 100 条，请求体上限 4 MiB。管理接口 `POST /admin/providers/raccoon/accounts/import/preview` 和 `POST /admin/providers/raccoon/accounts/import` 接受完整导出对象，也可用 `{"document": <完整对象>, "groups": ["目标组"]}` 覆盖分组。旧的 `accounts` 加 `groups` 格式仍可用。多文件请求使用 `{"documents":[<v1 导出对象>,[<账号对象>]],"groups":[]}`，按文件顺序合并预览、跨文件去重，确认时原样提交并带上预览标识。
+2. 预览检查格式、签发方、有效期、重复项及文件中的 `expires_at`（秒或毫秒）。预览不验签、不访问上游、不保存凭据。管理页确认时会将 `preview_id` 放入 `X-Raccoon-Preview` 请求头，原样重发请求体。后端会先复核整批结果，账号、目标分组或槽位匹配发生变化时拒绝本次确认并要求重新预览。直接调用管理接口时，若文件中的非空分组无法匹配，须先预览并带上述请求头确认，或显式指定已有分组。确认后逐条导入有效账号，新账号默认停用，重复账号跳过。分组写入中断时账号保持停用，重新导入可补办原分组，不覆盖现有凭据和策略。元数据迁移携带账号标识、数字 UID、备注、分组和调度设置，迁入后须补授权并检查本地代理。
+   - 账号按 JWT 的 `sub` 去重，缺失时才使用 JWT 的 `uid`。导出文件中的数字 `uid` 可与 `pu-` 开头的 `sub` 并存，按本地资料单独保存。JWT 另有 `uid` 时，文件中的 `uid` 必须与其一致。没有独立 UID 声明时，数字 UID 与数字身份仍须一致。更新授权必须匹配原账号，若同时提供了新旧两份数字 UID，两者也须一致。
+   - 优先用 `label`，否则合并 `nickname` 与 `note` 作为备注。`client_device_id` 对应原会话的 `device_id`，两者都有值时必须一致。不会生成设备标识或代办登录。兼容带 `phone`、`device_state` 和 `points` 的导出文件。这些字段、`email` 和 `refresh_token` 不保存，余额以实际采集为准，授权到期后需手动更新。
+   - 默认匹配 `group` 指定的同名中国区或全区域分组。空组使用 `default`，无法匹配的组（如中文组名）会提示并回落到 `default`。手动选择分组可统一覆盖。`proxy_slot` 只绑定本地已开启且满足区域、分组、可用性和容量要求的同 ID 槽位，预览按文件顺序扣除本批已匹配名额，实际绑定时重新检查。未匹配会提示，后续按本地代理规则分配。不会创建分组、槽位或导入代理配置。
+   - `weight` 是调度评分乘数（默认 1，大于 0 且不超过 1000000）。`disabled_models` 接受原生 ID 或 `raccoon/` 前缀，禁止相应模型参与调度。`reserve_credits` 为正时，余额未知或不高于该值只允许目录明确标为免费的模型。调度依据最近余额减去采集后已知消耗。存在费用未知的付费请求时，设有正数保留积分的账号须先刷新余额才能继续使用付费模型。并发在途请求仍可能使最终余额低于门槛。更新授权只接受同一账号的一条凭据，忽略导入文件中的备注、分组和调度设置。
+   - 在账号详情选择「编辑调度设置」可修改权重、保留积分和禁用模型，或恢复默认值。保存仅影响后续选取，不打断已有请求。管理接口 `PUT /admin/providers/raccoon/accounts/{id}/scheduling` 要求同时提交账号详情的 `policy_revision` 和上述三个设置。清除保留积分用 `null`，清空禁用模型用 `[]`。版本冲突时须刷新再编辑。
+   - **回滚限制**：同一协调域和状态键继续使用。只要池中有非默认权重、非空保留积分或禁用模型，状态就采用版本 2 封装。未支持此格式的旧实例会拒绝整个小浣熊池的读写，无法执行或覆盖这些策略。首次设置自定义策略应在旧实例排空并交接管理权后进行。保留策略回滚须使用支持该格式的版本。所有账号均恢复默认值后，后续保存恢复旧版可读格式。
+3. 打开详情，选择「采集模型 / 余额」，勾选「包含禁用账号」。也可以选中多个小浣熊账号批量采集。目录或凭据检查会查询真实模型目录，余额查询会读取可用积分。只有成功采集目录、启用且满足授权与余额条件的账号才能提供模型。更新授权会先在线验证同一账号的新凭据，失败时保留旧授权。成功后保留备注、分组和启停状态，刷新目录并清空旧余额快照和耗尽标记，不清除仍有效的模型限流。旧凭据若未能即时删除，新授权仍然生效，后台每分钟重试本地清理。此操作独立于定时采集，不向上游发送请求。
+4. 在「分组与密钥」为对应分组的 Key 勾选「商汤小浣熊」。允许使用 `default`，未显式授权的旧 Key 仍只可访问 WorkBuddy。用该 Key 调用 `GET /v1/models`，从结果复制完整的 `raccoon/<原生模型 ID>`。支持 `POST /v1/chat/completions`、`POST /v1/responses` 和已开启的 `POST /v1/messages`，均可选择流式或非流式。
+5. `collection_interval` 留空时不定时采集小浣熊。设置为 `30m` 等 1 分钟至 24 小时的时长后，后台会定期读取已启用账号的目录与余额。启停、改组和查看详情本身不触发上游请求。会话失效后请在详情更新授权。
+6. 采集窗口可另选「最近积分流水」和「每日积分领取状态」。启用定时采集后，`raccoon.collect_bills`、`raccoon.collect_daily_claim` 和 `raccoon.check_session` 可分别开启这两项和会话检查，默认全部关闭。停用账号必须在手动采集时明确包含。详情仅展示最近成功的快照，失败时保留旧值。每日状态跨过北京时间零点后需要重新查询。可领取时请到商汤官网操作。单独「检查小浣熊会话」可能更新商汤记录的在线时间，不会修改凭据或有效期。
+   - 目录、余额、流水、领取状态与会话检查分别记录上次尝试时间。队列已满时，未提交的资源在下一轮每分钟调度时重试。流水、领取状态和会话检查遇到普通 HTTP 403，只记录对应资源的 `resource_forbidden`。HTTP 401、明确的凭据失效或账号限制仍按账号级错误处理。
+7. 跨环境迁移授权时，选择 1 至 100 个小浣熊账号，点击「加密导出小浣熊授权」，设置 12 至 1024 字节的独立强密码。目标环境在列表顶部选择「导入商汤小浣熊」，单独选择加密文件并输入密码，核对预览后再确认。须通过受信任的管理连接操作，密码和文件分开保管。文件包括授权、原设备标识、备注、数字 UID、调度设置、分组及代理槽位编号。未携带代理地址、凭据库引用、会话绑定或积分流水。分组需在目标环境兼容，或在预览前选择覆盖组。重复项不覆盖，新账号停用，启用前重新采集目录。只迁移元数据时，在同一入口单独选择 V2 元数据文件。
+   - 加密迁移使用 `POST /admin/providers/raccoon/accounts/transfer/export`，提交 `account_ids` 和 `password`，返回 `workbuddy2api-raccoon` v1 加密包。`POST /admin/providers/raccoon/accounts/transfer/preview` 和 `POST /admin/providers/raccoon/accounts/transfer/import` 提交相同的 `bundle`、`password` 和可选 `groups`。确认必须带预览的 `X-Raccoon-Preview`。密码不在服务端缓存。加密包使用 PBKDF2-SHA256 和 AES-256-GCM，独立于 WorkBuddy 迁移格式。加密完成后会再次核对整批授权。期间如有授权更新，返回 HTTP 409 和 `raccoon_export_changed`，不返回文件。请刷新列表后重新导出。
+
+每个小浣熊数据帧都必须带有与请求相符的模型回显。首帧缺少回显或不匹配时返回 502，后续帧异常会中止流并返回错误。健康状态要求至少有一个余额允许且未被限流的模型。凭据库暂时不可用时可以在恢复后重试。若上游拒绝授权，普通模型采集不会清除该状态，需在拒绝发生后重新执行凭据检查或更新授权。
+
+账号池按分组和模型筛选，使用共享并发租约、会话亲和及与 WorkBuddy 共用的余额、闲置和成功率权重。停用阻止新请求，已有流可自然结束。上游明确返回 200108 或 200109 时，停用该账号并记录原因、业务码和时间。管理员可直接启用，若仍受限会再次停用。清除冷却不会启用账号。旧版 Restricted 账号在读取时转为自动停用，原本已手动停用的账号不会自动启用。
+
+仅对因账号限制而停用的账号检查恢复。后台每分钟检查一次到期时间，`raccoon.recovery_interval` 默认 `30m`，可设为 1 分钟至 24 小时的 Go 时长或 `"off"`，与常规采集间隔独立。上游明确要求等待更久时遵守该时间。手动停用、已删除、授权失效或待补分组的账号不参与。账号详情可选择保持停用，取消后续自动检查。
+
+每次检查通过原账号发送一条固定短对话，最多请求 8 个输出 token，不使用用户消息。按目录优先选择免费模型，其次选择倍率最低的可用模型。仅剩未标倍率的模型时按可能收费处理。目录为空时先尝试获取目录。检查遵守禁用模型、余额和保留积分设置，可能消耗积分。没有可用模型时保留停用状态。仅完整收到有效模型回复后自动启用。检查期间不对外开放，余额或模型列表可读取不代表账号已恢复。检查请求不计入用户请求统计，付费检查成功后会尝试刷新余额。
+
+缓存路由启用时使用同一前缀预测器和等待预算。当缓存预测首选的热账号繁忙、预计等待不超过剩余预算时，优先限时等待该账号。队列已满、预计等待过长或等待到期时，重新选择有权限的空闲账号。所有账号满载且等待超时返回 `queue_timeout`。本地凭据或代理准备失败、上游明确以 HTTP 401 或 402 拒绝时，最多尝试三个不同的可用账号。限流、账号限制、网络结果不明、流式错误都不会重放。熔断使用 `pool.breaker_*` 设置。顶层健康状态沿用 WorkBuddy 语义，小浣熊的即时容量及分类计数见 `providers.raccoon`。队列与 WorkBuddy 共用租户和会话轮转、连续热请求限制与超时老化规则。开启缓存保护后，仅成功请求续热。并发上限大于 1 且存在其他合规空闲账号时，冷请求会让出热会话预留槽。借用不覆盖健康主绑定。排队轮询和上游发送前都会复核权限，分组变更会触发重新选号。
+
+积分流水仅保留最近一页（最多 60 条）的类型、积分和时间。暂不支持自动续期、代签到或领奖、完整账单和流水逐笔关联。流水不会二次扣减余额或覆盖请求计费。新采集接口参考 [Coding2API 小浣熊客户端](https://github.com/RobbsLuo/Coding2API/blob/main/src/provider/raccoon/client.py)，使用模拟响应验证。实际权益以 [商汤积分规则](https://doc.xiaohuanxiong.com/zh-hans/saas-user/user_manual/office_app/points_rules.html) 和账号页面为准。
+
+小浣熊成功请求优先读取 `usage.credit` 等明确费用字段，包含零值。缺失时，目录明确免费的模型按估算零处理。付费模型可选配置 `raccoon.points_per_1k`，键为原生模型 ID，值为三个数字组成的数组，依次代表每千未缓存输入、缓存读、输出 token 的积分。只填写经验证的实测费率。缺少可靠用量或费率时标记 `unknown`。请求日志用 `raccoon_point` 标记小浣熊积分，按平台分别汇总。旧的全站流量积分指标保留 WorkBuddy 单位。详见[小浣熊成本标定](docs/credit-rate-inference.md#小浣熊成本标定)。
+
+### 华为云码道（可选）
+
+保留原有 WorkBuddy 账号、模型和后台任务。码道使用独立账号注册表、凭据引用和 `codearts/<原生模型ID>`；旧 Key 未声明 `providers` 时仍只授权 `workbuddy`，新码道 Key 必须显式设置 `providers:["codearts"]` 并绑定非默认分组。两类账号不会互相兜底。Chat、Responses、Anthropic Messages 共用现有转换器，码道支持文本、原生工具与图片输入，保留完整历史，不应用腾讯模型别名、思考注入和积分估算；费用单位暂记为 `unknown`。图片仍要求所选码道模型具备视觉能力，支持协议格式不代表所有目录模型都已实测。
+
+默认不启用码道，也不初始化其凭据后端。Linux 启用示例（以下仅端点元数据及路径，不包含秘密）：
+
+```json
+{
+  "codearts": {
+    "enabled": true,
+    "credential_backend": "pass",
+    "backend_identity": "codearts-shared-pass-v1",
+    "pass_directory": "/srv/codearts-pass",
+    "gnupg_home": "/srv/codearts-gnupg",
+    "max_in_flight": 1,
+    "refresh_timeout": "45s",
+    "lease_ttl": "1m",
+    "model_refresh_interval": "1h",
+    "model_refresh_timeout": "45s"
+  }
+}
+```
+
+启用前先配置 `pass`、已初始化的加密密码库和 GPG 解密权限。Windows 可使用 `windows-credential-manager`。禁止 JSON/环境变量明文凭据回退；AK、SK、SecurityToken、RefreshToken、PKCE 和 DPoP 私钥作为同一代完整记录原子保存。注册表只保存凭据引用和非敏感状态；`backend_identity` 在共存进程间必须一致。凭据后端不可用时码道请求失败，WorkBuddy 保持可用。
+
+控制台“账号设置”中的华为码道卡片生成 PKCE/DPoP 授权链接，登录后粘贴回调地址；首段门户回调可能要求再打开一次授权链接并粘贴最终回调。登录完成后自动读取该账号的智能体、内置模型和福利配置目录。账号首次导入保持停用；确认目录、分配非默认且区域兼容的分组后单独启用。调整分组会先停用账号；需再次启用。管理员接口为 `GET /admin/providers/codearts`、带 `provider:"codearts"` 的 `POST /admin/account/url` 和 `/admin/account/poll`、`PUT/DELETE /admin/providers/codearts/accounts/{id}`。这些操作均受原有管理员认证保护。管理界面和普通账号列表不回显秘密。
+
+启用账号的目录默认每小时刷新，后台每分钟检查到期任务；停用账号不会定期访问上游，仍可手动刷新。可配置 `model_refresh_interval`（1 分钟至 24 小时）与 `model_refresh_timeout`（5 秒至 3 分钟）。控制台“刷新模型”调用 `POST /admin/providers/codearts/accounts/{id}/models/refresh`；普通刷新状态及 `/v1/models` 仅读取缓存。发现状态按账号、来源保存，成功返回空目录会清除该来源的旧条目，来源失败保留其旧目录并退避重试。登录后的发现失败不会撤销登录。目录出现某模型不代表已经验证其推理权限或计费资格。
+
+手填模型为可选备用，与自动目录取并集；`PUT` 中的 `models` 仅编辑手填部分。清空手填不会清除自动目录，旧配置里的 `models` 会迁移为手填配置。福利目录的标记只用于该账号对应模型的请求路由；读取目录不会领取福利或发送聊天测试。
+
+overlap 模式复用原有 PostgreSQL coordination domain；所有共存进程还必须访问同一安全凭据后端。刷新先持久化 intent，再消费一次性刷新令牌，未知结果进入待恢复状态而不盲目重放。串行模式使用独占文件注册表；不能把它用于 overlap。权益采集、福利领取与主动推理验证默认不执行，需单独发起或配置。
+
+现有配置省略 `codearts` 时保持原 overlap 配置指纹；未来上线先部署兼容版本到所有共存进程，再共同启用码道配置。启用后回退只允许同样理解码道状态的兼容版本。此实现不代表已验证真实华为账号、计费资格或海外 IP 推理可用性。
+
+控制台「账号管理」统一展示 WorkBuddy 和码道账号，使用 `{provider,account_id}` 作为操作对象。新增 `GET /admin/accounts`、`GET/PATCH/DELETE /admin/accounts/{provider}/{account_id}`；原 WorkBuddy UID 路由、`/status`、v1 迁移包和未声明 `providers` 的旧 Key 继续保持原语义。批量接口也接受 `accounts:[{provider,account_id}]`，与旧 `uids` 互斥，返回每项结果；码道改组后保持停用，需另行启用。WorkBuddy 沿用原有清冷却及熔断恢复语义，移出最后一组后回到兼容区域的 default；码道清冷却只清临时调度状态，保留已知额度窗口、认证隔离和模型权限事实。
+
+码道新增有界 FIFO 等待队列，默认容量 128、最长等待 10 秒，对应 `codearts.queue_capacity` 和 `codearts.queue_wait`。队列等待不占推理租约，取消、超时或撤权后不再发送。已有会话固定原账号；短期软预留只影响相同负载下的选号顺序，不占用并发名额。上游明确返回 `TM.00001041` 排队拒绝且没有执行结果时，允许一次同账号重签重试；必要续期与排队重试的总尝试上限均为两次，传输结果未知、SSE 错误或已经输出的请求不重放。请求日志新增 `upstream_attempts`、`queue_wait_millis`，一行仍代表一次客户端请求。临时借号及缓存命中计费尚无充分上游证据，分别显示不可用和未知。
+
+码道提示词诊断沿用控制、原始、替换三步流程，固定账号并逐步校验权限；本地预览不访问上游。华为认证、限流、额度和网络错误按无法判定处理，不套用腾讯专用的屏蔽业务码。模型目录展示工具、视觉、思考、结构化输出和媒体能力及其证据；缺少证据保留未知。参数先做本地校验，拒绝不支持的语义，音频、视频、通用文件和 `/v1/files` 尚无已验证的码道上游实现。
+
+码道配置迁移采用独立 v2 元数据格式：`POST /admin/accounts/export/v2`、`POST /admin/accounts/import/preview/v2`、`POST /admin/accounts/import/v2`。文件仅含备注、来源引用、分组和手填模型；导入创建停用待授权的本地账号，登录时传 `metadata_id` 完成绑定，真实身份以重新授权后的校验为准。完整登录态迁移采用接收票据加单向交接：目标生成短期 token，来源暂停并排空工作，受保护通道传送凭据，来源退役和旧凭据清理成功后目标才完成登记；目标仍停用。中断后查询同一 handoff_id 并恢复，发送后不可取消。首次交接要求码道权威状态全局空闲，并将状态格式提升为 v2，使不认识交接的旧版本失败关闭；使用交接前须将共享此权威状态的进程全部升级，之后不能回退旧格式版本。
+
+权益管理的普通 GET 只读本地快照；手动刷新、活动领取和确认是独立操作。每个账号的自动采集与自动领取默认关闭，启用采集后最短 60 秒、最长 24 小时。余额、额度、窗口、活动资格使用各自实际单位和时间，不换算腾讯积分。领取必须以实时活动列表为依据；发送结果未知时保留账本并阻止重放，等明确查询结果或重新核实。后台任务受原有 owner、排空与停机流程约束；上述离线测试不能代替真实华为账号权限及权益验证。
+
 DeepSeek 请求对齐参考实现的思考形式：未指定开关时补 `thinking.type=enabled`，未指定档位时以 `high` 兜底，再按账号已知能力降级；显式 `disabled` 保持关闭并移除平铺思考档位。开启思考或历史存在推理痕迹时，assistant 历史补齐字符串 `reasoning_content` 和非空 `reasoning`，保留已有文本，缺失值使用空格占位。其他模型不启用这些规则。这是协议兼容修复，尚不证明 11140 限制的触发原因。
+
+完整交接的票据、发送和恢复入口要求实际 TLS 或真实回环连接，不能只靠 `X-Forwarded-Proto` 等代理头认定安全。目标接收尚未完成而临时凭据已过期时，使用 `POST /admin/providers/codearts/handoffs/{id}/reclaim` 发起「撤销目标并取回来源」：先在目标持久撤销并清理，再凭匹配回执解除来源交接锁，来源仍保持停用，可另行刷新或重新授权。目标已完成接管或来源已退役时不能取回；未知结果继续暂停并用同一 ID 恢复。共享协调模式还要求当前管理 owner 的有效排空证明，等待超时不能充当写入已结束的证据。接收完成的账号可以继续向第三个实例迁移，旧交接回执不会恢复已退役的账号。
 
 ### 错误请求自动捕获
 
@@ -246,7 +347,49 @@ curl -sN http://localhost:7863/v1/chat/completions \
   -d '{"model":"glm-5v-turbo","stream":true,"messages":[{"role":"user","content":[{"type":"text","text":"请描述图片"},{"type":"image_url","image_url":{"url":"data:image/png;base64,<BASE64>"}}]}]}'
 ```
 
-当前接口接收 JSON，不提供 multipart 文件上传接口；请求体上限默认 8 MB，可通过 `max_request_body_mb`（1-128）或控制台「管理设置 → 请求体大小限制」修改，WebUI 保存即时生效。图片模型能力由 WorkBuddy 上游账号决定，格式不完整时服务会返回 `400 invalid_image`。
+当前接口接收 JSON，不提供 multipart 文件上传接口；请求体上限默认 8 MB，可通过 `max_request_body_mb`（1-128）或控制台「管理设置 → 请求体大小限制」修改，WebUI 保存即时生效。Base64 编码后的完整 JSON 也受此限制。图片模型能力由所选供应商的模型及账号权限决定，格式不完整时服务会返回 `400 invalid_image`。
+
+码道图片请求使用 `codearts/<原生模型ID>`。将下例的 `your-vision-model` 替换为该账号目录中支持视觉的模型；图片 URL 或 Base64 数据也需替换为自己的内容。三个入口的图片格式如下，Responses、Anthropic 先经过现有转换器，再进入 CodeArts：
+
+| 入口 | 图片内容块 |
+| --- | --- |
+| `POST /v1/chat/completions` | `type: "image_url"`，`image_url.url` 为图片 HTTP(S) URL 或 `data:image/...;base64,...` |
+| `POST /v1/responses` | `type: "input_image"`，`image_url` 为图片 URL 或 Base64 data URL |
+| `POST /v1/messages` | `type: "image"`，`source.type: "url"` 加 `source.url`；或 `source.type: "base64"` 加 `source.media_type`、`source.data`（不含 data URL 前缀）。需启用 Anthropic Messages 功能 |
+
+Chat Completions 请求体示例：
+
+```json
+{
+  "model": "codearts/your-vision-model",
+  "messages": [{
+    "role": "user",
+    "content": [
+      { "type": "text", "text": "请描述这张图片。" },
+      { "type": "image_url", "image_url": { "url": "https://example.com/picture.png" } }
+    ]
+  }],
+  "stream": false
+}
+```
+
+Responses 请求体示例（`<BASE64>` 为图片字节的 Base64 占位符）：
+
+```json
+{
+  "model": "codearts/your-vision-model",
+  "input": [{
+    "role": "user",
+    "content": [
+      { "type": "input_text", "text": "图片中有哪些文字？" },
+      { "type": "input_image", "image_url": "data:image/png;base64,<BASE64>" }
+    ]
+  }],
+  "stream": false
+}
+```
+
+网关不下载图片 URL，URL 随请求交给上游处理；这次没有新增 multipart、`/v1/files` 上传接口，也不将其他供应商的 `file_id` 转发给码道。音频、视频及通用文件输入本次未实现。码道图片输入的验证范围为隔离上游桩与回归用例，统一在 `tyy2` 执行；是否通过以当次测试报告为准，未使用真实华为账号实测。
 
 ## Anthropic Messages 兼容接口
 
@@ -322,9 +465,9 @@ curl http://localhost:7863/v1/messages \
   },
   "upstream": {
 	"header_profile": "desktop",
-	"client_version_cn": "5.9.3",
-	"client_version_global": "5.9.4",
-	"cli_version": "2.165.0",
+	"client_version_cn": "5.11.3",
+	"client_version_global": "5.11.7",
+	"cli_version": "2.176.0",
 	"model_optimization": false,
 	"refresh_identity_check": "best_effort",
     "timeout_seconds": 120,
@@ -429,7 +572,7 @@ curl http://localhost:7863/v1/messages \
 
 已有授权文件没有 `_device_profile` 时，直接从 `auth_dir` 加载和重新登录仍使用原来的 Windows 兼容规则，保存时冻结原值，不批量迁移存量账号。通过面板/API **新导入**的账号（官方 JSON 或加密迁移包）缺少 `_device_profile` 时，按新账号规则生成并持久化 Mac 档案；已有 `_device_identity` 则保留并据此生成，缺失时才分配新标识。文件中已有合法 Mac/Windows 档案与扩展字段原样保留，已有 UID 或授权文件始终跳过。预览只展示设备处理计划，不生成或写入设备标识；无效设备元数据报错，不通过覆盖来修复。Mac 档案使用对应的桌面事件、SDK 系统/架构头和 Mac 浏览器 UA；Windows 档案保留既有参数，不套用 Mac 专属字段。SDK 头里的超时描述不改变网关实际超时设置。小程序通道目前只沿用旧 Windows 抓包协议，独立于桌面档案保留兼容行为，不声称已复现 Mac 微信。
 
-`upstream.header_profile` 默认 `desktop`：聊天、刷新与已核对的积分/签到接口分别构造请求头。客户端版本集中在 `client_version_cn`（默认 `5.9.3`）、`client_version_global`（`5.9.4`）与 `cli_version`（`2.165.0`）；聊天及桌面事件使用对应区域版本，不沿用旧版本的 commit/releaseDate。账号原有设备档案继续使用。未核对的业务接口保持既有头部契约，独立登录工具和 TTFB 测速不在此配置覆盖范围内。可用 `WB2A_HEADER_PROFILE`、`WB2A_CLIENT_VERSION_CN`、`WB2A_CLIENT_VERSION_GLOBAL`、`WB2A_CLI_VERSION` 覆盖；`header_profile=legacy` 恢复旧头部和版本。版本值必须是安全的版本号，修改需重启。
+`upstream.header_profile` 默认 `desktop`：聊天、刷新与已核对的积分/签到接口分别构造请求头。客户端版本集中在 `client_version_cn`（默认 `5.11.3`）、`client_version_global`（`5.11.7`）与 `cli_version`（`2.176.0`）；聊天及桌面事件使用对应区域版本，不沿用旧版本的 commit/releaseDate。账号原有设备档案继续使用。未核对的业务接口保持既有头部契约，独立登录工具和 TTFB 测速不在此配置覆盖范围内。可用 `WB2A_HEADER_PROFILE`、`WB2A_CLIENT_VERSION_CN`、`WB2A_CLIENT_VERSION_GLOBAL`、`WB2A_CLI_VERSION` 覆盖；`header_profile=legacy` 恢复旧头部和版本。版本值必须是安全的版本号，修改需重启。
 
 `upstream.model_optimization` 默认 `false`，聊天发送 `X-Private-Data: true`，表示不允许用于模型优化。设为 `true` 只对个人账号发送 `false`；带 enterpriseId 或类型为 ultimate/exclusive 的账号仍发送 `true`。环境变量为 `WB2A_MODEL_OPTIMIZATION`，修改需重启。这是向上游声明的偏好，不是对上游数据处理的保证。
 
@@ -438,6 +581,16 @@ curl http://localhost:7863/v1/messages \
 `upstream.tls_fingerprint` 默认开启，通过统一 upstream.Client 发出的 HTTPS 使用 uTLS ClientHello，HTTP/1.1 连接继续复用。账号代理选择保持原逻辑；HTTP/HTTPS CONNECT、SOCKS5 隧道建立后再做同一套上游 TLS 握手，代理失败不新增直连回退。SNI、证书链和主机名校验使用实际目的地址，不使用样本中的域名；握手超时、调用方取消、流式空闲和总时长限制仍有效。HTTP 请求及注入的自定义 RoundTripper 保持原实现。启动时读取，改动后需要重启；设为 false 或 `WB2A_TLS_FINGERPRINT=false` 恢复标准库 TLS。需要自定义客户端证书或 VerifyConnection 回调的部署使用标准库 TLS。独立登录工具、TTFB 测速等自行创建 HTTP 客户端的路径不在此开关覆盖范围内。
 
 TLS 握手样本数据来自 [yreidev/workbuddy2api-panel 39049fc](https://github.com/yreidev/workbuddy2api-panel/blob/39049fcc479c1240d0d80d0404e0308f651424de/internal/upstream/tlsmimic.go) 公开的 Electron/Node ClientHello 抓包，保存在 `internal/upstream/testdata/workbuddy_clienthello.hex`；每条新连接重新解析扩展对象，随机数、密钥交换材料和目标 SNI 由当前连接生成。只调整握手形状，不会把账号硬件、UA 或所有出站路径自动变成某个官方客户端，也不保证上游接受。连接和路由实现使用项目已有版本的 uTLS，不复制该分支的实现代码。
+
+账号连接池、限制事件保护和桌面请求头参考了 [misakano7545/workbuddy2api-panel 0d040ef](https://github.com/misakano7545/workbuddy2api-panel/tree/0d040ef7435293ae57ef4534bb7cc40afecaf1aa)，按本项目路由及设备档案适配：
+
+- `upstream.conn_pool_per_credential` 默认 true：按区域、账号及实际代理路由拆分 TCP/TLS 连接池，token 刷新不改变账号池。`conn_pool_max_identities` 默认 512，`conn_pool_idle_seconds` 默认 300；淘汰只回收空闲连接。注入的自定义 RoundTripper 保留其网络实现，无法保证其内部按账号隔离。成长任务沿用已固定的出口，不重新选号或更换设备。
+- `11140` 配合 `request illegal` 或明确的中英文异常活动限制时，禁用当前账号并停止本请求换号；模型供应商限流与 `11128` 请求拒绝不计为账号受限。15 分钟内同一区域多个不同账号被限制时，按 `max(2, healthy/10)` 阈值暂停该区域；首次 30 秒、连续触发翻倍至 10 分钟，且不超过 `upstream.restriction_hold_seconds`（默认 1800，0 关闭区域暂停）。状态仅在当前进程内，重启或 overlap 交接不继承此短期窗口。
+- 无业务 JSON 信封的 WAF 403 单独计数，首次换号前等待 500ms ±25%；60 秒内两个不同账号命中后停止换号，并在接下来 60 秒对新的 WorkBuddy 对话返回 `503 upstream_waf_hold` 与 `Retry-After`，不会因持续请求延长窗口。不以 WAF 页面永久禁用账号；此信号不能证明上游实际按 IP 判定，也不等于精确按代理出口聚合。
+- 桌面默认版本为 CN 5.11.3、global 5.11.7、CLI 2.176.0；显式版本配置继续优先。`X-Client-Platform` 跟随已有 Mac/Windows 档案，已有硬件和设备身份不迁移。未核实的新版本 commit/releaseDate 不沿用旧值。请求头拼写按已知桌面样本归一化，不声称复刻标准库实际头部顺序。
+- 可选 `upstream.device_token_directory` / `WB2A_DEVICE_TOKEN_DIRECTORY` 只引用运维提供的绝对目录。每账号文件名为 `sha256(region + "\0" + UID)` 的小写 hex 加 `.token`，内容为该账号现有 SDK token 的一行文本（最多 8192 字节）；不要把实际值写入配置、源码或日志。缺失或非法文件不发送 `X-Device-Token`，不自动生成或跨账号共用设备 token。管理员须在工作区外安全管理该目录，并限制读取权限。
+
+以上不改变提示词替换、正文指纹清洗或后台任务排程。保护逻辑不代表已经证明实际降低封号率，生产仍以当次部署配置和观测为准。
 
 `upstream.shared_conversation_trace` 默认开启，普通 Chat Completions 及经其收口的 Responses/Messages 请求，在选号前从共享会话解析器的鉴权范围隔离身份生成出站会话 ID。该 ID 与选中的账号无关，同会话换号及追加对话保持一致，保留原会话盐可跨重启重建；没有可识别会话的请求单独生成 ID。每个下游 HTTP 请求建立新的轮级追踪 ID，本次换号重试共用；每次实际发送的消息 ID、span ID 独立，B3 与 W3C traceparent 描述同一次尝试。不透传原始客户端会话或追踪 ID，不改变正文中既有会话字段剥离、账号粘性及换号条件。跨账号复用会话和追踪 ID 会明确关联这些尝试，并非账号匿名化；相同开场的推断会话仍遵循共享解析器既有合并规则。设为 false 或 `WB2A_SHARED_CONVERSATION_TRACE=false` 恢复旧请求头行为，改动后需要重启。
 
@@ -725,7 +878,11 @@ Tokens prefixed with @ are paths the user explicitly referenced. Relative paths 
 
 「导入账号」也支持单个官方 `auth + account` JSON 文件，包括没有扩展名的文件；无需迁移密码。分组策略可选保留来源映射、替换为目标分组、追加目标分组；未自定义时普通 JSON 使用兼容的 `default`，迁移包保留目标已有的兼容来源组。自定义组必须存在且区域兼容，不满足时在预览标明问题，导入时重新校验，不静默回退。单账号文件可覆盖昵称（留空保留原值，最多 128 个 Unicode 字符，不含控制字符）。预览展示最终分组、昵称与设备计划，改参数须重新预览；已有 UID 或授权文件跳过，新账号默认停用。分组保存失败会报告账号已停用导入但分组未完成，停止后续账号，不计入完整成功。原始凭据和加密迁移包共用校验及导入流程；未开启下述成长任务选项时，不会主动登录或探测上游。
 
-官方凭据也支持 JSONL/TXT：每个非空行一个完整的 `auth + account` JSON 对象，可与单账号 JSON 文件一起多选。兼容 UTF-8 BOM、CRLF 和空行；每批最多 1000 个账号、每个文件最多 16 MiB、每条凭据最多 64 KiB。先在本地完整校验，任一行格式错误、超限或出现重复 UID 时拒绝整次文件选择并提示错误（行错误含原始行号），不显示凭据正文。逐行保留原始 JSON 文本和扩展字段的大整数精度，随后复用逐账号预览、选择导入、取消与失败停止流程；JSON 数组不作为导入格式，加密迁移包仍须单独选择。
+官方凭据也支持 JSONL/TXT：每个非空行一个完整的嵌套或扁平凭据 JSON 对象，可与单账号 JSON 文件一起多选。兼容 UTF-8 BOM、CRLF 和空行；每批最多 1000 个账号、每个文件最多 16 MiB、每条凭据最多 64 KiB。先在本地完整校验，任一行格式错误、超限或出现重复 UID 时拒绝整次文件选择并提示错误（行错误含原始行号），不显示凭据正文。逐行保留原始 JSON 文本和扩展字段的大整数精度，随后复用逐账号预览、选择导入、取消与失败停止流程；加密迁移包仍须单独选择。
+
+「导入 WorkBuddy 凭据」还支持直接选择合并导出的 JSON 数组（如 `merged_*.json`）。每条记录需包含 `uid`、`access_token`、`expires_at`（Unix 秒或毫秒）和 `auth_raw`、`profile_raw` 两个对象。浏览器会核对内外层重复的 UID、访问令牌和刷新令牌，将凭据及必要的账号信息转换为 `auth + account`，不会提交整份原始资料、手机号、邮箱或登录会话字段。转换后沿用上述大小限制和逐账号预览流程。字段冲突会提示条目序号，批内或跨文件 UID 重复会拒绝整批选择。普通官方凭据数组仍请使用 JSONL。
+
+导入文件中的全部字段都会保存在账号授权文件中，后续 token 刷新和凭据保存继续保留顶层、嵌套对象及设备档案中的未知字段，包括 `phone`、`link`、`cookie`、`gift_info` 等。保存保持原有扁平或嵌套形态及扩展字段的数值精度，认证字段按刷新结果更新，导入时仍按既有规则补全设备档案和停用标记。额外字段仅保存，不自动用于接码或请求上游；旧版已经丢失的字段需要从原文件重新补回。
 
 导入参数新增「自动检查并完成未完成成长任务」，默认关闭，对应 `run_growth_tasks` 布尔字段。预览不执行任务；明确开启后，仅本次确定持久化成功新增的中国区账号排队，重复、失败、提交待核对和海外版账号不执行。当前保留的动作会产生真实上游查询、事件上报、接受任务、领养或领奖请求，不发送模型对话，账号仍保持停用。响应逐项返回 `growth_job_id`、`growth_status` 与说明，成长任务排队或执行失败不回滚成功导入。面板通过只读 `GET /admin/growth/jobs/{id}` 跟踪当前任务，关闭页面停止查询，服务端任务继续。
 
@@ -861,7 +1018,7 @@ ZCode 等使用 OpenAI Compatible 提供商的客户端，Base URL 应填写
 
 ### 测试
 
-以下命令在 SSH `tdog` 的隔离源码目录、加载项目环境后执行；发行包使用 `scripts/build-release.sh`，不以单独编译代替源码及许可打包。
+以下命令在本项目选定的 SSH `tyy2` 隔离源码目录、加载项目环境后执行；发行包使用 `scripts/build-release.sh`，不以单独编译代替源码及许可打包。
 
 ```bash
 go build ./...
@@ -904,7 +1061,7 @@ internal/
 
 ### 宿主机发布构建与许可打包
 
-构建和验证继续只在 SSH `tdog` 宿主机执行，先检查连通性并显式加载项目环境。使用隔离源码目录，保留当前工作树的全部必要源码。源码快照没有 `.git` 时，提供由本地 `git ls-files --cached --others --exclude-standard` 生成并经过筛选的文件清单，通过 `SOURCE_FILES_MANIFEST` 指定；从发行源码归档重建时自动使用归档中的 `SOURCE_FILES.txt`。
+构建和验证只在本项目选定的 SSH `tyy2` 宿主机执行，先检查连通性并显式加载项目环境。使用隔离源码目录，保留当前工作树的全部必要源码。源码快照没有 `.git` 时，提供由本地 `git ls-files --cached --others --exclude-standard` 生成并经过筛选的文件清单，通过 `SOURCE_FILES_MANIFEST` 指定；从发行源码归档重建时自动使用归档中的 `SOURCE_FILES.txt`。
 
 ```bash
 source /srv/build-server/env/workbuddy2api.sh

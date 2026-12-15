@@ -9,6 +9,7 @@ import { createLatestRequestLoader, requestFilterKey, statisticsFromSummary } fr
 
 const { Text } = Typography;
 const fmt = value => Number(value || 0).toLocaleString();
+const accountLabel = uid => uid.startsWith('raccoon/') ? '小浣熊 ' + uid.slice(8, 20) : uid.slice(0, 12);
 const fmtCredits = value => Number(value || 0).toFixed(4);
 const fmtMillis = value => (Number(value) > 0 ? `${(Number(value) / 1000).toFixed(2)}s` : '-');
 
@@ -99,7 +100,7 @@ export default function RequestLogs({ api, models, accounts }) {
   const accountOptions = useMemo(() => {
     const seen = new Map();
     (accounts || []).forEach(a => seen.set(a.uid, a.nickname || a.uid?.slice(0, 12) || a.uid));
-    logs.forEach(r => { if (r.account_uid && !seen.has(r.account_uid)) seen.set(r.account_uid, r.account_uid.slice(0, 12)); });
+    logs.forEach(r => { if (r.account_uid && !seen.has(r.account_uid)) seen.set(r.account_uid, accountLabel(r.account_uid)); });
     return [{ value: 'all', label: '全部账号' }, ...[...seen.entries()].map(([uid, label]) => ({ value: uid, label }))];
   }, [accounts, logs]);
 
@@ -119,14 +120,14 @@ export default function RequestLogs({ api, models, accounts }) {
       title: '积分消耗', width: 110,
       render: (_, record) => (
         <Space direction="vertical" size={0}>
-          <Text>{record.credit_source && record.credit_source !== 'unknown' ? fmtCredits(record.credits_consumed) : '-'}</Text>
+          <Text>{record.credit_source && record.credit_source !== 'unknown' ? fmtCredits(record.credits_consumed) + (record.cost_unit === 'raccoon_point' ? ' 小浣熊积分' : '') : '-'}</Text>
           <Text type="secondary">{{ upstream: '上游', estimated: '估算', unknown: '未知' }[record.credit_source] || '未知'}</Text>
         </Space>
       ),
     },
     { title: '首 token', dataIndex: 'ttfb_millis', width: 100, render: value => value ? `${value}ms` : '-' },
     { title: '耗时', dataIndex: 'latency_millis', width: 100, render: value => value ? `${(value / 1000).toFixed(2)}s` : '-' },
-    { title: '账号', dataIndex: 'account_uid', width: 140, render: value => value ? <Text code>{value.slice(0, 12)}</Text> : '-' },
+    { title: '账号', dataIndex: 'account_uid', width: 140, render: value => value ? <Text code title={value}>{accountLabel(value)}</Text> : '-' },
     { title: '版本', dataIndex: 'account_region', width: 90, render: value => <Tag color={value === 'global' ? 'gold' : value === 'cn' ? 'blue' : 'default'}>{value === 'global' ? '海外版' : value === 'cn' ? '国内版' : '未知'}</Tag> },
     {
       title: '错误', width: 140,
@@ -148,7 +149,9 @@ export default function RequestLogs({ api, models, accounts }) {
         <Card><Statistic title="成功 / 失败" value={stats ? `${fmt(stats.successes)} / ${fmt(stats.failures)}` : '-'} valueStyle={{ color: stats?.failures > 0 ? '#cf1322' : '#389e0d' }} /></Card>
         <Card><Statistic title="输入 / 输出 token" value={stats ? `${fmt(stats.inputTokens)} / ${fmt(stats.outputTokens)}` : '-'} /></Card>
         <Card><Statistic title="总 token" value={stats ? fmt(stats.totalTokens) : '-'} /></Card>
-        <Card><Statistic title="已知积分消耗" value={stats ? fmtCredits(stats.credits) : '-'} valueStyle={{ color: '#d46b08' }} /></Card>
+        <Card><Statistic title="WorkBuddy 已知积分" value={stats ? fmtCredits(stats.credits) : '-'} valueStyle={{ color: '#d46b08' }} />
+          {result?.summary?.raccoon_known_requests > 0 && <Text>小浣熊已知积分 {fmtCredits(result.summary.raccoon_points_upstream + result.summary.raccoon_points_estimated)}</Text>}
+        </Card>
         <Card><Statistic title="平均首 token" value={stats?.avgTtfb ? `${(stats.avgTtfb / 1000).toFixed(2)}s` : '-'} /></Card>
         <Card><Statistic title="平均耗时" value={stats?.avgLatency ? `${(stats.avgLatency / 1000).toFixed(2)}s` : '-'} /></Card>
       </div>
@@ -210,6 +213,7 @@ export default function RequestLogs({ api, models, accounts }) {
                     <Text type="secondary">请求 ID：{record.id || '-'}</Text>
                     <Text type="secondary">请求上限：{record.requested_output_tokens ? fmt(record.requested_output_tokens) : '未设置'}；缓存读取：{fmt(record.cache_read_tokens)}；未命中 / 创建输入：{fmt(record.cache_write_tokens)}；工具调用：{fmt(record.tool_calls)}</Text>
                     <Text type="secondary">模式：{record.passthrough ? '透传' : record.mode}；耗时：{fmtMillis(record.ttfb_millis)}（首字）/ {fmtMillis(record.latency_millis)}（总）</Text>
+                    <Text type="secondary">此行代表一次客户端请求。上游尝试：{Number.isInteger(record.upstream_attempts) && record.upstream_attempts > 0 ? `${record.upstream_attempts} 次` : '未记录'}；排队等待：{Number.isFinite(record.queue_wait_millis) && record.queue_wait_millis > 0 ? `${record.queue_wait_millis}ms` : '未记录 / 无正值'}。旧记录的 0 不代表已确认没有上游请求。</Text>
                     {(record.error_code || record.error_message) && <Text type="danger">{record.error_code || 'error'}：{record.error_message || '无错误详情'}</Text>}
                   </Space>
                 ),

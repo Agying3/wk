@@ -46,6 +46,7 @@ func (t *fingerprintTransport) CloseIdleConnections() {
 // protocolClient changes only standard transports. Injected RoundTrippers
 // (instrumentation, tests) retain their own networking implementation.
 func (c *Client) protocolClient(base *http.Client) *http.Client {
+	base = c.httpClientSnapshot(base)
 	if !c.TLSFingerprint {
 		return base
 	}
@@ -62,9 +63,8 @@ func (c *Client) protocolClient(base *http.Client) *http.Client {
 		candidate := newFingerprintTransport(tr)
 		actual, _ = c.fingerprintTransports.LoadOrStore(tr, candidate)
 	}
-	cli := *base
-	cli.Transport = actual.(http.RoundTripper)
-	return &cli
+	base.Transport = actual.(http.RoundTripper)
+	return base
 }
 
 func newFingerprintTransport(base *http.Transport) *fingerprintTransport {

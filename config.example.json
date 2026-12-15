@@ -6,6 +6,15 @@
   "state_file": "./data/state.json",
   "frontend_dir": "frontend",
   "trusted_proxies": [],
+  "raccoon": {
+    "enabled": false,
+    "credential_backend": "pass",
+    "backend_identity": "workbuddy2api-raccoon",
+    "pass_directory": "/var/lib/workbuddy2api/raccoon/pass",
+    "max_in_flight": 1,
+    "collection_interval": "",
+    "recovery_interval": "30m"
+  },
   "region": "cn",
   "max_request_body_mb": 8,
   "response_history": {
@@ -32,9 +41,10 @@
   },
   "upstream": {
 	"header_profile": "desktop",
-	"client_version_cn": "5.9.3",
-	"client_version_global": "5.9.4",
-	"cli_version": "2.165.0",
+	"client_version_cn": "5.11.3",
+	"client_version_global": "5.11.7",
+	"cli_version": "2.176.0",
+	"device_token_directory": "",
 	"model_optimization": false,
 	"refresh_identity_check": "best_effort",
 	"endpoint_profile": "legacy",
@@ -42,6 +52,10 @@
 	"reasoning_summary_auto": true,
     "tls_fingerprint": true,
     "shared_conversation_trace": true,
+	"conn_pool_per_credential": true,
+	"conn_pool_max_identities": 512,
+	"conn_pool_idle_seconds": 300,
+	"restriction_hold_seconds": 1800,
     "timeout_seconds": 120,
     "stream_timeout_seconds": 0,
     "stream_idle_seconds": 120

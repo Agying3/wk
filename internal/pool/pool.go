@@ -633,7 +633,16 @@ func (p *Pool) RestoreFromSnapshot() {
 		log.Printf("pool: 恢复来源=本地状态（Redis 快照无 saved_at）")
 		return
 	}
-	if !localFresh.After(snap.SavedAt) {
+	adopt := !localFresh.After(snap.SavedAt)
+	if !dbFresh.IsZero() {
+		// Database updated_at is Unix seconds, while mirrors keep nanoseconds.
+		// A mirror from early in the same second may precede a later committed
+		// disable. Such ordering is unknowable in the legacy format: the durable
+		// local state wins ties, and only an unambiguously newer second restores
+		// a mirror. Do not require a schema change that old writers cannot keep.
+		adopt = snap.SavedAt.Truncate(time.Second).After(localFresh)
+	}
+	if adopt {
 		// 快照不早于本地 → 采用快照。
 		p.mu.Lock()
 		p.applySnapshotLocked(snap)
@@ -1213,11 +1222,17 @@ func (p *Pool) pickWeightedPrepared(cands []weighted) *entry {
 // 消耗领先的号有效余额下降、权重随之下降，负反馈让组内余额收敛到
 // 同一水平（而不是快照最高的号被打到干枯才轮换）。
 func (p *Pool) weightOf(e *entry, maxCredits int64, now time.Time) float64 {
+	return AccountWeight(float64(e.credits)-e.spent, float64(maxCredits), e.lastUsed, now, p.idleWeightPerHour, p.idleWeightMax, e.successCount, e.errTotal)
+}
+
+// AccountWeight is the shared WorkBuddy/Raccoon scheduling score. Each pool
+// supplies balances in its own units and never compares across providers.
+func AccountWeight(effective, maxCredits float64, lastUsed, now time.Time, idleWeightPerHour, idleWeightMax float64, successCount, errTotal int64) float64 {
 	w := 1.0
 
 	// 1. credits 比例 ×10（会计入 mid-credit 锚点，避免全员 0 时 credits 项为 0）。
 	if maxCredits > 0 {
-		effective := float64(e.credits) - e.spent
+
 		if effective < 0 {
 			// 烧穿的号钳 0：全员烧穿时 credits 项退化，选择回落到
 			// idle + 成功率继续均匀轮换（真耗尽会走 402 hard 冷却）。
@@ -1227,13 +1242,13 @@ func (p *Pool) weightOf(e *entry, maxCredits int64, now time.Time) float64 {
 	}
 
 	// 2. 闲置补偿。
-	if e.lastUsed.IsZero() {
-		w += p.idleWeightMax // 从未使用 → 满分
+	if lastUsed.IsZero() {
+		w += idleWeightMax // 从未使用 → 满分
 	} else {
-		hours := now.Sub(e.lastUsed).Hours()
-		idleW := hours * p.idleWeightPerHour
-		if idleW > p.idleWeightMax {
-			idleW = p.idleWeightMax
+		hours := now.Sub(lastUsed).Hours()
+		idleW := hours * idleWeightPerHour
+		if idleW > idleWeightMax {
+			idleW = idleWeightMax
 		}
 		if idleW < 0 {
 			idleW = 0 // lastUsed 在未来（时钟回拨）时钳 0
@@ -1242,9 +1257,9 @@ func (p *Pool) weightOf(e *entry, maxCredits int64, now time.Time) float64 {
 	}
 
 	// 3. 成功率 ×3。
-	totalReq := e.successCount + e.errTotal
+	totalReq := successCount + errTotal
 	if totalReq > 0 {
-		w += float64(e.successCount) / float64(totalReq) * 3
+		w += float64(successCount) / float64(totalReq) * 3
 	} else {
 		w += 1.5 // 无请求记录 → 中性偏信任
 	}
@@ -1517,6 +1532,27 @@ func (p *Pool) ClearCooldown(uid string) bool {
 		e.reason = ""
 	}
 	p.noteChangeLocked(uid)
+	return true
+}
+
+// SafeClearCooldown clears only the temporary account-level soft throttle.
+// It preserves authentication isolation, balance exhaustion, explicit
+// rate-limit windows, model cooldowns, breaker state and manual disablement.
+func (p *Pool) SafeClearCooldown(uid string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byUID[uid]
+	if !ok {
+		return false
+	}
+	if e.coolKind == CoolSoft && !e.until.IsZero() && time.Now().Before(e.until) {
+		e.until = time.Time{}
+		e.coolKind = 0
+		if !e.disabled && !e.authRecovering && !time.Now().Before(e.authUntil) {
+			e.reason = ""
+		}
+		p.noteChangeLocked(uid)
+	}
 	return true
 }
 

@@ -39,10 +39,11 @@ var ErrGroupInUse = errors.New("分组内仍有账号，请先移出")
 
 // Store 分组 + 账号归属 + 密钥 + 分组区域 + 代理绑定的联合存储。
 type Store struct {
-	mu        sync.RWMutex
-	shared    SharedAuthority
-	sharedKey string
-	readOnly  bool
+	mu          sync.RWMutex
+	shared      SharedAuthority
+	sharedKey   string
+	readOnly    bool
+	renameWrite func(int, string, []byte) error // optional fault injection; normal writes remain durable
 
 	fp        string // groups.json 路径（目录即数据目录）
 	groups    []string
@@ -73,6 +74,7 @@ type Key struct {
 	Name      string    `json:"name"`  // 备注名（可选）
 	Group     string    `json:"group"` // 绑定分组；空 = 不限（管理密钥语义）
 	CreatedAt time.Time `json:"created_at"`
+	Providers []string  `json:"providers,omitempty"` // absent historical keys grant WorkBuddy only
 }
 
 // New 打开或初始化存储。dir 为数据目录；文件不存在时创建含 default 的初始状态。
@@ -83,8 +85,29 @@ func New(dir string) (*Store, error) {
 // NewReadOnly loads a relay candidate without rewriting shared management files.
 func NewReadOnly(dir string) (*Store, error) { return openStore(dir, true) }
 
-func openStore(dir string, readOnly bool) (*Store, error) {
-	s := &Store{
+// NewShared installs the existing authority before recovery. Only its owner
+// may undo an interrupted rename; standby construction never changes files.
+func NewShared(dir string, authority SharedAuthority, writable bool) (*Store, error) {
+	if authority == nil {
+		return nil, errors.New("shared group authority is required")
+	}
+	s := storePaths(dir, !writable)
+	info, err := os.Stat(dir)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("management data path is not a directory")
+	}
+	s.SetSharedAuthority(authority, writable)
+	if err := s.reloadShared(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func storePaths(dir string, readOnly bool) *Store {
+	return &Store{
 		readOnly:   readOnly,
 		fp:         filepath.Join(dir, "groups.json"),
 		accFp:      filepath.Join(dir, "account-groups.json"),
@@ -95,6 +118,10 @@ func openStore(dir string, readOnly bool) (*Store, error) {
 		regions:    map[string]string{},
 		pgBindings: map[string][]string{},
 	}
+}
+
+func openStore(dir string, readOnly bool) (*Store, error) {
+	s := storePaths(dir, readOnly)
 	if readOnly {
 		info, err := os.Stat(dir)
 		if err != nil {
@@ -104,6 +131,9 @@ func openStore(dir string, readOnly bool) (*Store, error) {
 			return nil, fmt.Errorf("management data path is not a directory")
 		}
 	} else if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	if err := s.recoverRename(!readOnly); err != nil {
 		return nil, err
 	}
 	if err := s.loadAll(); err != nil {
@@ -156,17 +186,9 @@ func (s *Store) loadAll() error {
 		if err := json.Unmarshal(raw, &list); err != nil {
 			return fmt.Errorf("keys.json 损坏: %w", err)
 		}
-		// 清洗：密钥绑定的分组被删后回落 default（删除接口会拒绝有密钥
-		// 引用的分组，这里只是对旧数据/手改文件的兜底）。
-		valid := map[string]bool{}
-		for _, g := range s.groups {
-			valid[g] = true
-		}
-		for i := range list {
-			if list[i].Group != "" && !valid[list[i].Group] {
-				list[i].Group = DefaultGroup
-			}
-		}
+		// Preserve unknown references for repair. LookupKey refuses them: a
+		// damaged or interrupted migration must never grant another group's
+		// permissions. An explicitly empty legacy group retains its old meaning.
 		s.keys = list
 	} else if !os.IsNotExist(err) {
 		return err
@@ -227,7 +249,7 @@ func (s *Store) persistLocked() error {
 		return ErrReadOnly
 	}
 	if s.shared != nil {
-		return s.persistSharedLocked()
+		return fmt.Errorf("shared group writes require a fresh transaction")
 	}
 	return s.persistFilesLocked()
 }
@@ -277,10 +299,28 @@ func (s *Store) persistFilesLocked() error {
 // 重启就是），半个 JSON 会让下次启动读不出来。
 func writeFileAtomic(fp string, data []byte) error {
 	tmp := fp + ".tmp"
-	if err := os.WriteFile(tmp, data, 0600); err != nil {
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, fp)
+	defer os.Remove(tmp)
+	if err = f.Chmod(0600); err == nil {
+		_, err = f.Write(data)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if err := os.Rename(tmp, fp); err != nil {
+		return err
+	}
+	return syncGroupDir(filepath.Dir(fp))
 }
 
 func (s *Store) hasGroupLocked(name string) bool {

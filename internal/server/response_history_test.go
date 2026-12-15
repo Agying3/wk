@@ -27,16 +27,16 @@ func TestResponseHistoryConfigAndImmediateResize(t *testing.T) {
 		t.Fatalf("defaults: %v", got)
 	}
 	for _, id := range []string{"a", "b", "c"} {
-		h.storeResponse(id, historyMessages(id), "route", "")
+		h.storeResponse(id, historyMessages(id), "route", "", h.testHistoryOwner())
 	}
 	doAdminConfig(t, h, http.MethodPost, map[string]any{
 		"checkin_hours": []int{9}, "keepalive_hours": []int{22},
 		"response_history": map[string]any{"ttl_seconds": 604800, "max_entries": 2, "max_storage_mb": 256},
 	})
-	if _, _, ok := h.loadResponseHistory("a"); ok {
+	if _, _, ok := h.loadResponseHistory("a", h.testHistoryOwner()); ok {
 		t.Fatal("oldest entry survived shrinking count")
 	}
-	if _, _, ok := h.loadResponseHistory("c"); !ok {
+	if _, _, ok := h.loadResponseHistory("c", h.testHistoryOwner()); !ok {
 		t.Fatal("newest entry lost")
 	}
 	// Partial edits merge with the active values and persist all effective fields.
@@ -55,7 +55,7 @@ func TestResponseHistoryConfigAndImmediateResize(t *testing.T) {
 	if err := json.Unmarshal(raw, &doc); err != nil || doc.History != want {
 		t.Fatalf("persisted policy=%+v err=%v", doc, err)
 	}
-	if _, _, ok := h.loadResponseHistory("a"); ok {
+	if _, _, ok := h.loadResponseHistory("a", h.testHistoryOwner()); ok {
 		t.Fatal("increasing limits revived evicted data")
 	}
 }
@@ -88,13 +88,13 @@ func TestResponseHistoryLargerLimitsAndTotalBudget(t *testing.T) {
 	p := responsehistory.Policy{TTLSeconds: 604800, MaxEntries: 2048, MaxStorageMB: 2, MaxEntryMB: 32}
 	h := newTestHandler(t, Config{ResponseHistory: p})
 	for i := 0; i < 1100; i++ {
-		h.storeResponse(time.Unix(int64(i), 0).String(), historyMessages("hello"), "route", "")
+		h.storeResponse(time.Unix(int64(i), 0).String(), historyMessages("hello"), "route", "", h.testHistoryOwner())
 	}
 	if len(h.responseHistory) != 1100 {
 		t.Fatalf("old hardcoded count still limits storage: %d", len(h.responseHistory))
 	}
-	h.storeResponse("large-a", historyMessages(strings.Repeat("x", 600000)), "route", "")
-	h.storeResponse("large-b", historyMessages(strings.Repeat("y", 600000)), "route", "")
+	h.storeResponse("large-a", historyMessages(strings.Repeat("x", 600000)), "route", "", h.testHistoryOwner())
+	h.storeResponse("large-b", historyMessages(strings.Repeat("y", 600000)), "route", "", h.testHistoryOwner())
 	if r := h.responseHistory["large-b"]; r.expiresAt.Sub(r.createdAt) != 7*24*time.Hour {
 		t.Fatal("configured retention ignored")
 	}
@@ -103,14 +103,14 @@ func TestResponseHistoryLargerLimitsAndTotalBudget(t *testing.T) {
 	if h.responseBytes > 1000000 {
 		t.Fatalf("budget exceeded: %d", h.responseBytes)
 	}
-	if _, _, ok := h.loadResponseHistory("large-a"); ok {
+	if _, _, ok := h.loadResponseHistory("large-a", h.testHistoryOwner()); ok {
 		t.Fatal("old large record survived budget reduction")
 	}
-	if _, _, ok := h.loadResponseHistory("large-b"); !ok {
+	if _, _, ok := h.loadResponseHistory("large-b", h.testHistoryOwner()); !ok {
 		t.Fatal("newest fitting record missing")
 	}
 	before := h.responseBytes
-	h.storeResponse("oversized", historyMessages(strings.Repeat("z", 1100000)), "route", "")
+	h.storeResponse("oversized", historyMessages(strings.Repeat("z", 1100000)), "route", "", h.testHistoryOwner())
 	if h.responseBytes != before || h.responseHistory["large-b"] == nil {
 		t.Fatal("oversized insertion evicted useful history")
 	}
@@ -124,14 +124,14 @@ func TestResponseHistoryIndependentEntryLimitAndImmediateResize(t *testing.T) {
 		})
 	}
 	update(map[string]any{"max_storage_mb": 8, "max_entry_mb": 2})
-	h.storeResponse("small-a", historyMessages(strings.Repeat("a", 300000)), "route", "")
-	h.storeResponse("large", historyMessages(strings.Repeat("b", 1500000)), "route", "")
-	h.storeResponse("small-b", historyMessages(strings.Repeat("c", 300000)), "route", "")
+	h.storeResponse("small-a", historyMessages(strings.Repeat("a", 300000)), "route", "", h.testHistoryOwner())
+	h.storeResponse("large", historyMessages(strings.Repeat("b", 1500000)), "route", "", h.testHistoryOwner())
+	h.storeResponse("small-b", historyMessages(strings.Repeat("c", 300000)), "route", "", h.testHistoryOwner())
 	if len(h.responseHistory) != 3 {
 		t.Fatal("records below the independent entry limit were not stored")
 	}
 	before := h.responseBytes
-	h.storeResponse("too-large", historyMessages(strings.Repeat("x", 2100000)), "route", "")
+	h.storeResponse("too-large", historyMessages(strings.Repeat("x", 2100000)), "route", "", h.testHistoryOwner())
 	if h.responseBytes != before || len(h.responseHistory) != 3 {
 		t.Fatal("oversized insertion evicted useful records despite a free total budget")
 	}
@@ -155,15 +155,15 @@ func TestResponseHistoryIndependentEntryLimitAndImmediateResize(t *testing.T) {
 		t.Fatalf("independent limits were not persisted: %+v err=%v", saved, err)
 	}
 	update(map[string]any{"max_entry_mb": 4})
-	if _, _, ok := h.loadResponseHistory("large"); ok {
+	if _, _, ok := h.loadResponseHistory("large", h.testHistoryOwner()); ok {
 		t.Fatal("raising the entry limit revived discarded history")
 	}
 	update(map[string]any{"max_storage_mb": 1})
 	if h.currentResponseHistoryPolicy().MaxEntryMB != 4 {
 		t.Fatal("editing total budget changed entry limit")
 	}
-	h.storeResponse("new-a", historyMessages(strings.Repeat("d", 600000)), "route", "")
-	h.storeResponse("new-b", historyMessages(strings.Repeat("e", 600000)), "route", "")
+	h.storeResponse("new-a", historyMessages(strings.Repeat("d", 600000)), "route", "", h.testHistoryOwner())
+	h.storeResponse("new-b", historyMessages(strings.Repeat("e", 600000)), "route", "", h.testHistoryOwner())
 	if h.responseHistory["new-b"] == nil || h.responseHistory["new-a"] != nil || h.responseBytes > 1000000 {
 		t.Fatal("total budget was bypassed by a larger per-entry limit")
 	}
@@ -183,22 +183,22 @@ func TestResponseHistoryEntryBoundaryAndRemoteRefill(t *testing.T) {
 	wire := storedResponseWire{Messages: historyMessages(strings.Repeat("x", 1100000)), RouteKey: "route", CreatedAt: now.UnixMilli(), ExpiresAt: now.Add(time.Hour).UnixMilli()}
 	raw, _ := json.Marshal(wire)
 	remote := newTestHandler(t, Config{ResponseHistory: p, ResponseStore: staticHistoryStore{raw: raw}})
-	if _, _, ok := remote.loadResponseHistory("large"); ok || remote.responseBytes != 0 {
+	if _, _, ok := remote.loadResponseHistory("large", remote.testHistoryOwner()); ok || remote.responseBytes != 0 {
 		t.Fatal("remote refill bypassed the entry limit")
 	}
 }
 
 func TestResponseHistoryExpiryAndAncestorLoss(t *testing.T) {
 	h := newTestHandler(t, Config{})
-	h.storeResponse("parent", historyMessages("one"), "route", "")
-	h.storeResponse("child", historyMessages("two"), "route", "parent")
-	messages, key, ok := h.loadResponseHistory("child")
+	h.storeResponse("parent", historyMessages("one"), "route", "", h.testHistoryOwner())
+	h.storeResponse("child", historyMessages("two"), "route", "parent", h.testHistoryOwner())
+	messages, key, ok := h.loadResponseHistory("child", h.testHistoryOwner())
 	if !ok || len(messages) != 4 || key != "route" {
 		t.Fatalf("chain: messages=%v route=%s ok=%v", messages, key, ok)
 	}
 	// Mutating a restored transcript must never alter stored history.
 	messages[0]["content"] = "mutated"
-	messages, _, _ = h.loadResponseHistory("child")
+	messages, _, _ = h.loadResponseHistory("child", h.testHistoryOwner())
 	if messages[0]["content"] != "one" {
 		t.Fatal("stored history was mutated")
 	}
@@ -208,7 +208,7 @@ func TestResponseHistoryExpiryAndAncestorLoss(t *testing.T) {
 	p := h.currentResponseHistoryPolicy()
 	p.TTLSeconds = 60
 	h.setResponseHistoryPolicy(p)
-	if _, _, ok := h.loadResponseHistory("child"); ok {
+	if _, _, ok := h.loadResponseHistory("child", h.testHistoryOwner()); ok {
 		t.Fatal("chain with expired parent restored")
 	}
 	if h.responseHistory["parent"] != nil {
@@ -230,8 +230,8 @@ func TestResponseHistoryConcurrentResize(t *testing.T) {
 					h.setResponseHistoryPolicy(p)
 				} else {
 					id := time.Unix(int64(worker*100+i), 0).String()
-					h.storeResponse(id, historyMessages("hello"), "route", "")
-					h.loadResponseHistory(id)
+					h.storeResponse(id, historyMessages("hello"), "route", "", h.testHistoryOwner())
+					h.loadResponseHistory(id, h.testHistoryOwner())
 				}
 			}
 		}(worker)
@@ -265,7 +265,7 @@ func TestResponseHistoryRemoteRefillPreservesExpiration(t *testing.T) {
 	h.responsesMu.Lock()
 	h.responseHistory["old"].expiresAt = now.Add(-time.Second)
 	h.responsesMu.Unlock()
-	if _, _, ok := h.loadResponseHistory("old"); ok {
+	if _, _, ok := h.loadResponseHistory("old", h.testHistoryOwner()); ok {
 		t.Fatal("remote refill renewed expired history")
 	}
 	if h.responseHistory["old"] != nil {
@@ -357,7 +357,7 @@ func TestResponseHistoryDiskMetadataAndRestart(t *testing.T) {
 		}},
 	}
 	want, _ := json.Marshal(messages)
-	h.storeResponse("disk-parent", messages, "stable-route", "")
+	h.storeResponse("disk-parent", messages, "stable-route", "", h.testHistoryOwner())
 	if r := h.responseHistory["disk-parent"]; r == nil || r.raw != nil || r.size == 0 || h.responseBytes != r.size {
 		t.Fatal("body retained in index")
 	}
@@ -371,8 +371,8 @@ func TestResponseHistoryDiskMetadataAndRestart(t *testing.T) {
 	}
 	defer s.Close()
 	h = newTestHandler(t, Config{ResponseStore: s})
-	h.storeResponse("disk-child", historyMessages("next turn"), "stable-route", "disk-parent")
-	got, route, ok := h.loadResponseHistory("disk-child")
+	h.storeResponse("disk-child", historyMessages("next turn"), "stable-route", "disk-parent", h.testHistoryOwner())
+	got, route, ok := h.loadResponseHistory("disk-child", h.testHistoryOwner())
 	if !ok || route != "stable-route" || len(got) != 4 {
 		t.Fatalf("restart continuation: %s %v %d", route, ok, len(got))
 	}

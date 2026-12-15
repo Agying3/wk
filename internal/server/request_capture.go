@@ -327,7 +327,7 @@ func safeCaptureText(value string, secrets []string) string {
 }
 
 func (s *captureSession) addSecrets(headers http.Header) {
-	for _, name := range []string{"Authorization", "Proxy-Authorization", "X-Api-Key"} {
+	for _, name := range []string{"Authorization", "Proxy-Authorization", "X-Api-Key", "X-Auth-Token", "X-Security-Token", "X-Device-Token", "DPoP"} {
 		value := headers.Get(name)
 		if fields := strings.Fields(value); len(fields) == 2 && strings.EqualFold(fields[0], "Bearer") {
 			value = fields[1]
@@ -357,8 +357,22 @@ func captureRedact(value any, secrets []string, depth int) any {
 	}
 	switch v := value.(type) {
 	case map[string]any:
+		// Anthropic image sources carry raw base64 separately from the MIME
+		// header. Redact the incoming representation as well as normalized URLs.
+		encoding, _ := v["type"].(string)
+		mediaType, _ := v["media_type"].(string)
+		if strings.EqualFold(encoding, "base64") && strings.HasPrefix(strings.ToLower(mediaType), "image/") {
+			if _, exists := v["data"]; exists {
+				v["data"] = "[INLINE_DATA_OMITTED]"
+			}
+		}
 		for key, item := range v {
 			name := strings.ToLower(strings.NewReplacer("_", "", "-", "").Replace(key))
+			vendorSecret := name == "devicetoken" || name == "xdevicetoken" || name == "securitytoken" || name == "clouddragontoken" || name == "xauthtoken" || name == "xsecuritytoken" || name == "accesskey" || name == "secretkey" || name == "pkceverifier" || name == "codeverifier" || name == "dpopprivatejwk" || name == "privatejwk" || name == "callbackurl"
+			if vendorSecret && item != nil {
+				v[key] = "[REDACTED]"
+				continue
+			}
 			sensitive := name == "authorization" || name == "proxyauthorization" || name == "cookie" || name == "setcookie" || name == "apikey" || name == "accesstoken" || name == "refreshtoken" || name == "idtoken" || name == "password" || name == "passwd" || name == "secret" || name == "clientsecret" || name == "token"
 			_, schemaObject := item.(map[string]any)
 			if sensitive && !schemaObject && item != nil {
@@ -384,7 +398,8 @@ func captureRedact(value any, secrets []string, depth int) any {
 				return string(raw)
 			}
 		}
-		if strings.HasPrefix(trim, "data:") && strings.Contains(trim, ";base64,") {
+		header, _, hasPayload := strings.Cut(trim, ",")
+		if hasPayload && len(header) >= 5 && strings.EqualFold(header[:5], "data:") && strings.HasSuffix(strings.ToLower(header), ";base64") {
 			return "[INLINE_DATA_OMITTED]"
 		}
 		return safeCaptureText(v, secrets)

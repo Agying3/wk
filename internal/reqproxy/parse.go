@@ -71,7 +71,16 @@ func (e *ErrUnsupportedProtocol) Error() string {
 }
 
 // ParseLink 解析单条链接。返回 (nil, nil) 表示空行/注释。
-func ParseLink(line string) (*NodeSpec, error) {
+func ParseLink(line string) (node *NodeSpec, err error) {
+	// Parser errors can include the original URL, password or an encoded node.
+	// Preserve unsupported-protocol classification, but never return raw input.
+	defer func() {
+		if err != nil {
+			if _, unsupported := err.(*ErrUnsupportedProtocol); !unsupported {
+				err = fmt.Errorf("节点链接格式不正确（检查协议、地址及端口）")
+			}
+		}
+	}()
 	line = strings.TrimSpace(line)
 	if line == "" {
 		return nil, nil
