@@ -46,17 +46,18 @@ func (m *poolMutex) RUnlock() { m.Unlock() }
 
 type sharedFailure struct{ err error }
 type sharedPool struct {
-	store    *coordination.Store
-	owner    string
-	alive    func(string) (bool, error)
-	fault    atomic.Pointer[sharedFailure]
-	tx       *coordination.Tx
-	cancel   context.CancelFunc
-	state    sharedState
-	before   sharedState
-	baseline []byte
-	reaped   bool
-	hidden   map[string]*entry
+	store        *coordination.Store
+	owner        string
+	alive        func(string) (bool, error)
+	fault        atomic.Pointer[sharedFailure]
+	tx           *coordination.Tx
+	cancel       context.CancelFunc
+	state        sharedState
+	before       sharedState
+	baseline     []byte
+	observations observations
+	reaped       bool
+	hidden       map[string]*entry
 }
 
 // Lease is request-local. Only its owner may release it; the authoritative row
@@ -74,14 +75,15 @@ type sharedAccount struct {
 	State stateAccount
 	// CredentialPath is non-secret metadata. Credentials remain exclusively in
 	// the shared auth directory, whose identity is validated before overlap.
-	CredentialPath    string
-	Spent             float64
-	LastUsed          time.Time
-	BreakerUntil      time.Time
-	Fails, RetryCount int
-	RecoveryID        uint64
-	Recovering        bool
-	RecoveryOwner     string
+	CredentialPath       string
+	CredentialGeneration uint64 `json:",omitempty"`
+	Spent                float64
+	LastUsed             time.Time
+	BreakerUntil         time.Time
+	Fails, RetryCount    int
+	RecoveryID           uint64
+	Recovering           bool
+	RecoveryOwner        string
 }
 type sharedRoute struct {
 	Tenant, Prefix       string
@@ -160,7 +162,7 @@ func (p *Pool) EnableShared(ctx context.Context, store *coordination.Store, owne
 	} else if err = json.Unmarshal(raw, &s.state); err != nil {
 		return fmt.Errorf("decode shared pool: %w", err)
 	}
-	if s.state.Version != 1 || s.state.Accounts == nil || s.state.Leases == nil {
+	if (s.state.Version != 1 && s.state.Version != 2) || s.state.Accounts == nil || s.state.Leases == nil {
 		return errors.New("incompatible shared pool state")
 	}
 	if initializing {
@@ -168,9 +170,11 @@ func (p *Pool) EnableShared(ctx context.Context, store *coordination.Store, owne
 		if encodeErr != nil {
 			return encodeErr
 		}
-		err = tx.Commit(encoded)
+		err = commitRuntime(tx, s.state, encoded, nil)
 	} else {
-		err = tx.CommitCurrent()
+		if _, err = restoreObservations(tx, &s.state); err == nil {
+			err = tx.CommitCurrent()
+		}
 	}
 	if err != nil {
 		return err
@@ -190,7 +194,9 @@ func (p *Pool) EnableShared(ctx context.Context, store *coordination.Store, owne
 func (p *Pool) AttachSharedAuths(accounts []*auth.Auth) error {
 	p.mu.Lock()
 	for _, a := range accounts {
-		if e := p.byUID[a.UID]; e != nil {
+		if e := p.byUID[a.UID]; e != nil && e.credentialGeneration == 0 {
+			// An explicit replacement may have committed after the startup file scan.
+			// Never associate pre-scan credentials with a newer generation.
 			e.a = a
 		}
 	}
@@ -225,12 +231,21 @@ func (s *sharedPool) begin(p *Pool) {
 	}
 	raw := tx.Value()
 	var state, before sharedState
-	if err = json.Unmarshal(raw, &state); err == nil && (state.Version != 1 || state.Accounts == nil || state.Leases == nil) {
+	if err = json.Unmarshal(raw, &state); err == nil && ((state.Version != 1 && state.Version != 2) || state.Accounts == nil || state.Leases == nil) {
 		err = errors.New("incompatible shared pool state")
 	}
 	// Keep a distinct rollback snapshot: leases and queue records are mutated in place.
 	if err == nil {
 		err = json.Unmarshal(raw, &before)
+	}
+	if err == nil {
+		s.observations, err = restoreObservations(tx, &state)
+		if err == nil {
+			before.Accounts = make(map[string]sharedAccount, len(state.Accounts))
+			for uid, a := range state.Accounts {
+				before.Accounts[uid] = a
+			}
+		}
 	}
 	var reaped bool
 	if err == nil {
@@ -293,12 +308,13 @@ func (s *sharedPool) finish(p *Pool) {
 		if !s.reaped && bytes.Equal(raw, s.baseline) {
 			err = tx.CommitCurrent()
 		} else {
-			err = tx.Commit(raw)
+			err = commitRuntime(tx, next, raw, s.observations)
 		}
 	} else {
 		tx.Rollback()
 	}
 	s.baseline = nil
+	s.observations = nil
 	s.reaped = false
 	if s.cancel != nil {
 		s.cancel()
@@ -336,7 +352,11 @@ func (s *sharedPool) capture(p *Pool) sharedState {
 		if path == "" {
 			path = s.state.Accounts[uid].CredentialPath
 		}
-		r.Accounts[uid] = sharedAccount{State: p.stateAccountOfLocked(e), CredentialPath: path, Spent: e.spent, LastUsed: e.lastUsed, BreakerUntil: e.breakerUntil, Fails: e.fails, RetryCount: e.retryCount, RecoveryID: e.authRecoveryID, Recovering: e.authRecovering, RecoveryOwner: owner}
+		// Legacy writers cannot enforce a custom policy or a pending operation.
+		if e.credentialGeneration > 0 || e.policy.Custom() || e.label != "" || e.deleting || len(e.pendingGroups) > 0 {
+			r.Version = 2
+		}
+		r.Accounts[uid] = sharedAccount{State: p.stateAccountOfLocked(e), CredentialPath: path, CredentialGeneration: e.credentialGeneration, Spent: e.spent, LastUsed: e.lastUsed, BreakerUntil: e.breakerUntil, Fails: e.fails, RetryCount: e.retryCount, RecoveryID: e.authRecoveryID, Recovering: e.authRecovering, RecoveryOwner: owner}
 	}
 	for uid, routes := range p.routeLeases {
 		r.Routes[uid] = map[string]sharedRoute{}
@@ -364,7 +384,7 @@ func (s *sharedPool) restore(p *Pool, r sharedState) {
 	next := map[string]*entry{}
 	for uid, account := range r.Accounts {
 		a := &auth.Auth{UID: uid}
-		if old := p.byUID[uid]; old != nil {
+		if old := p.byUID[uid]; old != nil && old.credentialGeneration == account.CredentialGeneration {
 			a = old.a
 		}
 		path := a.Snapshot().FilePath
@@ -381,7 +401,7 @@ func (s *sharedPool) restore(p *Pool, r sharedState) {
 			}
 		}
 		v := account.State
-		e := &entry{a: a, credits: v.Credits, capacitySize: v.CapacitySize, capacityRemain: v.CapacityRemain, capacityUsed: v.CapacityUsed, cycleCapacitySize: v.CycleCapacitySize, cycleCapacityRemain: v.CycleCapacityRemain, cycleCapacityUsed: v.CycleCapacityUsed, creditUpdatedAt: v.CreditUpdatedAt, disabled: v.Disabled, reason: v.Reason, until: v.Until, coolKind: v.CoolKind, modelCooldowns: loadModelCooldowns(v.ModelCooldowns), successCount: v.SuccessCount, errTotal: v.ErrTotal, lastErr: v.LastErr, lastSuccess: v.LastSuccess, riskStrikes: v.RiskStrikes, authUntil: v.AuthUntil, spent: account.Spent, lastUsed: account.LastUsed, breakerUntil: account.BreakerUntil, fails: account.Fails, retryCount: account.RetryCount, authRecoveryID: account.RecoveryID, authRecovering: account.Recovering}
+		e := &entry{a: a, credentialGeneration: account.CredentialGeneration, disableCause: v.DisableCause, policy: loadPolicy(v.Scheduling), label: v.Label, unknownCharges: v.UnknownCharges, chargeRevision: v.ChargeRevision, pendingGroups: v.PendingGroups, deleting: v.Deleting, credits: v.Credits, capacitySize: v.CapacitySize, capacityRemain: v.CapacityRemain, capacityUsed: v.CapacityUsed, cycleCapacitySize: v.CycleCapacitySize, cycleCapacityRemain: v.CycleCapacityRemain, cycleCapacityUsed: v.CycleCapacityUsed, creditUpdatedAt: v.CreditUpdatedAt, disabled: v.Disabled, reason: v.Reason, until: v.Until, coolKind: v.CoolKind, modelCooldowns: loadModelCooldowns(v.ModelCooldowns), successCount: v.SuccessCount, errTotal: v.ErrTotal, lastErr: v.LastErr, lastSuccess: v.LastSuccess, riskStrikes: v.RiskStrikes, authUntil: v.AuthUntil, spent: account.Spent, lastUsed: account.LastUsed, breakerUntil: account.BreakerUntil, fails: account.Fails, retryCount: account.RetryCount, authRecoveryID: account.RecoveryID, authRecovering: account.Recovering}
 		next[uid] = e
 	}
 	for _, lease := range r.Leases {

@@ -8,6 +8,8 @@ import (
 	"log"
 	"net/http"
 	"time"
+	"workbuddy2api/internal/accountpolicy"
+	"workbuddy2api/internal/lifecycle"
 	"workbuddy2api/internal/provider"
 	rc "workbuddy2api/internal/providers/raccoon"
 	rr "workbuddy2api/internal/raccoonruntime"
@@ -148,11 +150,28 @@ func (h *Handler) raccoonChat(w http.ResponseWriter, r *http.Request, doc map[st
 		f := rr.Failure(e)
 		canceled := attempt.Err() != nil
 		stop()
-		finishErr := lease.Finish(f, canceled)
+		var finishErr error
+		if !localFailure && f.Code == "raccoon_network_error" {
+			finishErr = lease.SettleDispatched(f, canceled, 0, false)
+		} else {
+			finishErr = lease.Finish(f, canceled)
+		}
+		if finishErr == nil && !canceled && f.Renewable401 && a.Renewable {
+			lifecycle.Go(func() {
+				recovery, cancel := context.WithTimeout(context.Background(), authRecoveryTimeout)
+				defer cancel()
+				_ = rt.RecoverUnauthorized(recovery, a)
+			})
+		}
 		// A transport error after dispatch is ambiguous. Never replay a
 		// request once the server accepted it, including first-frame errors.
-		safe := f.Rejected || localFailure && (f.Code == "credential_unavailable" || f.Code == "proxy_unavailable" || f.Code == "authorization_required")
-		if canceled || finishErr != nil || !safe || len(route.Tried) >= 2 {
+		delivery := accountpolicy.Uncertain
+		if f.Rejected {
+			delivery = accountpolicy.Refused
+		} else if localFailure && (f.Code == "credential_unavailable" || f.Code == "proxy_unavailable" || f.Code == "authorization_required") {
+			delivery = accountpolicy.NotSent
+		}
+		if canceled || finishErr != nil || !accountpolicy.CanRotate(delivery, len(route.Tried)+1, 3) {
 			fail(e)
 			return
 		}
@@ -162,13 +181,13 @@ func (h *Handler) raccoonChat(w http.ResponseWriter, r *http.Request, doc map[st
 	}
 	defer func() {
 		cancel()
-		if e := lease.Settle(failure, aborted || (st.status != 200 && r.Context().Err() != nil), st.creditsConsumed, st.creditSource != "unknown"); e != nil {
+		if e := lease.SettleDispatched(failure, aborted || (st.status != 200 && r.Context().Err() != nil), st.creditsConsumed, st.creditSource != "unknown"); e != nil {
 			log.Print("[raccoon] could not commit lease settlement")
 		}
 	}()
 	body = upstream.WrapStreamBody(body, 0, policy.Idle, cancel)
 	defer body.Close()
-	reader, e := rc.NewStream(body, ref.Native)
+	reader, e := newRaccoonBillingStream(body, ref.Native, st)
 	if e != nil {
 		fail(e)
 		return
@@ -195,14 +214,14 @@ func (h *Handler) raccoonChat(w http.ResponseWriter, r *http.Request, doc map[st
 		st.id = id
 	}
 	if err == nil && reader.Failure == nil {
-		if v, ok := stats.CreditUsage(); ok {
-			st.creditsConsumed, st.creditSource = v, "upstream"
-		} else if lease.Account.Free(ref.Native) {
-			st.creditSource = "estimated"
-		} else if rate := rt.Rates[ref.Native]; len(rate) == 3 && st.inputTokens > 0 && stats.hasOutputUsage && st.toks >= 0 && st.cacheRead <= st.inputTokens && (st.trafficCacheKnown || rate[0] == rate[1]) {
-			p := CreditPolicy{InputPer1K: rate[0], CachedInputPer1K: rate[1], OutputPer1K: rate[2]}
-			if v, ok := p.Estimate(st.inputTokens, st.toks, st.cacheRead); ok && validCreditValue(v) {
-				st.creditsConsumed, st.creditSource = v, "estimated"
+		if st.creditSource == "unknown" {
+			if lease.Account.Free(ref.Native) {
+				st.creditSource = "estimated"
+			} else if rate := rt.Rates[ref.Native]; len(rate) == 3 && st.inputTokens > 0 && stats.hasOutputUsage && st.toks >= 0 && st.cacheRead <= st.inputTokens && (st.trafficCacheKnown || rate[0] == rate[1]) {
+				p := CreditPolicy{InputPer1K: rate[0], CachedInputPer1K: rate[1], OutputPer1K: rate[2]}
+				if v, ok := p.Estimate(st.inputTokens, st.toks, st.cacheRead); ok && validCreditValue(v) {
+					st.creditsConsumed, st.creditSource = v, "estimated"
+				}
 			}
 		}
 		if route.Router != nil {
@@ -223,4 +242,19 @@ func (h *Handler) raccoonChat(w http.ResponseWriter, r *http.Request, doc map[st
 			writeOpenAIError(w, st.status, failure.Code, failure.Code)
 		}
 	}
+}
+
+// Observe billing at the frame boundary, before the provider replaces errors
+// with safe messages. Wrapping the raw body would include scanner read-ahead,
+// while observing only the sanitized stream loses first-frame and late costs.
+func newRaccoonBillingStream(body io.Reader, native string, st *chatStat) (*rc.Stream, error) {
+	return rc.NewStreamWithObserver(body, native, func(payload []byte) {
+		var chunk sseStatsChunk
+		if json.Unmarshal(payload, &chunk) != nil {
+			return
+		}
+		if credits, ok := chunk.creditUsage(); ok {
+			st.creditsConsumed, st.creditSource = credits, "upstream"
+		}
+	})
 }

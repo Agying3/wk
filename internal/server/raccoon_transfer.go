@@ -60,8 +60,10 @@ func (h *Handler) raccoonTransfer(w http.ResponseWriter, r *http.Request) {
 		invalid()
 		return
 	}
-	h.accountAdminMu.Lock()
-	defer h.accountAdminMu.Unlock()
+	if action == "export" {
+		h.accountAdminMu.Lock()
+		defer h.accountAdminMu.Unlock()
+	}
 	known, err := h.compatibleRaccoonGroups()
 	if err != nil {
 		raccoonError(w, err)
@@ -118,7 +120,7 @@ func (h *Handler) raccoonTransfer(w http.ResponseWriter, r *http.Request) {
 		raccoonError(w, rc.Fail(409, "raccoon_preview_changed"))
 		return
 	}
-	h.applyRaccoonRows(w, r, rows, count, "")
+	h.applyRaccoonRows(w, r, rows, count, "", known)
 }
 
 func (h *Handler) exportRaccoon(r *http.Request, req raccoonTransferRequest, accounts map[string]*rr.Account, known raccoonGroupSet) (accountTransferBundle, error) {
@@ -135,7 +137,7 @@ func (h *Handler) exportRaccoon(r *http.Request, req raccoonTransferRequest, acc
 	entries := make([]raccoonTransferEntry, 0, len(req.IDs))
 	for _, id := range req.IDs {
 		a := accounts[id]
-		if a == nil || a.ID != id || seen[id] || a.AuthFailed || a.Deleted || a.Version == 0 || a.Ref == "" || len(a.PendingGroups) > 0 || a.Expires <= time.Now().Unix() {
+		if a == nil || a.RenewAttempt != "" || a.RenewError != "" || a.ID != id || seen[id] || a.AuthFailed || a.Deleted || a.Version == 0 || a.Ref == "" || len(a.PendingGroups) > 0 || a.Expires <= time.Now().Unix() {
 			return empty, invalid
 		}
 		seen[id] = true
@@ -150,6 +152,9 @@ func (h *Handler) exportRaccoon(r *http.Request, req raccoonTransferRequest, acc
 			return empty, invalid
 		}
 		item := map[string]any{"access_token": c.AccessToken, "device_id": c.DeviceID, "label": a.Label, "weight": a.Scheduling.WeightFactor(), "reserve_credits": a.Scheduling.ReserveCredits, "disabled_models": a.Scheduling.DisabledModels, "proxy_slot": slots[key]}
+		if c.RefreshToken != "" {
+			item["refresh_token"] = c.RefreshToken
+		}
 		var uid json.RawMessage
 		if a.ExportUID != "" {
 			item["uid"] = a.ExportUID
@@ -179,7 +184,7 @@ func (h *Handler) exportRaccoon(r *http.Request, req raccoonTransferRequest, acc
 	now := time.Now().Unix()
 	for _, id := range req.IDs {
 		old, a := accounts[id], current[id]
-		if a == nil || a.Deleted || a.AuthFailed || len(a.PendingGroups) > 0 || a.Version != old.Version || a.Ref != old.Ref || a.Expires != old.Expires || a.Expires <= now {
+		if a == nil || a.RenewAttempt != "" || a.RenewError != "" || a.Deleted || a.AuthFailed || len(a.PendingGroups) > 0 || a.Version != old.Version || a.Ref != old.Ref || a.Expires != old.Expires || a.Expires <= now {
 			return empty, rc.Fail(409, "raccoon_export_changed")
 		}
 	}

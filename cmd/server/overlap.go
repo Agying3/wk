@@ -48,7 +48,18 @@ func migrateOwnerGroups(g *groups.Store, p *pool.Pool, owner bool) int {
 	if !owner {
 		return 0
 	}
-	return g.MigrateUnregistered(p.UIDs(), func(uid string) string {
+	var eligible []string
+	for _, uid := range p.UIDs() {
+		st, ok := p.Status(uid)
+		if !ok || st.Deleting || len(st.PendingGroups) > 0 {
+			continue
+		}
+		eligible = append(eligible, uid)
+	}
+	if p.SharedError() != nil {
+		return 0
+	}
+	return g.MigrateUnregistered(eligible, func(uid string) string {
 		if a := p.AuthByUID(uid); a != nil {
 			return a.Region()
 		}

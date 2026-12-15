@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -193,12 +194,15 @@ func TestRaccoonQueueNewEligibility(t *testing.T) {
 type pausedRaccoonLoadStore struct {
 	credentialstore.Store
 	loaded, release chan struct{}
+	paused          atomic.Bool
 }
 
 func (s *pausedRaccoonLoadStore) Load(ctx context.Context, ref string) (credentialstore.Record, error) {
 	rec, e := s.Store.Load(ctx, ref)
-	close(s.loaded)
-	<-s.release
+	if s.paused.CompareAndSwap(false, true) {
+		close(s.loaded)
+		<-s.release
+	}
 	return rec, e
 }
 
@@ -212,7 +216,7 @@ func TestRaccoonExportDuringReauthorization(t *testing.T) {
 		t.Fatal(e)
 	}
 	h := newTestHandler(t, Config{APIKey: testAPIKey, Groups: gs, Raccoon: rt, RaccoonEnabled: true})
-	proxy := &pausedRaccoonLoadStore{rt.Secrets, make(chan struct{}), make(chan struct{})}
+	proxy := &pausedRaccoonLoadStore{Store: rt.Secrets, loaded: make(chan struct{}), release: make(chan struct{})}
 	rt.Secrets = proxy
 	const pw = "synthetic-review-only"
 	body, _ := json.Marshal(raccoonTransferRequest{IDs: []string{id}, Password: pw})

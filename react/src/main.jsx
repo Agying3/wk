@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
+import { readImportProgress } from './lib/raccoonImport';
 // React 19 兼容补丁（官方）：antd v5 只声明支持 React 16-18；19 移除了
 // 旧版 render/事件模拟路径后，Modal/Drawer 的关闭动画会偶发卡死——遮罩
 // 残留在 ant-fade-leave-active 状态，拦截整页 pointer 事件（表现为
@@ -129,7 +130,11 @@ function Console() {
 
   const headers = useMemo(() => (apiKey ? { Authorization: `Bearer ${apiKey}` } : {}), [apiKey]);
   const api = useCallback(async (path, options = {}) => {
-    const response = await fetch(path, { ...options, headers: { ...headers, ...(options.headers || {}) } });
+    const { onImportProgress, ...requestOptions } = options;
+    const response = await fetch(path, { ...requestOptions, headers: { ...headers, ...(options.headers || {}) } });
+    if (response.ok && onImportProgress && response.headers.get('content-type')?.startsWith('application/x-ndjson')) {
+      return readImportProgress(response, onImportProgress);
+    }
     const body = await response.json().catch(() => ({}));
     if (!response.ok) {
       // 把后端的结构化错误字段带出来：retryable 决定是否保留当前短信会话，

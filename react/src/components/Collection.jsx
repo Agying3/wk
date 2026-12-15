@@ -4,7 +4,7 @@ import { CloudSyncOutlined } from '@ant-design/icons';
 import { freshness, isActive, pollCollection, progress, resourceLabels, stateLabels } from '../lib/collection';
 
 const { Text } = Typography;
-const raccoonLabels = { ...resourceLabels, usage: '最近积分流水（最多 60 条）', tasks: '每日积分领取状态', credential: '检查凭据（不续期）' };
+const raccoonLabels = { ...resourceLabels, usage: '最近积分流水（最多 60 条）', tasks: '每日积分领取状态', credential: '检查凭据与有效期' };
 const colors = { success: 'green', completed: 'green', failed: 'red', interrupted: 'orange', running: 'blue', backoff: 'orange' };
 export const CollectionTag = ({ status }) => <Tag color={colors[status]}>{stateLabels[status] || status}</Tag>;
 export const JobProgress = ({ job }) => <div className="collection-progress"><Progress percent={progress(job)} status={isActive(job) ? 'active' : job.failed ? 'exception' : 'normal'} /><Space wrap><span>已处理 {job.done} / {job.total}</span><Tag color="blue">执行中 {job.running}</Tag><Tag color="green">成功 {job.success}</Tag><Tag color="red">失败 {job.failed}</Tag><Tag>跳过 {job.skipped}</Tag><Tag>取消 {job.cancelled}</Tag></Space></div>;
@@ -37,18 +37,23 @@ export function CollectionJob({ api, id, onClose, onComplete }) {
 export function CollectionLaunch({ api, uids = [], title = '全部账号', initialResources = ['balance'], onComplete, children, disabled }) {
   const { message } = App.useApp();
   const [open, setOpen] = useState(false), [resources, setResources] = useState(initialResources), [includeDisabled, setIncludeDisabled] = useState(false), [busy, setBusy] = useState(false), [jobID, setJobID] = useState('');
-  const raccoon = uids.length > 0 && uids.every(uid => uid.startsWith('raccoon/'));
+  const [scope, setScope] = useState(null);
+  const targets = scope || uids;
+  const raccoon = targets.length > 0 && targets.every(uid => uid.startsWith('raccoon/'));
+  const changed = !!scope && (scope.length !== uids.length || scope.some((uid, i) => uid !== uids[i]));
   const submit = async () => {
+    if (disabled || changed || !scope) return;
     setBusy(true);
-    try { const result = await api('/admin/collection/jobs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ uids, resources, include_disabled: includeDisabled }) }); setJobID(result.job_id); setOpen(false); window.dispatchEvent(new CustomEvent('collection-started', { detail: result.job_id })); }
+    try { const result = await api('/admin/collection/jobs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ uids: targets, resources, include_disabled: includeDisabled }) }); setJobID(result.job_id); setOpen(false); window.dispatchEvent(new CustomEvent('collection-started', { detail: result.job_id })); }
     catch (e) { message.error(e.message); } finally { setBusy(false); }
   };
-  return <><Button aria-label={typeof children === 'string' ? children : '在线采集'} icon={<CloudSyncOutlined />} disabled={disabled} onClick={() => setOpen(true)}>{children || '在线采集'}</Button>
-    <Modal zIndex={1350} title="在线采集上游数据" open={open} onCancel={() => setOpen(false)} onOk={submit} confirmLoading={busy} okText="开始采集" cancelText="取消" okButtonProps={{ disabled: !resources.length }}>
+  return <><Button aria-label={typeof children === 'string' ? children : '在线采集'} icon={<CloudSyncOutlined />} disabled={disabled} onClick={() => { setScope([...uids]); setOpen(true); }}>{children || '在线采集'}</Button>
+    <Modal zIndex={1350} title="在线采集上游数据" open={open} onCancel={() => setOpen(false)} onOk={submit} confirmLoading={busy} okText="开始采集" cancelText="取消" okButtonProps={{ disabled: disabled || changed || !resources.length }}>
       <p>范围：<strong>{title}</strong>{uids.length > 0 && `（${uids.length} 个账号）`}</p>
+      {changed && <Alert type="warning" message="账号范围已变化，请关闭后重新选择。" />}
       <Checkbox.Group value={resources} onChange={setResources} options={Object.entries(raccoon ? raccoonLabels : resourceLabels).map(([value, label]) => ({ value, label }))} />
       <div style={{ margin: '20px 0' }}><Space><Switch aria-label="包含禁用账号" checked={includeDisabled} onChange={setIncludeDisabled} /><span>包含禁用账号（仅查询，不启用）</span></Space></div>
-      <Alert type="info" showIcon message={raccoon ? "将向商汤查询所选数据。凭据检查会读取模型目录，只查询领取状态，不会领取积分、续期或发送对话。" : "会发送真实上游查询。凭证即将到期时会续期并保存，禁用账号仅检查现有凭证。不会签到、领奖或发送对话。"} />
+      <Alert type="info" showIcon message={raccoon ? "将向商汤查询所选数据。凭据检查会读取模型目录。启用账号在临期或收到 401 时可能自动续期，停用账号仅检查现有凭据。不会领取积分或发送对话。" : "会发送真实上游查询。凭证即将到期时会续期并保存，禁用账号仅检查现有凭证。不会签到、领奖或发送对话。"} />
     </Modal><CollectionJob api={api} id={jobID} onClose={() => setJobID('')} onComplete={onComplete} /></>;
 }
 

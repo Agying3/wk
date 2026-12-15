@@ -4,9 +4,10 @@ import (
 	"context"
 	"maps"
 	"math"
-	"math/rand/v2"
+	"workbuddy2api/internal/accountpolicy"
+
 	"slices"
-	"sort"
+
 	"strings"
 	"time"
 	"workbuddy2api/internal/cacheroute"
@@ -21,10 +22,6 @@ type Lease struct {
 	Predicted  int
 	cfg        cacheroute.Config
 }
-type candidate struct {
-	a      *Account
-	weight float64
-}
 
 func (r *Runtime) pick(available []*Account, now time.Time) *Account {
 	maxBalance := 0.0
@@ -33,7 +30,7 @@ func (r *Runtime) pick(available []*Account, now time.Time) *Account {
 			maxBalance = max(maxBalance, *a.Balance-a.Spent)
 		}
 	}
-	var choices []candidate
+	var choices []accountpolicy.Candidate[*Account]
 	for _, a := range available {
 		balance := maxBalance / 2
 		if a.Balance != nil {
@@ -47,36 +44,11 @@ func (r *Runtime) pick(available []*Account, now time.Time) *Account {
 			capWeight = 5
 		}
 		score := pool.AccountWeight(balance, maxBalance, time.Unix(0, a.LastUsed), now, hourly, capWeight, int64(a.Success), int64(a.Failures))
-		choices = append(choices, candidate{a, score * a.Scheduling.WeightFactor()})
+		choices = append(choices, accountpolicy.Candidate[*Account]{Value: a, ID: a.ID, LastUsed: time.Unix(0, a.LastUsed), Score: score * a.Scheduling.WeightFactor()})
 	}
-	sort.Slice(choices, func(i, j int) bool {
-		if choices[i].weight == choices[j].weight {
-			return choices[i].a.ID < choices[j].a.ID
-		}
-		return choices[i].weight > choices[j].weight
-	})
-	var selected, oldest *Account
-	var total float64
-	for i, c := range choices {
-		if i == 5 && selected != nil {
-			break
-		}
-		if oldest == nil || c.a.LastUsed < oldest.LastUsed {
-			oldest = c.a
-		}
-		if now.Sub(time.Unix(0, c.a.LastUsed)) < 100*time.Millisecond {
-			continue
-		}
-		total += c.weight
-		if rand.Float64()*total < c.weight {
-			selected = c.a
-		}
-	}
-	if selected == nil {
-		return oldest
-	}
-	return selected
+	return accountpolicy.Choose(choices, now, 100*time.Millisecond, nil)
 }
+
 func (r *Runtime) Acquire(ctx context.Context, model, key string, allow map[string]bool) (*Lease, error) {
 	return r.AcquireRoute(ctx, model, key, allow, Route{})
 }
@@ -108,6 +80,14 @@ func (s *state) waiting(id string) int {
 	return n
 }
 
+// Renewal may change only the auth gates. Keep the rest of admission intact.
+func (a Account) eligibleAfterRenewal(model string, now time.Time) bool {
+	a.AuthFailed = false
+	a.RenewAttempt = ""
+	a.Expires = now.Add(time.Minute).Unix()
+	return a.Reason(model) == ""
+}
+
 // Queue admission and lease allocation share the same authority, including
 // during overlap. Poll only the read side while waiting for capacity.
 func (r *Runtime) AcquireRoute(ctx context.Context, model, key string, allow map[string]bool, route Route) (*Lease, error) {
@@ -122,6 +102,23 @@ func (r *Runtime) AcquireRoute(ctx context.Context, model, key string, allow map
 	// A warm wait may borrow a cold slot once its budget expires. A normal
 	// capacity wait retains the existing queue_timeout behavior.
 	warmWait := false
+	// Bound credential exchanges per acquisition, independently of inference
+	// retries. Never exchange the same account twice for one request.
+	const maxRenewals = 3
+	renewalTried := make(map[string]bool, maxRenewals)
+	// Keep the read-only wait predicate in sync with allocation. A pending
+	// rotation can unblock this request even if it belongs to another caller.
+	renewalState := func(a *Account, reason string, now time.Time) (ready, pending bool) {
+		switch reason {
+		case "refreshing":
+			return false, a.RenewUntil > now.Unix() && a.eligibleAfterRenewal(model, now)
+		case "authorization_required":
+			if len(renewalTried) < maxRenewals && !renewalTried[a.ID] && a.needsRenewal(now) && a.eligibleAfterRenewal(model, now) {
+				return len(a.Leases) == 0, len(a.Leases) > 0
+			}
+		}
+		return false, false
+	}
 	until := time.Now().Add(route.Wait)
 	defer func() {
 		if ticket.Token == "" {
@@ -138,12 +135,14 @@ func (r *Runtime) AcquireRoute(ctx context.Context, model, key string, allow map
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		var renew *Account
+		waitingForAuth := false
 		err := r.change(ctx, func(s *state) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			now := time.Now()
-			var candidates, busy []*Account
+			var candidates, busy, recoverable []*Account
 			var states []pool.RoutingState
 			var selected *Account
 			primary := s.Bindings[key].ID
@@ -154,6 +153,11 @@ func (r *Runtime) AcquireRoute(ctx context.Context, model, key string, allow map
 					continue
 				}
 				reason := a.Reason(model)
+				if ready, pending := renewalState(a, reason, now); ready {
+					recoverable = append(recoverable, a)
+				} else if pending {
+					waitingForAuth = true
+				}
 				switch reason {
 				case "model_not_found", "model_disabled":
 					missing = true
@@ -225,6 +229,10 @@ func (r *Runtime) AcquireRoute(ctx context.Context, model, key string, allow map
 					preferred = a
 				}
 			}
+			if len(candidates) == 0 && len(recoverable) > 0 {
+				renew = r.pick(recoverable, now)
+				return nil
+			}
 			if len(candidates) == 0 || preferred != nil {
 				if len(busy) > 0 {
 					if route.Router == nil || cfg.Shadow || route.Wait <= 0 {
@@ -266,6 +274,12 @@ func (r *Runtime) AcquireRoute(ctx context.Context, model, key string, allow map
 					s.Queue = append(s.Queue, ticket)
 					return nil
 				}
+				if waitingForAuth && route.Wait > 0 {
+					if !now.Before(until) {
+						return rc.Fail(503, "queue_timeout")
+					}
+					return nil
+				}
 				if limited {
 					return rc.Fail(429, "upstream_limited")
 				}
@@ -277,14 +291,18 @@ func (r *Runtime) AcquireRoute(ctx context.Context, model, key string, allow map
 				}
 				return rc.Fail(503, "no_healthy_account")
 			}
+			if selected == nil {
+				selected = r.pick(candidates, now)
+			}
+			if len(renewalTried) == 0 && selected.RenewDue(now) {
+				renew = selected
+				return nil
+			}
 			if ticket.Token != "" {
 				if !warmWait && !now.Before(until) {
 					return rc.Fail(503, "queue_timeout")
 				}
 				s.Queue = slices.DeleteFunc(s.Queue, func(w waiter) bool { return w.Token == l.key })
-			}
-			if selected == nil {
-				selected = r.pick(candidates, now)
 			}
 			if ticket.Token != "" && ticket.ID == selected.ID && !cfg.FairQueueDisabled {
 				s.advance(ticket)
@@ -316,10 +334,37 @@ func (r *Runtime) AcquireRoute(ctx context.Context, model, key string, allow map
 		if err != nil {
 			return nil, err
 		}
+		if renew != nil {
+			// Never hold the authority or an inference lease over the exchange.
+			// Even when renewal fails a still-valid access token can remain usable.
+			renewalTried[renew.ID] = true
+			if route.Recheck != nil {
+				allow, err = route.Recheck()
+				if err != nil {
+					return nil, err
+				}
+			}
+			if allow == nil || allow[renew.ID] {
+				if e := r.renewFor(ctx, renew.ID, false, renew.Ref); e != nil && Failure(e).Code == "account_busy" && time.Now().Before(until) {
+					// A lease can win the race between selection and the durable
+					// renewal claim. No token was sent in this case.
+					delete(renewalTried, renew.ID)
+				}
+			}
+			if route.Recheck != nil {
+				allow, err = route.Recheck()
+				if err != nil {
+					return nil, err
+				}
+			}
+			continue
+		}
 		if l.Account.ID != "" {
 			ticket = waiter{}
 			return l, nil
 		}
+		// A live lease may be draining, or another owner may be rotating.
+		// Use the same deadline and read-only permission checks as queue waits.
 		for {
 			select {
 			case <-ctx.Done():
@@ -353,6 +398,29 @@ func (r *Runtime) AcquireRoute(ctx context.Context, model, key string, allow map
 			s, e := r.decode(raw)
 			if e != nil {
 				return nil, e
+			}
+			if waitingForAuth && ticket.Token == "" {
+				// Avoid authority writes during the wait. Wake for any usable account,
+				// not just the first one that happened to be rotating.
+				pending := false
+				ready := false
+				now := time.Now()
+				for _, a := range s.Accounts {
+					if allow != nil && !allow[a.ID] || route.Tried[a.ID] || !a.Enabled || a.Deleted {
+						continue
+					}
+					reason := a.Reason(model)
+					canRenew, wait := renewalState(a, reason, now)
+					if reason == "" || canRenew {
+						ready = true
+						break
+					}
+					pending = pending || wait
+				}
+				if ready || !pending {
+					break
+				}
+				continue
 			}
 			a := s.Accounts[ticket.ID]
 			if a == nil || a.Reason(model) != "" || a.InFlight() < r.MaxInFlight && s.next(a.ID, l.key, cfg, time.Now()) {
@@ -415,6 +483,16 @@ func (l *Lease) Finish(failure *rc.Failure, aborted bool) error {
 
 // Settle records the charge exactly once, in the same commit that frees capacity.
 func (l *Lease) Settle(failure *rc.Failure, aborted bool, points float64, known bool) error {
+	return l.settle(failure, aborted, points, known, failure == nil && !aborted)
+}
+
+// SettleDispatched records costs even when an accepted request loses its
+// response. Explicit rejections and local failures still use Finish.
+func (l *Lease) SettleDispatched(failure *rc.Failure, aborted bool, points float64, known bool) error {
+	return l.settle(failure, aborted, points, known, true)
+}
+
+func (l *Lease) settle(failure *rc.Failure, aborted bool, points float64, known, charge bool) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	return l.r.change(ctx, func(s *state) error {
@@ -430,19 +508,24 @@ func (l *Lease) Settle(failure *rc.Failure, aborted bool, points float64, known 
 		}
 		delete(s.Active, l.key)
 		delete(a.Leases, l.key)
-		if aborted || l.Account.Ref != a.Ref {
+		if l.Account.Ref != a.Ref {
 			return nil
 		}
-		if failure == nil {
-			a.Success++
-			a.LastSuccess = time.Now().Unix()
-			a.Backoff = 0
+		if charge {
 			a.ChargeRevision++
 			if known && points >= 0 && !math.IsInf(a.Spent+points, 0) {
 				a.Spent += points
 			} else if !l.Account.Free(l.model) {
 				a.UnknownCharges++
 			}
+		}
+		if aborted {
+			return nil
+		}
+		if failure == nil {
+			a.Success++
+			a.LastSuccess = time.Now().Unix()
+			a.Backoff = 0
 			a.Consecutive = 0
 			a.LastError = ""
 			return nil
@@ -457,7 +540,7 @@ func (l *Lease) Settle(failure *rc.Failure, aborted bool, points float64, known 
 			// provider success rates. The next request can try the store again.
 			return nil
 		case "authorization_required":
-			a.rejectAuthorization()
+			a.rejectAuthorization(failure)
 		case "insufficient_balance":
 			a.Exhausted = true
 			a.ChargeRevision++
@@ -471,17 +554,8 @@ func (l *Lease) Settle(failure *rc.Failure, aborted bool, points float64, known 
 			if threshold <= 0 {
 				threshold = 3
 			}
-			if base <= 0 {
-				base = 30 * time.Minute
-			}
-			if ceiling <= 0 {
-				ceiling = 6 * time.Hour
-			}
 			if a.Consecutive >= threshold {
-				d := min(base, ceiling)
-				for i := 0; i < a.Backoff && d < ceiling; i++ {
-					d += min(d, ceiling-d)
-				}
+				d := accountpolicy.BreakerDelay(base, ceiling, a.Backoff)
 				a.Cooling = now + max(1, int64(d/time.Second))
 				a.Backoff++
 				a.Consecutive = 0

@@ -18,7 +18,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"sort"
@@ -26,6 +25,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"workbuddy2api/internal/accountpolicy"
 
 	"workbuddy2api/internal/auth"
 )
@@ -60,19 +60,27 @@ type ModelCooldownStatus struct {
 
 // Status 单个账号对外暴露的状态（脱敏）。
 type Status struct {
-	UID                 string  `json:"uid"`
-	Nickname            string  `json:"nickname,omitempty"`
-	Region              string  `json:"region"`
-	Credits             int64   `json:"credits"`
-	EstimatedSpent      float64 `json:"estimated_spent"`
-	EffectiveCredits    float64 `json:"effective_credits"`
-	CapacitySize        int64   `json:"capacity_size,omitempty"`
-	CapacityRemain      int64   `json:"capacity_remain,omitempty"`
-	CapacityUsed        int64   `json:"capacity_used,omitempty"`
-	CycleCapacitySize   int64   `json:"cycle_capacity_size,omitempty"`
-	CycleCapacityRemain int64   `json:"cycle_capacity_remain,omitempty"`
-	CycleCapacityUsed   int64   `json:"cycle_capacity_used,omitempty"`
-	CreditUpdatedAt     int64   `json:"credit_updated_at,omitempty"`
+	Scheduling          accountpolicy.Scheduling `json:"-"`
+	Label               string                   `json:"-"`
+	PolicyRevision      string                   `json:"-"`
+	DisableCause        string                   `json:"-"`
+	UnknownCharges      int                      `json:"unknown_charges,omitempty"`
+	HasRefresh          bool                     `json:"-"`
+	PendingGroups       []string                 `json:"-"`
+	Deleting            bool                     `json:"deletion_pending,omitempty"`
+	UID                 string                   `json:"uid"`
+	Nickname            string                   `json:"nickname,omitempty"`
+	Region              string                   `json:"region"`
+	Credits             int64                    `json:"credits"`
+	EstimatedSpent      float64                  `json:"estimated_spent"`
+	EffectiveCredits    float64                  `json:"effective_credits"`
+	CapacitySize        int64                    `json:"capacity_size,omitempty"`
+	CapacityRemain      int64                    `json:"capacity_remain,omitempty"`
+	CapacityUsed        int64                    `json:"capacity_used,omitempty"`
+	CycleCapacitySize   int64                    `json:"cycle_capacity_size,omitempty"`
+	CycleCapacityRemain int64                    `json:"cycle_capacity_remain,omitempty"`
+	CycleCapacityUsed   int64                    `json:"cycle_capacity_used,omitempty"`
+	CreditUpdatedAt     int64                    `json:"credit_updated_at,omitempty"`
 	// TokenExpiresAt 是 access token 到期时间（Unix 秒，0 = 未知）。只读观测字段，
 	// 供控制台提示凭证即将失效；不参与选号。
 	TokenExpiresAt  int64                          `json:"token_expires_at,omitempty"`
@@ -109,25 +117,33 @@ type CreditDetail struct {
 }
 
 type entry struct {
-	a                   *auth.Auth
-	credits             int64
-	capacitySize        int64
-	capacityRemain      int64
-	capacityUsed        int64
-	cycleCapacitySize   int64
-	cycleCapacityRemain int64
-	cycleCapacityUsed   int64
-	creditUpdatedAt     time.Time
-	successCount        int64     // 累计成功
-	errTotal            int64     // 累计错误（供成功率权重 successRate = successCount/(successCount+errTotal)，不清零）
-	lastErr             time.Time // 最近一次错误时间
-	lastSuccess         time.Time // 最近一次成功时间
-	coolKind            CoolKind
-	until               time.Time // 冷却截止（即时冷却：CoolSoft / CoolRateLimit / CoolHard）
-	disabled            bool
-	reason              string
-	modelCooldowns      map[string]modelCooldown
-	lastUsed            time.Time // 最近被选中时刻（防并发撞号）
+	policy               accountpolicy.Scheduling
+	label                string
+	unknownCharges       int
+	chargeRevision       uint64
+	credentialGeneration uint64
+	disableCause         string
+	pendingGroups        []string
+	deleting             bool
+	a                    *auth.Auth
+	credits              int64
+	capacitySize         int64
+	capacityRemain       int64
+	capacityUsed         int64
+	cycleCapacitySize    int64
+	cycleCapacityRemain  int64
+	cycleCapacityUsed    int64
+	creditUpdatedAt      time.Time
+	successCount         int64     // 累计成功
+	errTotal             int64     // 累计错误（供成功率权重 successRate = successCount/(successCount+errTotal)，不清零）
+	lastErr              time.Time // 最近一次错误时间
+	lastSuccess          time.Time // 最近一次成功时间
+	coolKind             CoolKind
+	until                time.Time // 冷却截止（即时冷却：CoolSoft / CoolRateLimit / CoolHard）
+	disabled             bool
+	reason               string
+	modelCooldowns       map[string]modelCooldown
+	lastUsed             time.Time // 最近被选中时刻（防并发撞号）
 
 	// breakerUntil / fails / retryCount 为熔断器运行态（不持久化）。
 	// fails 是唯一的"连续失败"计数器：任何错误喂入，达到 breakerThreshold 触发熔断（指数退避），
@@ -182,7 +198,7 @@ func normalizeModel(model string) string {
 
 // healthy 报告账号当前是否可选（未禁用、未处于任一冷却/熔断期）。
 func (e *entry) healthy(now time.Time) bool {
-	if e.disabled {
+	if e.disabled || e.policyBlock("") != "" {
 		return false
 	}
 	if now.Before(e.authUntil) || e.authRecovering {
@@ -210,7 +226,7 @@ func (e *entry) modelCooldownActive(model string, now time.Time) bool {
 // healthyForModel 报告账号对指定模型是否可选。账号级状态和模型级状态
 // 必须同时通过；其他模型的限流不会影响本次请求。
 func (e *entry) healthyForModel(model string, now time.Time) bool {
-	return e.healthy(now) && !e.modelCooldownActive(model, now)
+	return e.healthy(now) && !e.modelCooldownActive(model, now) && e.policyBlock(model) == ""
 }
 
 // expiry 返回账号当前仍在生效的最近冷却/熔断截止时间（两个截止取较早者）；不在冷却期返回零值。
@@ -256,20 +272,28 @@ func (e *entry) fallbackKind(now time.Time) string {
 
 // stateAccount 单个账号的持久化状态（JSON tag 全小写下划线，向后兼容：缺字段零值）。
 type stateAccount struct {
-	Credits             int64                    `json:"credits"`
-	CapacitySize        int64                    `json:"capacity_size,omitempty"`
-	CapacityRemain      int64                    `json:"capacity_remain,omitempty"`
-	CapacityUsed        int64                    `json:"capacity_used,omitempty"`
-	CycleCapacitySize   int64                    `json:"cycle_capacity_size,omitempty"`
-	CycleCapacityRemain int64                    `json:"cycle_capacity_remain,omitempty"`
-	CycleCapacityUsed   int64                    `json:"cycle_capacity_used,omitempty"`
-	CreditUpdatedAt     time.Time                `json:"credit_updated_at,omitempty"`
-	Disabled            bool                     `json:"disabled"`
-	Reason              string                   `json:"reason,omitempty"`
-	Until               time.Time                `json:"until,omitempty"`
-	CoolKind            CoolKind                 `json:"cool_kind"`
-	ModelCooldowns      map[string]modelCooldown `json:"model_cooldowns,omitempty"`
-	SuccessCount        int64                    `json:"success_count,omitempty"`
+	Scheduling          *accountpolicy.Scheduling `json:"scheduling,omitempty"`
+	Label               string                    `json:"label,omitempty"`
+	UnknownCharges      int                       `json:"unknown_charges,omitempty"`
+	ReservedSpent       float64                   `json:"reserved_spent,omitempty"`
+	ChargeRevision      uint64                    `json:"charge_revision,omitempty"`
+	DisableCause        string                    `json:"disable_cause,omitempty"`
+	PendingGroups       []string                  `json:"pending_groups,omitempty"`
+	Deleting            bool                      `json:"deletion_pending,omitempty"`
+	Credits             int64                     `json:"credits"`
+	CapacitySize        int64                     `json:"capacity_size,omitempty"`
+	CapacityRemain      int64                     `json:"capacity_remain,omitempty"`
+	CapacityUsed        int64                     `json:"capacity_used,omitempty"`
+	CycleCapacitySize   int64                     `json:"cycle_capacity_size,omitempty"`
+	CycleCapacityRemain int64                     `json:"cycle_capacity_remain,omitempty"`
+	CycleCapacityUsed   int64                     `json:"cycle_capacity_used,omitempty"`
+	CreditUpdatedAt     time.Time                 `json:"credit_updated_at,omitempty"`
+	Disabled            bool                      `json:"disabled"`
+	Reason              string                    `json:"reason,omitempty"`
+	Until               time.Time                 `json:"until,omitempty"`
+	CoolKind            CoolKind                  `json:"cool_kind"`
+	ModelCooldowns      map[string]modelCooldown  `json:"model_cooldowns,omitempty"`
+	SuccessCount        int64                     `json:"success_count,omitempty"`
 	// err_total 累计错误计数。旧版 err_count（连续错误）仍可读：加载时映射到 err_total，
 	// 仅作一次性迁移，不再回写 err_count。
 	ErrTotal    int64     `json:"err_total,omitempty"`
@@ -665,7 +689,7 @@ func (p *Pool) Acquire(uid string) bool {
 	defer p.mu.RUnlock()
 	e, ok := p.byUID[uid]
 	limit := p.maxInFlight
-	if !ok {
+	if !ok || e.deleting || len(e.pendingGroups) > 0 {
 		return false
 	}
 	if len(p.waiters[uid]) > 0 {
@@ -807,7 +831,7 @@ func (p *Pool) FlushWithError() error {
 func (p *Pool) Add(a *auth.Auth) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.upsertLocked(a)
+	p.upsertLocked(a, false)
 	p.markDirtyUpLocked(a.UID)
 }
 
@@ -823,6 +847,10 @@ func (p *Pool) AddDisabled(a *auth.Auth, reason string) bool {
 // commit outcome is uncertain: callers must retain the quarantined credential.
 // added=false with an error means no insertion was attempted.
 func (p *Pool) AddDisabledChecked(a *auth.Auth, reason string) (added bool, err error) {
+	return p.AddPending(a, reason, nil)
+}
+
+func (p *Pool) AddPending(a *auth.Auth, reason string, groups []string) (added bool, err error) {
 	func() {
 		p.mu.Lock()
 		defer p.mu.Unlock()
@@ -832,10 +860,14 @@ func (p *Pool) AddDisabledChecked(a *auth.Auth, reason string) (added bool, err 
 		if _, exists := p.byUID[a.UID]; exists {
 			return
 		}
-		p.byUID[a.UID] = &entry{a: a, disabled: true, reason: reason}
+		a.BindPersistence()
+		p.byUID[a.UID] = &entry{a: a, disabled: true, reason: reason, pendingGroups: append([]string(nil), groups...)}
 		p.noteChangeLocked(a.UID)
 		added = true
 	}()
+	if added && len(groups) > 0 && !p.SharedEnabled() {
+		return true, p.FlushWithError()
+	}
 	return added, p.SharedError()
 }
 
@@ -847,12 +879,12 @@ func (p *Pool) SyncToDir(auths []*auth.Auth) {
 	seen := make(map[string]bool, len(auths))
 	for _, a := range auths {
 		seen[a.UID] = true
-		p.upsertLocked(a)
+		p.upsertLocked(a, true)
 		p.markDirtyUpLocked(a.UID) // DB 模式：启动全量对齐（新账号入库；已存在行重写无害）
 	}
 	changed := false
 	for uid := range p.byUID {
-		if !seen[uid] {
+		if !seen[uid] && !p.byUID[uid].deleting {
 			delete(p.byUID, uid)
 			p.forgetRouteLocked(uid)
 			p.markDirtyDeleteLocked(uid)
@@ -878,8 +910,12 @@ func (p *Pool) SyncToDir(auths []*auth.Auth) {
 
 // upsertLocked 更新或插入单个账号；已存在则只换凭证、保留 credits/cooling 状态。
 // 调用方必须已持有 p.mu；Add 与 SyncToDir 共用此 upsert 逻辑。
-func (p *Pool) upsertLocked(a *auth.Auth) {
+func (p *Pool) upsertLocked(a *auth.Auth, rescan bool) {
+	a.BindPersistence()
 	if e, ok := p.byUID[a.UID]; ok {
+		if rescan && e.a != a && e.a.SamePersistence(a) {
+			return // Directory rescans must preserve in-flight dispatch identity.
+		}
 		if e.a != a {
 			e.authRecovering = false
 			e.authRecoveryID++
@@ -1023,56 +1059,11 @@ func (p *Pool) pickForModelLocked(model string, tried map[string]bool) *auth.Aut
 	// 权重只算一次：顶 5 截断要排序，若在 sort 比较器里现算 weightOf 会翻成 O(n log n) 次
 	// 冗余浮点计算（46 账号约 500 次）。先做 O(n) 预计算，再按 (权重, uid) 排序；
 	// 后面的加权抽签复用这份权重，不再按候选子集重算。
-	ws := make([]weighted, len(cands))
+	ws := make([]accountpolicy.Candidate[*entry], len(cands))
 	for i, e := range cands {
-		ws[i] = weighted{e: e, w: p.weightOf(e, maxCredits, now)}
+		ws[i] = accountpolicy.Candidate[*entry]{Value: e, ID: e.a.UID, LastUsed: e.lastUsed, Score: p.weightOf(e, maxCredits, now)}
 	}
-	sort.Slice(ws, func(i, j int) bool {
-		if ws[i].w != ws[j].w {
-			return ws[i].w > ws[j].w
-		}
-		return ws[i].e.a.UID < ws[j].e.a.UID
-	})
-	allCands := make([]*entry, 0, len(ws))
-	cands = cands[:0]
-	for _, c := range ws {
-		allCands = append(allCands, c.e)
-		cands = append(cands, c.e)
-	}
-	if len(cands) > 5 {
-		cands = cands[:5]
-	}
-
-	eligible := make([]weighted, 0, len(cands))
-	for _, c := range ws[:len(cands)] {
-		if now.Sub(c.e.lastUsed) >= minPickGap {
-			eligible = append(eligible, c)
-		}
-	}
-	var e *entry
-	if len(eligible) == 0 {
-		// Top5 全部刚被用过时，先从完整健康候选集扩散，避免在高并发
-		// 下反复命中 Top5 中同一个 LRU 账号。
-		expanded := make([]weighted, 0, len(ws))
-		for _, c := range ws {
-			if now.Sub(c.e.lastUsed) >= minPickGap {
-				expanded = append(expanded, c)
-			}
-		}
-		if len(expanded) > 0 {
-			e = p.pickWeightedPrepared(expanded)
-		} else {
-			// 所有健康账号都在窗口内：从完整候选集选择全局 LRU。
-			e = allCands[0]
-			for _, c := range allCands[1:] {
-				if c.lastUsed.Before(e.lastUsed) {
-					e = c
-				}
-			}
-		}
-	} else {
-		e = p.pickWeightedPrepared(eligible)
-	}
+	e := accountpolicy.Choose(ws, now, minPickGap, p.randInt64N)
 	p.markUsedLocked(e)
 	return e.a
 }
@@ -1101,7 +1092,7 @@ func (p *Pool) pickEarliestExpiryLocked(model string, tried map[string]bool, now
 		if tried != nil && tried[uid] {
 			continue
 		}
-		if e.disabled {
+		if e.disabled || e.policyBlock(model) != "" {
 			continue // 禁用的账号永不参与兜底
 		}
 		if now.Before(e.authUntil) || e.authRecovering {
@@ -1154,75 +1145,13 @@ func (p *Pool) inFlightFull(e *entry) bool {
 // 生产默认 100ms；纯加权分布测试可临时置 0 关闭防撞号。
 var minPickGap = 100 * time.Millisecond
 
-// weighted 是选号路径上的「账号 + 已算好的三因子权重」。
-// 权重必须按「当前健康候选集的 maxCredits」算一次后带着走：抽签若按短名单
-// 重新归一化，低积分号进 Top5 后会被抬成 1.0，和排序口径不一致。
-type weighted struct {
-	e *entry
-	w float64
-}
-
-// pickWeighted 三因子加权随机（claude-api selectWeightedRandom 参考口径）：
-//
-//		weight = credits 比例 × 10 + idleWeight + successRate × 3
-//
-//	  - credits 比例 = 该号 credits / 候选集内最大 credits（避免量纲爆炸）
-//	  - idleWeight = min(距 lastUsed 小时数 × idleWeightPerHour, idleWeightMax)；从未使用给满分
-//	  - successRate = successCount/(successCount+errTotal)；无请求记录给 1.5（中性偏信任）
-//
-// credits 全 0 时仍按 idle+successRate 加权（不退化均匀随机）。
-// 权重为浮点，用 int64 定点（×1e6）抽签可保持确定性随机源注入（randInt64N 语义不变）。
-// 随机源优先用 p.randInt64N（仅供测试注入确定性），nil 时回退 math/rand/v2 全局源。
-func (p *Pool) pickWeighted(cands []*entry) *entry {
-	now := time.Now()
-	var maxCredits int64
-	for _, e := range cands {
-		if e.credits > maxCredits {
-			maxCredits = e.credits
-		}
-	}
-	prepared := make([]weighted, len(cands))
-	for i, e := range cands {
-		prepared[i] = weighted{e: e, w: p.weightOf(e, maxCredits, now)}
-	}
-	return p.pickWeightedPrepared(prepared)
-}
-
-// pickWeightedPrepared 用已经算好的权重做定点抽签，避免 Top5 截断后再扫一遍候选集。
-func (p *Pool) pickWeightedPrepared(cands []weighted) *entry {
-	const scale = 1_000_000 // 定点放大：int64 累加权重大整数抽签
-	weights := make([]int64, len(cands))
-	var total int64
-	for i, c := range cands {
-		weights[i] = int64(c.w * scale)
-		total += weights[i]
-	}
-
-	rnd := rand.Int64N
-	if p.randInt64N != nil {
-		rnd = p.randInt64N
-	}
-	if total <= 0 {
-		return cands[int(rnd(int64(len(cands))))].e
-	}
-	r := rnd(total)
-	var acc int64
-	for i, c := range cands {
-		acc += weights[i]
-		if r < acc {
-			return c.e
-		}
-	}
-	return cands[len(cands)-1].e
-}
-
 // weightOf 计算单个账号的三因子权重。
 //
 // credits 因子用的是**有效余额** = 上次对账快照 - 影子扣减（spent）：
 // 消耗领先的号有效余额下降、权重随之下降，负反馈让组内余额收敛到
 // 同一水平（而不是快照最高的号被打到干枯才轮换）。
 func (p *Pool) weightOf(e *entry, maxCredits int64, now time.Time) float64 {
-	return AccountWeight(float64(e.credits)-e.spent, float64(maxCredits), e.lastUsed, now, p.idleWeightPerHour, p.idleWeightMax, e.successCount, e.errTotal)
+	return e.policy.WeightFactor() * AccountWeight(float64(e.credits)-e.spent, float64(maxCredits), e.lastUsed, now, p.idleWeightPerHour, p.idleWeightMax, e.successCount, e.errTotal)
 }
 
 // AccountWeight is the shared WorkBuddy/Raccoon scheduling score. Each pool
@@ -1287,6 +1216,9 @@ func (p *Pool) SetCredits(uid string, credits int64) {
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
 		e.credits = credits
+		e.chargeRevision++
+		e.unknownCharges = 0
+		e.creditUpdatedAt = time.Now()
 		e.spent = 0
 		p.noteChangeLocked(uid)
 	}
@@ -1296,16 +1228,10 @@ func (p *Pool) SetCredits(uid string, credits int64) {
 // 用费率估算）累计。weightOf 用有效余额（credits - spent）参与比例，
 // 消耗领先的号权重自动下降 → 组内余额收敛到同一水平。
 //
-// 负值忽略（上游费用字段异常时不动账本）。脏标记不置位：spent 不持久化，
-// 没必要为此触发 state.json 落盘。
+// 保留积分生效时同时持久化影子扣减，避免重启后误放行。
 func (p *Pool) SpendCredits(uid string, amount float64) {
-	if amount <= 0 {
-		return
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if e, ok := p.byUID[uid]; ok {
-		e.spent += amount
+	if amount > 0 {
+		p.RecordCharge(uid, amount, true)
 	}
 }
 
@@ -1327,9 +1253,18 @@ func (p *Pool) EffectiveCredits(uid string) (int64, bool) {
 // SetCreditDetail updates the latest upstream billing counters and applies the
 // cycle-aware remaining balance to the existing routing/cooldown state.
 func (p *Pool) SetCreditDetail(uid string, detail CreditDetail) {
+	p.applyCreditDetail(uid, detail, nil)
+}
+
+func (p *Pool) applyCreditDetail(uid string, detail CreditDetail, guard *BalanceRead) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
+		if guard != nil && (guard.account != e.a || guard.revision != e.chargeRevision || guard.spent != e.spent || !guard.updated.Equal(e.creditUpdatedAt) || e.inFlight.Load() > 0 || e.deleting) {
+			return false
+		}
+		e.chargeRevision++
+		e.unknownCharges = 0
 		e.capacitySize = detail.CapacitySize
 		e.capacityRemain = detail.CapacityRemain
 		e.capacityUsed = detail.CapacityUsed
@@ -1340,7 +1275,9 @@ func (p *Pool) SetCreditDetail(uid string, detail CreditDetail) {
 		e.spent = 0 // 对账清零影子账
 		p.updateCreditsLocked(e, detail.Remaining)
 		p.noteChangeLocked(uid)
+		return true
 	}
+	return false
 }
 
 // Cooldown 冷却账号至 now+d（账号级即时冷却）。模型相关的限流请使用 CooldownModel。
@@ -1361,6 +1298,13 @@ func (p *Pool) CooldownUntil(uid string, kind CoolKind, until time.Time, reason 
 		}
 		e.until = until
 		e.coolKind = kind
+		if kind == CoolHard {
+			e.chargeRevision++
+		}
+		// Preserve the disable cause independently of the legacy last event text.
+		if e.disabled && e.disableCause == "" {
+			e.disableCause = e.reason
+		}
 		e.reason = reason
 		if kind != CoolRateLimit {
 			p.recordBreakerFailureLocked(e) // 普通冷却入口也是熔断器的失败信号
@@ -1423,14 +1367,7 @@ func (p *Pool) recordBreakerFailureLocked(e *entry) {
 	if e.fails < p.breakerThreshold {
 		return
 	}
-	d := p.breakerCooldown
-	for i := 0; i < e.retryCount; i++ {
-		d *= 2
-		if d >= p.breakerCooldownMax {
-			d = p.breakerCooldownMax
-			break
-		}
-	}
+	d := accountpolicy.BreakerDelay(p.breakerCooldown, p.breakerCooldownMax, e.retryCount)
 	// 触发熔断：重置失败计数供下一轮重新累计；retryCount 递增放大退避指数。
 	e.fails = 0
 	e.retryCount++
@@ -1455,7 +1392,11 @@ func (p *Pool) Disable(uid, reason string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
+		if e.deleting || e.disabled && (e.disableCause == "manual disabled" || e.reason == "manual disabled") && reason != "manual disabled" {
+			return
+		}
 		e.disabled = true
+		e.disableCause = reason
 		e.reason = reason
 		p.noteChangeLocked(uid)
 	}
@@ -1470,7 +1411,11 @@ func (p *Pool) Enable(uid string) bool {
 	if !ok {
 		return false
 	}
+	if e.deleting || len(e.pendingGroups) != 0 {
+		return false
+	}
 	e.disabled = false
+	e.disableCause = ""
 	e.authUntil = time.Time{}
 	e.authRecoveryID++
 	e.authRecovering = false
@@ -1810,9 +1755,11 @@ func (p *Pool) List() []Status {
 
 func (p *Pool) statusOf(uid string, e *entry) Status {
 	now := time.Now()
+	credential := e.a.Snapshot()
 	st := Status{
+		DisableCause: e.disableCause, Scheduling: e.policy.Clone(), Label: e.label, PolicyRevision: e.policyRevision(uid), UnknownCharges: e.unknownCharges, HasRefresh: credential.RefreshToken != "", PendingGroups: append([]string(nil), e.pendingGroups...), Deleting: e.deleting,
 		UID:                 uid,
-		Nickname:            e.a.Nickname,
+		Nickname:            credential.Nickname,
 		Region:              e.a.Region(),
 		Credits:             e.credits,
 		EstimatedSpent:      e.spent,
@@ -1823,7 +1770,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		CycleCapacitySize:   e.cycleCapacitySize,
 		CycleCapacityRemain: e.cycleCapacityRemain,
 		CycleCapacityUsed:   e.cycleCapacityUsed,
-		TokenExpiresAt:      e.a.Snapshot().ExpiresAt,
+		TokenExpiresAt:      credential.ExpiresAt,
 		Cooling:             now.Before(e.until) || now.Before(e.breakerUntil) || now.Before(e.authUntil) || e.authRecovering,
 		AuthUntil:           e.authUntil,
 		Reason:              e.reason,
@@ -1908,8 +1855,9 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 			errTotal = int64(s.ErrCount)
 		}
 		p.byUID[uid] = &entry{
-			a:                   &auth.Auth{UID: uid}, // placeholder，Add 时会换成完整凭证
-			credits:             s.Credits,
+			a:            &auth.Auth{UID: uid}, // placeholder，Add 时会换成完整凭证
+			credits:      s.Credits,
+			disableCause: s.DisableCause, policy: loadPolicy(s.Scheduling), label: s.Label, unknownCharges: s.UnknownCharges, chargeRevision: s.ChargeRevision, spent: s.ReservedSpent, pendingGroups: s.PendingGroups, deleting: s.Deleting,
 			capacitySize:        s.CapacitySize,
 			capacityRemain:      s.CapacityRemain,
 			capacityUsed:        s.CapacityUsed,
@@ -2069,27 +2017,7 @@ func (p *Pool) notePersistFail(err error, dbMode bool) {
 func (p *Pool) stateOverviewLocked() stateFile {
 	sf := stateFile{Accounts: map[string]stateAccount{}}
 	for uid, e := range p.byUID {
-		sf.Accounts[uid] = stateAccount{
-			Credits:             e.credits,
-			CapacitySize:        e.capacitySize,
-			CapacityRemain:      e.capacityRemain,
-			CapacityUsed:        e.capacityUsed,
-			CycleCapacitySize:   e.cycleCapacitySize,
-			CycleCapacityRemain: e.cycleCapacityRemain,
-			CycleCapacityUsed:   e.cycleCapacityUsed,
-			CreditUpdatedAt:     e.creditUpdatedAt,
-			Disabled:            e.disabled,
-			Reason:              e.reason,
-			Until:               e.until,
-			CoolKind:            e.coolKind,
-			ModelCooldowns:      saveModelCooldowns(e.modelCooldowns),
-			SuccessCount:        e.successCount,
-			ErrTotal:            e.errTotal,
-			LastSuccess:         e.lastSuccess,
-			LastErr:             e.lastErr,
-			RiskStrikes:         e.riskStrikes,
-			AuthUntil:           e.authUntil,
-		}
+		sf.Accounts[uid] = p.stateAccountOfLocked(e)
 	}
 	return sf
 }

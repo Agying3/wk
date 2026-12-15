@@ -414,12 +414,16 @@ func (s *Scheduler) refreshAccountCredits(uid string, a *auth.Auth) error {
 	if cfg.CollectionRequired {
 		return fmt.Errorf("采集持久化存储不可用")
 	}
+	read, ok := cfg.Pool.BeginBalance(a)
+	if !ok {
+		return fmt.Errorf("账号正在结算，请稍后重试")
+	}
 	resource, err := cfg.Upstream.UserResourceDetails(a)
 	if err != nil {
 		log.Printf("user-resource %s: %v", uid, err)
 		return err
 	}
-	cfg.Pool.SetCreditDetail(uid, pool.CreditDetail{
+	if !cfg.Pool.CommitBalance(read, pool.CreditDetail{
 		Remaining:           resource.Remaining,
 		CapacitySize:        resource.CapacitySize,
 		CapacityRemain:      resource.CapacityRemain,
@@ -427,7 +431,9 @@ func (s *Scheduler) refreshAccountCredits(uid string, a *auth.Auth) error {
 		CycleCapacitySize:   resource.CycleCapacitySize,
 		CycleCapacityRemain: resource.CycleCapacityRemain,
 		CycleCapacityUsed:   resource.CycleCapacityUsed,
-	})
+	}) {
+		return fmt.Errorf("余额采集期间账号状态已变化")
+	}
 	return nil
 }
 
@@ -442,6 +448,9 @@ type AccountResult struct {
 // 语义与 RunCheckinNow 的单账号分支完全一致：DailyCheckin 的业务错误
 // （如"今日已签到"）不算失败，只要随后的余额查询成功即视为成功。
 func (s *Scheduler) CheckinAccount(uid string) AccountResult {
+	if s.snapshot().Pool.IsDisabled(uid) {
+		return AccountResult{UID: uid, Detail: "停用账号不能签到"}
+	}
 	a := s.snapshot().Pool.AuthByUID(uid)
 	if a == nil {
 		return AccountResult{UID: uid, Detail: "账号不存在"}
@@ -466,6 +475,9 @@ func (s *Scheduler) CheckinAccount(uid string) AccountResult {
 // KeepaliveAccount 对单个账号刷新 token，供控制台"单账号保活"使用。
 // 与 RunKeepaliveNow 的单账号分支一致：session 死亡时自动禁用该账号。
 func (s *Scheduler) KeepaliveAccount(uid string) AccountResult {
+	if s.snapshot().Pool.IsDisabled(uid) {
+		return AccountResult{UID: uid, Detail: "停用账号不能保活"}
+	}
 	a := s.snapshot().Pool.AuthByUID(uid)
 	if a == nil {
 		return AccountResult{UID: uid, Detail: "账号不存在"}
@@ -473,11 +485,12 @@ func (s *Scheduler) KeepaliveAccount(uid string) AccountResult {
 	if a.Snapshot().RefreshToken == "" {
 		return AccountResult{UID: uid, Detail: "账号缺少 refresh token"}
 	}
+	before := a.Snapshot()
 	if err := s.snapshot().Upstream.RefreshToken(a); err != nil {
 		log.Printf("keepalive %s: %v", uid, err)
 		var ue *upstream.Error
 		if errors.As(err, &ue) && (ue.Kind == upstream.ErrSessionDead || ue.Kind == upstream.ErrAccountDisabled) {
-			s.snapshot().Pool.Disable(uid, "refresh rejected: "+ue.Kind.String())
+			s.snapshot().Pool.DisableIfCurrent(a, before, "refresh rejected: "+ue.Kind.String())
 		}
 		return AccountResult{UID: uid, Detail: err.Error()}
 	}
@@ -506,11 +519,12 @@ func (s *Scheduler) RunKeepaliveNow() {
 		if a == nil || a.Snapshot().RefreshToken == "" {
 			continue
 		}
+		before := a.Snapshot()
 		if err := cfg.Upstream.RefreshToken(a); err != nil {
 			log.Printf("keepalive %s: %v", st.UID, err)
 			var ue *upstream.Error
 			if errors.As(err, &ue) && (ue.Kind == upstream.ErrSessionDead || ue.Kind == upstream.ErrAccountDisabled) {
-				cfg.Pool.Disable(st.UID, "refresh rejected: "+ue.Kind.String())
+				cfg.Pool.DisableIfCurrent(a, before, "refresh rejected: "+ue.Kind.String())
 			}
 			continue
 		}

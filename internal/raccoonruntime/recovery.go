@@ -14,7 +14,7 @@ const DefaultRecoveryInterval = 30 * time.Minute
 // Only an upstream-initiated disable is eligible for an automatic check.
 func (r *Runtime) nextRecovery(a *Account) int64 {
 	if r.RecoveryInterval < 0 || a.Enabled || a.DisabledReason != "account_restricted" ||
-		a.Deleted || a.AuthFailed || a.Version == 0 || len(a.PendingGroups) != 0 {
+		a.Deleted || a.RenewAttempt != "" || a.AuthFailed || a.Version == 0 || len(a.PendingGroups) != 0 {
 		return 0
 	}
 	d := r.RecoveryInterval
@@ -33,6 +33,7 @@ func (a *Account) enable() {
 	a.Enabled = true
 	a.DisabledAt, a.DisabledReason, a.RestrictionCode = 0, "", ""
 	a.RecoveryCheckedAt, a.RecoveryError = 0, ""
+	a.RecoveryModel, a.RecoveryStatus = "", 0
 	a.Cooling, a.Consecutive, a.Backoff = 0, 0, 0
 	if a.LastError == "account_restricted" {
 		a.LastError = ""
@@ -50,7 +51,7 @@ func (a Account) recoveryModel() string {
 			continue
 		}
 		if m.Rate == nil {
-			if fallback == "" {
+			if fallback == "" || fallback == a.RecoveryModel && a.RecoveryError == "invalid_request" {
 				fallback = m.Name
 			}
 			continue
@@ -58,7 +59,7 @@ func (a Account) recoveryModel() string {
 		if *m.Rate < 0 {
 			continue
 		}
-		if model == "" || *m.Rate < rate {
+		if model == "" || *m.Rate < rate || *m.Rate == rate && model == a.RecoveryModel && a.RecoveryError == "invalid_request" {
 			model, rate = m.Name, *m.Rate
 		}
 	}
@@ -84,7 +85,7 @@ func (r *Runtime) CheckRecovery(ctx context.Context, id string) error {
 		}
 		a.RecoveryCheckedAt = now
 		model = a.recoveryModel()
-		if model == "" && len(a.Models) != 0 {
+		if model == "" && len(a.Models) != 0 && a.RecoveryError != "invalid_request" {
 			a.RecoveryError = "no_eligible_model"
 			return nil
 		}
@@ -105,7 +106,7 @@ func (r *Runtime) CheckRecovery(ctx context.Context, id string) error {
 	// An account may have been restricted during its very first catalog fetch.
 	// A directory response alone can never re-enable it.
 	var catalog []rc.Model
-	if err == nil && len(snapshot.Models) == 0 {
+	if err == nil && (len(snapshot.Models) == 0 || snapshot.RecoveryError == "invalid_request") {
 		catalog, err = client.Catalog(check)
 		if err == nil {
 			snapshot.Models = catalog
@@ -142,7 +143,7 @@ func (r *Runtime) CheckRecovery(ctx context.Context, id string) error {
 		if !current {
 			return nil
 		}
-		if len(catalog) != 0 && len(a.Models) == 0 {
+		if len(catalog) != 0 && a.ModelsAt == snapshot.ModelsAt {
 			a.Models, a.ModelsAt = catalog, time.Now().Unix()
 			a.clearRefreshError("models")
 		}
@@ -157,6 +158,10 @@ func (r *Runtime) CheckRecovery(ctx context.Context, id string) error {
 		}
 		f := Failure(err)
 		a.RecoveryError = f.Code
+		a.RecoveryModel, a.RecoveryStatus = "", 0
+		if f.Code == "invalid_request" {
+			a.RecoveryModel, a.RecoveryStatus = model, f.Status
+		}
 		if f.Code != "model_rate_limited" {
 			a.LimitUntil = max(a.LimitUntil, f.RetryAt)
 		}
@@ -164,7 +169,7 @@ func (r *Runtime) CheckRecovery(ctx context.Context, id string) error {
 		case "account_restricted":
 			a.RestrictionCode = f.RestrictionCode
 		case "authorization_required":
-			a.rejectAuthorization()
+			a.rejectAuthorization(f)
 		case "model_rate_limited":
 			if model != "" {
 				a.Blocked[model] = max(a.Blocked[model], time.Now().Unix()+60, f.RetryAt)

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"workbuddy2api/internal/accountpolicy"
 
 	"workbuddy2api/internal/auth"
 )
@@ -1463,16 +1464,16 @@ func TestPickWeightedPreparedKeepsFullPoolScale(t *testing.T) {
 	lo := &entry{a: &auth.Auth{UID: "lo"}, credits: 10}
 	hi := &entry{a: &auth.Auth{UID: "hi"}, credits: 100}
 	now := time.Now()
-	cands := []weighted{
-		{e: lo, w: p.weightOf(lo, 100, now)},
-		{e: hi, w: p.weightOf(hi, 100, now)},
+	cands := []accountpolicy.Candidate[*entry]{
+		{Value: lo, Score: p.weightOf(lo, 100, now)},
+		{Value: hi, Score: p.weightOf(hi, 100, now)},
 	}
 	var picks int
 	p.randInt64N = func(n int64) int64 {
 		picks++
 		return 0
 	}
-	got := p.pickWeightedPrepared(cands)
+	got := accountpolicy.Draw(cands, p.randInt64N)
 	if got != lo {
 		t.Fatalf("first bucket should remain lo under full-pool scale, got %s", got.a.UID)
 	}

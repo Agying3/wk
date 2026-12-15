@@ -26,8 +26,9 @@ const (
 )
 
 type Credential struct {
-	AccessToken string `json:"access_token"`
-	DeviceID    string `json:"device_id,omitempty"`
+	AccessToken  string `json:"access_token"`
+	RefreshToken string `json:"refresh_token,omitempty"`
+	DeviceID     string `json:"device_id,omitempty"`
 }
 
 func (Credential) String() string   { return "[redacted]" }
@@ -62,7 +63,7 @@ func identifier(raw json.RawMessage) string {
 // exports can pair a pu- subject with a separate numeric profile UID.
 func (c Credential) ImportIdentity(now time.Time, exported json.RawMessage) (string, int64, string, error) {
 	parts := strings.Split(c.AccessToken, ".")
-	if len(parts) != 3 || parts[0] == "" || parts[2] == "" || len(c.AccessToken) > 32768 || len(c.DeviceID) > 256 || strings.ContainsAny(c.AccessToken+c.DeviceID, " \r\n\t\x00") {
+	if c.RefreshToken == c.AccessToken || !validRefreshToken(c.RefreshToken) || len(parts) != 3 || parts[0] == "" || parts[2] == "" || len(c.AccessToken) > 32768 || len(c.DeviceID) > 256 || strings.ContainsAny(c.AccessToken+c.DeviceID, " \r\n\t\x00") {
 		return "", 0, "", ErrCredential
 	}
 	b, err := base64.RawURLEncoding.DecodeString(parts[1])
@@ -87,6 +88,14 @@ func (c Credential) ImportIdentity(now time.Time, exported json.RawMessage) (str
 		return "", 0, "", ErrCredential
 	}
 	id := AccountID(sub)
+	// A provider-issued refresh JWT may expose the same subject. An opaque
+	// token has no local identity, so recheck the returned access JWT too.
+	if c.RefreshToken != "" && strings.Count(c.RefreshToken, ".") == 2 {
+		other, _, e := (Credential{AccessToken: c.RefreshToken}).Identity(now)
+		if (e == nil || errors.Is(e, ErrExpired)) && other != id {
+			return id, claims.Exp, "", Fail(400, "identity_mismatch")
+		}
+	}
 	if claims.Exp <= now.Unix() {
 		return id, claims.Exp, "", ErrExpired
 	}
@@ -129,6 +138,8 @@ type Failure struct {
 	RestrictionCode string // Only the two recognized provider codes, never raw error text.
 	Code            string
 	RetryAt         int64
+	LocalExpiry     bool // Locally expired JWT, without an upstream rejection.
+	Renewable401    bool // Never renew a device binding rejection or account restriction.
 	Rejected        bool // explicit pre-stream HTTP rejection, never inferred from an SSE frame
 }
 
@@ -178,6 +189,7 @@ func classify(status int, body []byte, retry string, optional bool) *Failure {
 		httpStatus = status
 	}
 	e := Fail(httpStatus, kind)
+	e.Renewable401 = status == 401 && kind == "authorization_required" && code != "200811"
 	if kind == "account_restricted" {
 		e.RestrictionCode = code
 	}
@@ -197,6 +209,9 @@ type Client struct {
 func (c Client) do(ctx context.Context, path string, body []byte) (io.ReadCloser, error) {
 	method := http.MethodGet
 	accept := "application/json"
+	if path == RefreshPath {
+		method = http.MethodPost
+	}
 	if path == ChatPath {
 		method = http.MethodPost
 		accept = "text/event-stream"
@@ -205,7 +220,9 @@ func (c Client) do(ctx context.Context, path string, body []byte) (io.ReadCloser
 	if err != nil {
 		return nil, Fail(500, "request_setup_failed")
 	}
-	req.Header.Set("Authorization", "Bearer "+c.Credential.AccessToken)
+	if path != RefreshPath {
+		req.Header.Set("Authorization", "Bearer "+c.Credential.AccessToken)
+	}
 	req.Header.Set("Accept", accept)
 	if method == http.MethodPost {
 		req.Header.Set("Content-Type", "application/json")
@@ -225,6 +242,9 @@ func (c Client) do(ctx context.Context, path string, body []byte) (io.ReadCloser
 		endpoint := req.URL.Path
 		optional := endpoint == BillsPath || endpoint == SettingsPath || endpoint == UserInfoPath
 		f := classify(resp.StatusCode, b, resp.Header.Get("Retry-After"), optional)
+		if path == RefreshPath && (resp.StatusCode == 400 || resp.StatusCode == 401 || resp.StatusCode == 403 || resp.StatusCode == 422) && f.Code != "account_restricted" && f.Code != "rate_limited" {
+			return nil, Fail(409, "refresh_rejected")
+		}
 		f.Rejected = (resp.StatusCode == 401 && f.Code == "authorization_required") || (resp.StatusCode == 402 && f.Code == "insufficient_balance")
 		return nil, f
 	}
@@ -232,7 +252,10 @@ func (c Client) do(ctx context.Context, path string, body []byte) (io.ReadCloser
 }
 
 func (c Client) read(ctx context.Context, path string, target any) error {
-	rc, err := c.do(ctx, path, nil)
+	return c.readBody(ctx, path, nil, target)
+}
+func (c Client) readBody(ctx context.Context, path string, body []byte, target any) error {
+	rc, err := c.do(ctx, path, body)
 	if err != nil {
 		return err
 	}

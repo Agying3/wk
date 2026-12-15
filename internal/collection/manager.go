@@ -845,6 +845,18 @@ func (m *Manager) run(ctx context.Context, t Target) (data json.RawMessage, err 
 	}
 	return
 }
+
+// CanSchedule prevents both provider schedulers from resubmitting work
+// already queued, running or waiting for a retry. Resource freshness stays
+// provider-specific because some account clocks live outside the manager.
+func (s Snapshot) CanSchedule() bool {
+	switch s.State {
+	case "queued", "running", "backoff":
+		return false
+	}
+	return true
+}
+
 func (m *Manager) Schedule(source string) {
 	s := m.Settings()
 	if !s.Automatic || m.opt.UIDs == nil {
@@ -857,7 +869,7 @@ func (m *Manager) Schedule(source string) {
 		}
 		for _, r := range Resources {
 			snap := m.Snapshot(uid, r)
-			if snap.Stale && snap.State != "queued" && snap.State != "running" && snap.State != "backoff" && time.Now().Unix()-snap.LastAttempt >= int64(s.Intervals[r]) {
+			if snap.Stale && snap.CanSchedule() && time.Now().Unix()-snap.LastAttempt >= int64(s.Intervals[r]) {
 				req.Targets = append(req.Targets, Target{uid, r})
 			}
 		}

@@ -90,6 +90,10 @@ func authFromCredentials(s auth.Credentials) *auth.Auth {
 }
 
 func (c *Client) refreshCredential(ctx context.Context, a *auth.Auth, before auth.Credentials) (auth.Credentials, error) {
+	return c.refreshWithIdentity(ctx, a, before, c.RefreshIdentityCheck)
+}
+
+func (c *Client) refreshWithIdentity(ctx context.Context, a *auth.Auth, before auth.Credentials, check string) (auth.Credentials, error) {
 	next := before
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.chatBase(a)+"/v2/plugin/auth/token/refresh", bytes.NewBufferString("{}"))
 	if err != nil {
@@ -128,22 +132,22 @@ func (c *Client) refreshCredential(ctx context.Context, a *auth.Auth, before aut
 	if _, err := auth.Parse(raw); err != nil {
 		return next, fmt.Errorf("refresh_failed: invalid credential fields")
 	}
-	if c.RefreshIdentityCheck == "" || c.RefreshIdentityCheck == "off" {
+	if check == "" || check == "off" {
 		return next, nil
 	}
-	if before.Domain != "" && authFromCredentials(before).Region() != authFromCredentials(next).Region() {
+	if (before.Domain != "" || check == "strict") && authFromCredentials(before).Region() != authFromCredentials(next).Region() {
 		return next, fmt.Errorf("refresh identity mismatch: region")
 	}
 	if before.TokenType != "" && tok.TokenType != "" && before.TokenType != tok.TokenType {
 		return next, fmt.Errorf("refresh identity mismatch: token type")
 	}
 	if before.UID == "" {
-		if c.RefreshIdentityCheck == "strict" {
+		if check == "strict" {
 			return next, fmt.Errorf("refresh identity unavailable: missing baseline uid")
 		}
 		return next, nil
 	}
-	return c.verifyRefreshedIdentity(ctx, before, next)
+	return c.verifyRefreshedIdentity(ctx, before, next, check == "strict")
 }
 
 type refreshAccount struct {
@@ -155,11 +159,11 @@ type refreshAccount struct {
 	DepartmentFullName string  `json:"departmentFullName"`
 }
 
-func (c *Client) identityUnavailable(ctx context.Context, next auth.Credentials, reason string) (auth.Credentials, error) {
+func (c *Client) identityUnavailable(ctx context.Context, next auth.Credentials, strict bool, reason string) (auth.Credentials, error) {
 	if err := ctx.Err(); err != nil {
 		return next, err
 	}
-	if c.RefreshIdentityCheck == "strict" {
+	if strict {
 		return next, fmt.Errorf("refresh identity unavailable: %s", reason)
 	}
 	// Never print the upstream response, account identity or tokens here.
@@ -167,7 +171,38 @@ func (c *Client) identityUnavailable(ctx context.Context, next auth.Credentials,
 	return next, nil
 }
 
-func (c *Client) verifyRefreshedIdentity(ctx context.Context, before, next auth.Credentials) (auth.Credentials, error) {
+// VerifyReplacement always requires an unambiguous identity response, even
+// when ordinary refresh identity checks are configured as best effort or off.
+// Keep the original region, device and login authority for the request.
+func (c *Client) VerifyReplacement(ctx context.Context, before, supplied auth.Credentials) (auth.Credentials, error) {
+	if before.UID == "" || supplied.UID != before.UID || supplied.EnterpriseID != before.EnterpriseID || authFromCredentials(before).Region() != authFromCredentials(supplied).Region() || supplied.AccessToken == "" || supplied.RefreshToken == "" || supplied.ExpiresAt <= time.Now().Unix() {
+		return before, fmt.Errorf("invalid replacement")
+	}
+	for _, pair := range [][2]string{{before.TokenType, supplied.TokenType}, {before.AccountType, supplied.AccountType}, {before.IDP, supplied.IDP}, {before.OneIDAccountID, supplied.OneIDAccountID}} {
+		if pair[0] != "" && pair[1] != "" && pair[0] != pair[1] {
+			return before, fmt.Errorf("incompatible authority")
+		}
+	}
+	next := before
+	next.AccessToken, next.RefreshToken, next.ExpiresAt = supplied.AccessToken, supplied.RefreshToken, supplied.ExpiresAt
+	if supplied.TokenType != "" {
+		next.TokenType = supplied.TokenType
+	}
+	verified, err := c.verifyRefreshedIdentity(ctx, before, next, true)
+	if err != nil {
+		return before, err
+	}
+	// An access token alone cannot authenticate an accompanying refresh token.
+	// Validate the rotated pair under strict identity checks before replacing it.
+	rotated, err := c.refreshWithIdentity(ctx, authFromCredentials(verified), verified, "strict")
+	if err != nil {
+		return before, fmt.Errorf("replacement renewal not confirmed: %w", err)
+	}
+	rotated.Domain = before.Domain
+	return rotated, nil
+}
+
+func (c *Client) verifyRefreshedIdentity(ctx context.Context, before, next auth.Credentials, strict bool) (auth.Credentials, error) {
 	staged := authFromCredentials(next)
 	path := "/v2/plugin/account"
 	if staged.Region() == auth.RegionGlobal {
@@ -187,7 +222,7 @@ func (c *Client) verifyRefreshedIdentity(ctx context.Context, before, next auth.
 		if errors.As(err, &upstreamErr) && (upstreamErr.Status == 401 || upstreamErr.Status == 403) {
 			return next, &Error{Kind: upstreamErr.Kind, Code: upstreamErr.Code, Status: upstreamErr.Status, Msg: "refreshed token identity rejected"}
 		}
-		return c.identityUnavailable(ctx, next, "endpoint unavailable")
+		return c.identityUnavailable(ctx, next, strict, "endpoint unavailable")
 	}
 	var accounts []refreshAccount
 	if path == "/v2/plugin/accounts" {
@@ -195,13 +230,13 @@ func (c *Client) verifyRefreshedIdentity(ctx context.Context, before, next auth.
 			Accounts []refreshAccount `json:"accounts"`
 		}
 		if json.Unmarshal(data, &list) != nil {
-			return c.identityUnavailable(ctx, next, "unsupported response")
+			return c.identityUnavailable(ctx, next, strict, "unsupported response")
 		}
 		accounts = list.Accounts
 	} else {
 		var account refreshAccount
 		if json.Unmarshal(data, &account) != nil {
-			return c.identityUnavailable(ctx, next, "unsupported response")
+			return c.identityUnavailable(ctx, next, strict, "unsupported response")
 		}
 		accounts = []refreshAccount{account}
 	}
@@ -227,16 +262,16 @@ func (c *Client) verifyRefreshedIdentity(ctx context.Context, before, next auth.
 		}
 	}
 	if !known {
-		return c.identityUnavailable(ctx, next, "missing account identity")
+		return c.identityUnavailable(ctx, next, strict, "missing account identity")
 	}
 	if len(candidates) == 0 {
 		if incomplete {
-			return c.identityUnavailable(ctx, next, "missing enterprise identity")
+			return c.identityUnavailable(ctx, next, strict, "missing enterprise identity")
 		}
 		return next, fmt.Errorf("refresh identity mismatch: account")
 	}
 	if len(candidates) != 1 {
-		return c.identityUnavailable(ctx, next, "ambiguous account identity")
+		return c.identityUnavailable(ctx, next, strict, "ambiguous account identity")
 	}
 	account := candidates[0]
 	for _, field := range []struct {

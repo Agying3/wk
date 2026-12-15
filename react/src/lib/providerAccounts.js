@@ -5,9 +5,12 @@ export const providerNames = { workbuddy: '腾讯 WorkBuddy', codearts: '华为�
 export const providerStateNames = { healthy: '可用', cooling: '冷却 / 熔断', model_cooling: '模型限流', disabled: '已停用', unavailable: '暂不可用', unknown: '待确认' };
 export const providerStateColors = { healthy: 'green', cooling: 'orange', model_cooling: 'gold', disabled: 'red', unavailable: 'orange' };
 const text = value => typeof value === 'string' ? value : '';
-const actions = new Set(['enable', 'disable', 'clear-cooldown', 'groups', 'delete', 'label', 'models', 'checkin', 'keepalive']);
+const actions = new Set(['clear-local', 'enable', 'disable', 'clear-cooldown', 'groups', 'delete', 'label', 'models', 'checkin', 'keepalive']);
 const legacyActions = ['enable', 'disable', 'clear-cooldown', 'groups', 'delete', 'checkin', 'keepalive'];
-const reasons = { group_required: '分组待补办，请再次导入或手动设置', model_disabled: '模型已禁用', reserve_credits: '余额未知或已达到保留积分门槛', catalog_required: '请先采集模型目录', authorization_required: '需要重新授权', account_restricted: '上游账号受限，请按上游提示处理', deletion_pending: '删除尚未完成，请重试', disabled: '账号已停用', account_disabled: '账号已停用', no_group: '尚未分配独立分组', no_models: '尚无可用模型目录', credential_unavailable: '凭据暂时不可用', credential_error: '凭据状态需要检查', refresh_uncertain: '续期结果待恢复', refresh_rejected: '续期被拒绝，请重新授权', reauthorize_required: '需要重新授权', cooling: '等待冷却恢复', cooldown: '等待冷却恢复', rate_limited: '上游限流', model_cooling: '部分模型正在冷却', refreshing: '正在续期', unavailable: '运行时暂不可用', runtime_unavailable: '运行时暂不可用', not_configured: '供应商尚未配置', no_capacity: '暂时没有请求容量', insufficient_balance: '额度暂不可用', insufficient_quota: '额度暂不可用' };
+const reasons = {
+  manually_disabled: '管理员手动停用', import_pending: '导入后等待启用', session_expired: '登录会话已失效',
+  risk_threshold: '连续风险提示，已自动停用', disabled_unknown: '已停用，原因为未知',
+  authentication_isolated: '认证隔离中', circuit_breaker: '服务故障熔断中', group_required: '分组待补办，请再次导入或手动设置', model_disabled: '模型已禁用', reserve_credits: '余额未知或已达到保留积分门槛', catalog_required: '请先采集模型目录', authorization_required: '需要重新授权', account_restricted: '上游账号受限，请按上游提示处理', deletion_pending: '删除尚未完成，请重试', disabled: '账号已停用', account_disabled: '账号已停用', no_group: '尚未分配独立分组', no_models: '尚无可用模型目录', credential_unavailable: '凭据暂时不可用', credential_error: '凭据状态需要检查', refresh_uncertain: '续期结果待恢复', refresh_rejected: '续期被拒绝，请重新授权', reauthorize_required: '需要重新授权', cooling: '等待冷却恢复', cooldown: '等待冷却恢复', rate_limited: '上游限流', model_cooling: '部分模型正在冷却', refreshing: '正在续期', unavailable: '运行时暂不可用', runtime_unavailable: '运行时暂不可用', not_configured: '供应商尚未配置', no_capacity: '暂时没有请求容量', insufficient_balance: '额度暂不可用', insufficient_quota: '额度暂不可用' };
 
 export function providerAccountRef(value) {
   const provider = text(value?.provider);
@@ -50,7 +53,10 @@ export function providerAccountsSnapshot(body) {
 }
 export function providerAccountState(account, now = Date.now()) {
   if (!account.enabled) return 'disabled';
-  if (account.provider === 'workbuddy') return accountState(account, now);
+  if (account.provider === 'workbuddy') {
+    if (account.availability_reason === 'reserve_credits') return 'unavailable';
+    return accountState(account, now);
+  }
   if ((providerTime(account.cooldown_until) || 0) > now) return 'cooling';
   if (account.provider === 'raccoon' && Object.values(account.blocked_models || {}).some(until => until * 1000 > now)) return 'model_cooling';
   if (Array.isArray(account.blocked_models) && account.blocked_models.length) return 'model_cooling';
@@ -60,19 +66,70 @@ export function providerAccountState(account, now = Date.now()) {
   return account.availability === 'unknown' || !account.availability ? 'unknown' : 'unavailable';
 }
 export function providerAccountReason(account) {
-  if (account.provider === 'workbuddy') return accountReason(account.reason || account.availability_reason);
+  if (account.provider === 'workbuddy') {
+    const code = account.disabled_reason || account.availability_reason || account.reason;
+    return Object.hasOwn(reasons, code) ? reasons[code] : accountReason(code);
+  }
   if (account.provider === 'raccoon' && !account.enabled && account.disabled_reason === 'account_restricted') {
     const code = ['200108', '200109'].includes(account.restriction_code) ? '（' + account.restriction_code + '）' : '';
     const status = account.credential_status === 'reauthorize_required' ? '需更新授权'
+      : account.recovery_error === 'invalid_request' ? '复查请求被拒，限制状态未知'
       : account.recovery_error === 'no_eligible_model' ? '暂无可用检测模型'
       : account.next_recovery_at ? '等待自动检查' : '暂无自动检查计划';
     return '上游受限' + code + '，' + status;
   }
+  if (account.provider === 'raccoon' && account.availability_reason === 'authorization_required' && account.enabled) {
+    if (account.renewing) return '正在续期';
+    if (account.renew_blocked) return '请检查设备与授权';
+    if (account.renewable && account.auto_renew_enabled !== false && !account.renew_error && (account.renew_pending || account.renew_blocked === false)) return '等待续期';
+  }
   const code = account.availability_reason || account.credential_status || account.refresh_status || account.state;
   return reasons[code] || (code && !['ready', 'available', 'healthy'].includes(code) ? '请在详情中核对账号状态' : '');
 }
-export const supportsAccountAction = (account, action) => account?.provider === 'workbuddy' && ['checkin', 'keepalive'].includes(action) || action === 'models' && account?.capabilities?.manual_models === true || action === 'label' && account?.capabilities?.label === true || account?.actions?.includes(action) === true;
+export const supportsAccountAction = (account, action) => account?.provider === 'workbuddy' && !account.capabilities?.online_actions && ['checkin', 'keepalive'].includes(action) || action === 'models' && account?.capabilities?.manual_models === true || action === 'label' && account?.capabilities?.label === true || account?.actions?.includes(action) === true;
 export const workBuddyOnly = accounts => accounts.length > 0 && accounts.every(a => a.provider === 'workbuddy');
+
+// Older servers may only send the admission flag and the previous snapshot.
+export const raccoonBalanceUnconfirmed = a => a.balance_unconfirmed ?? (!!a.exhausted && (a.balance == null || a.balance > 0));
+
+export function raccoonSummary(accounts) {
+  const result = { total: 0, available: 0, known: 0, points: 0, uncollected: 0, uncertain: 0, unknownCharges: 0, pendingBalance: 0 };
+  for (const a of accounts) {
+    if (a.provider !== 'raccoon') continue;
+    result.total++;
+    if (a.enabled && a.available) result.available++;
+    if (a.unknown_charges > 0) {
+      result.unknownCharges += a.unknown_charges;
+      result.uncertain++;
+    } else if (raccoonBalanceUnconfirmed(a)) {
+      result.pendingBalance++;
+    } else if (!a.balance_at || !Number.isFinite(a.effective_credits)) {
+      result.uncollected++;
+    } else {
+      result.known++;
+      result.points += Math.max(0, a.effective_credits);
+    }
+  }
+  return result;
+}
+
+const needsManualRenewal = a => !a.renewable || a.renew_blocked || a.auto_renew_enabled === false ||
+  (!!a.renew_error && a.renew_error !== 'rate_limited');
+
+export function raccoonRenewalLabel(account) {
+  if (account.provider !== 'raccoon') return '';
+  if (account.renewing) return '正在续期';
+  if (account.renew_blocked) return '需核对授权';
+  if (account.renew_error === 'rate_limited') return '续期限流';
+  if (account.renew_error) return '需更新授权';
+  if (!account.renewable) return '仅手动更新';
+  if (!account.enabled) return '续期已暂停';
+  if (account.auto_renew_enabled === false) return '仅手动续期';
+  if (account.renew_pending) return '等待续期';
+  if (account.credential_status === 'reauthorize_required' && account.expires_at_ms <= Date.now()) return account.renew_blocked === false ? '等待续期' : '需核对授权';
+  if (account.credential_status === 'reauthorize_required' && account.expires_at_ms > Date.now()) return '需核对授权';
+  return '自动续期';
+}
 
 export function filterProviderAccounts(accounts, filters, now = Date.now()) {
   const query = text(filters.search).trim().toLowerCase();
@@ -83,7 +140,9 @@ export function filterProviderAccounts(accounts, filters, now = Date.now()) {
       (filters.status === 'all' || providerAccountState(account, now) === filters.status) &&
       (filters.region === 'all' || account.region === filters.region) &&
       (filters.group === 'all' || (filters.group === '__unassigned' ? account.groups_known && !account.groups.length : account.groups.includes(filters.group))) &&
-      (filters.expiry === 'all' || (filters.expiry === 'unknown' ? !expiry : filters.expiry === 'expired' ? expiry && expiry <= now : expiry && expiry > now && expiry <= now + 86400000));
+      (filters.expiry === 'all' || (filters.expiry === 'rc_manual' ? account.provider === 'raccoon' && needsManualRenewal(account) :
+        filters.expiry === 'rc_supplied' ? account.provider === 'raccoon' && !!account.renewable :
+        filters.expiry === 'unknown' ? !expiry : filters.expiry === 'expired' ? expiry && expiry <= now : expiry && expiry > now && expiry <= now + 86400000));
   });
 }
 export function compatibleProviderGroups(groups, accounts, mode = 'replace') {
@@ -104,17 +163,30 @@ export function raccoonDetailSections(account) {
   const stale = key => account.refresh_errors?.[key] ? '（最近采集失败，显示上次结果）' : '';
   const daily = status ? status + (claim.points == null ? '' : ' · ' + claim.points + ' 积分') : '未知';
   const time = value => value ? new Date(value * 1000).toLocaleString() : '尚无记录';
+  const renewal = account.renewing ? '正在续期或核对上次结果'
+    : account.renew_error ? ({ refresh_rejected: '刷新令牌被拒绝，请更新授权', refresh_uncertain: '续期结果不明确，已停止重试，请更新授权', refresh_unchanged: '上游未续期，请更新授权', rate_limited: '上游限流，等待重试' })[account.renew_error] || '续期失败，请核对授权'
+    : !account.renewable ? '无可用刷新令牌，需手动更新授权'
+    : account.renew_blocked ? '上游拒绝授权，自动续期已停止，请检查设备与授权'
+    : !account.enabled ? '账号停用，已暂停自动续期'
+    : account.auto_renew_enabled === false ? '自动续期已关闭，可手动保活'
+    : account.renew_pending ? '授权被拒，等待续期'
+    : account.credential_status === 'reauthorize_required' && account.expires_at * 1000 > Date.now() ? '请核对授权状态'
+    : account.credential_status === 'reauthorize_required' ? raccoonRenewalLabel(account)
+    : '启用，到期前 ' + ((account.renew_before_seconds || 600) % 60 === 0 ? (account.renew_before_seconds || 600) / 60 + ' 分钟' : account.renew_before_seconds + ' 秒') + '自动续期';
   const rows = [
     ['id', '账号 ID', account.account_id], ['groups', '分组', account.groups.join('、') || '未分组'],
-    ['auth', '凭据状态', ({ ready: '已验证', unverified: '待采集验证', reauthorize_required: '需要重新授权' })[account.credential_status] || '未知'],
+    ['auth', '凭据状态', account.credential_status === 'reauthorize_required' && raccoonRenewalLabel(account) === '等待续期' ? '等待续期' : ({ ready: '已验证', unverified: '待采集验证', reauthorize_required: '需要重新授权' })[account.credential_status] || '未知'],
     ['profile', '上游 UID（导入值）', account.export_uid || '未提供'],
-    ['expiry', '凭据有效期', time(account.expires_at) + (account.reauthorize_soon ? '（24 小时内到期，请更新授权）' : '')],
+    ['expiry', '凭据有效期', time(account.expires_at) + (account.reauthorize_soon ? '（24 小时内到期）' : '')],
+    ['renewal', '自动续期', renewal], ['renewed_at', '最近续期成功', time(account.last_renew_at)],
+    ...(account.renew_after > Date.now() / 1000 ? [['renew_after', '自动续期等待至', time(account.renew_after)]] : []),
+    ['recovery', '受限复查', account.recovery_error === 'invalid_request' ? '请求未被接受，限制状态未知。下次会重新查询模型目录。' + (account.recovery_status ? ' HTTP ' + account.recovery_status : '') + (account.recovery_model ? ' · ' + account.recovery_model : '') : account.recovery_error || '无异常记录'],
     ['claim', '每日积分', !account.claim_at ? '未采集' : raccoonClaimCurrent(account) ? daily : '上次状态为' + daily + '，请重新采集'],
     ['claim_at', '领取状态采集时间', time(account.claim_at) + stale('tasks')],
     ['session', '上次会话检查', time(account.session_at) + (account.trusted_device == null ? '' : account.trusted_device ? ' · 受信任设备' : ' · 非受信任设备') + stale('session')],
     ['bills_at', '积分流水采集时间', time(account.bills_at) + stale('usage')],
     ['bills', '最近积分流水（最多 60 条）', !account.bills_at ? '未采集' : (account.bills || []).map(b => time(b.created_at) + '  ' + b.biz_type + '  ' + b.points).join('\n') || (account.bill_count ? '请加载完整详情' : '暂无流水')], ['balance', '积分快照', account.balance ?? '未知'],
-    ['effective', '预计可用积分', account.effective_credits ?? '未知'],
+    ['effective', '预计可用积分', raccoonBalanceUnconfirmed(account) ? '付费请求被拒，余额待核对' : account.effective_credits ?? '未知'],
     ['spent', '采集后已知消耗', account.estimated_spent ?? 0],
     ['unknown', '采集后费用未知的请求', account.unknown_charges ?? 0],
     ['last_success', '最近成功', time(account.last_success_at)], ['last_failure', '最近失败', time(account.last_failure_at)],
@@ -219,4 +291,13 @@ export async function runProviderAccountBatch(accounts, send, { cancelled = () =
 export function providerAccountCSV(accounts) {
   const cell = value => { let content = String(value ?? ''); if (/^[=+\-@\t\r]/.test(content)) content = `'${content}`; return `"${content.replaceAll('"', '""')}"`; };
   return '\ufeff' + [['供应商', '账号 ID', '昵称', '区域', '状态', '分组', '在途'], ...accounts.map(a => [providerNames[a.provider], a.account_id, a.name, a.region, providerStateNames[providerAccountState(a)], a.groups.join(';'), a.in_flight ?? '未知'])].map(row => row.map(cell).join(',')).join('\r\n');
+}
+
+export function accountPolicyDraft(account) {
+  return {
+    policy_revision: account.policy_revision,
+    weight: account.weight ?? 1,
+    reserve_credits: account.reserve_credits ?? null,
+    disabled_models: [...(account.disabled_models || [])],
+  };
 }

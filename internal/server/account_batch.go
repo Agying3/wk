@@ -55,7 +55,7 @@ func (h *Handler) accountBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch req.Action {
-	case "enable", "disable", "clear-cooldown", "groups":
+	case "enable", "disable", "clear-cooldown", "clear-local", "groups":
 	default:
 		writeJSON(w, 400, map[string]string{"error": "不支持的批量操作"})
 		return
@@ -88,6 +88,8 @@ func (h *Handler) accountBatch(w http.ResponseWriter, r *http.Request) {
 		account := h.cfg.Pool.AuthByUID(uid)
 		if account == nil {
 			row.Status, row.Detail = "failed", "账号不存在"
+		} else if st, ok := h.cfg.Pool.Status(uid); !ok || st.Deleting {
+			row.Status, row.Detail = "failed", "账号状态变化或正在删除"
 		} else if req.Action == "groups" {
 			if err := h.ensureUnambiguousAccountID(r.Context(), uid); err != nil {
 				row.Status = "failed"
@@ -118,10 +120,15 @@ func (h *Handler) accountBatch(w http.ResponseWriter, r *http.Request) {
 			} else if err != nil {
 				rows[i].Status, rows[i].Detail = "failed", err.Error()
 			} else {
-				rows[i].Detail = "分组已保存"
+				if h.finishManualGroups(rows[i].UID) != nil {
+					rows[i].Status, rows[i].Detail = "failed", "分组保存待核对"
+					stop = true
+				} else {
+					rows[i].Detail = "分组已保存"
+				}
 			}
 		}
-		stop = err != nil
+		stop = stop || err != nil
 	} else {
 		changed := false
 		for i := range rows {
@@ -135,6 +142,8 @@ func (h *Handler) accountBatch(w http.ResponseWriter, r *http.Request) {
 				ok = h.cfg.Pool.Enable(uid)
 			case "disable":
 				h.cfg.Pool.Disable(uid, "manual disabled")
+			case "clear-local":
+				ok = h.cfg.Pool.ClearLocal(uid)
 			case "clear-cooldown":
 				ok = h.cfg.Pool.ClearCooldown(uid)
 			}
@@ -167,7 +176,7 @@ func (h *Handler) accountReferenceBatch(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	switch req.Action {
-	case "enable", "disable", "clear-cooldown", "groups", "delete":
+	case "enable", "disable", "clear-cooldown", "clear-local", "groups", "delete":
 	default:
 		writeJSON(w, 400, map[string]string{"error": "unsupported_account_action"})
 		return
@@ -185,6 +194,9 @@ func (h *Handler) accountReferenceBatch(w http.ResponseWriter, r *http.Request, 
 			break
 		}
 		row := accountBatchRow{Provider: ref.Provider, AccountID: ref.AccountID, Status: "success", Detail: "操作成功"}
+		if req.Action == "clear-local" {
+			row.Detail = "已清本地冷却与熔断，保留认证、余额及上游限制"
+		}
 		if req.Action == "clear-cooldown" {
 			if ref.Provider == "workbuddy" {
 				row.Detail = "冷却与熔断已清除"

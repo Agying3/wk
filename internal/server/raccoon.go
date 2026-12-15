@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"sort"
 	"strings"
@@ -62,6 +63,7 @@ func (h *Handler) raccoonAvailability(ctx context.Context) map[string]any {
 	return out
 }
 func raccoonRow(a *rr.Account) map[string]any {
+	renewBefore := a.RenewalWindow()
 	reason := a.Reason("")
 	state := "available"
 	if reason != "" {
@@ -82,34 +84,53 @@ func raccoonRow(a *rr.Account) map[string]any {
 	} else if a.ModelsAt > 0 {
 		status = "ready"
 	}
-	actions := []string{"enable", "disable", "groups", "clear-cooldown", "delete", "label"}
+	actions := []string{"disable", "groups", "clear-cooldown", "clear-local", "delete", "label"}
+	if a.Version > 0 && len(a.PendingGroups) == 0 {
+		actions = append(actions, "enable")
+	}
+	if now := time.Now().Unix(); a.CanRenew() && a.RenewNotBefore(true) <= now && a.LimitUntil <= now && len(a.Leases) == 0 {
+		actions = append(actions, "keepalive")
+	}
 	if a.Deleted {
 		actions = []string{"delete"}
 	}
 	return map[string]any{
-		"provider":            "raccoon",
-		"account_id":          a.ID,
-		"region":              "cn",
-		"name":                a.Label,
-		"label":               a.Label,
-		"enabled":             a.Enabled,
-		"disabled":            !a.Enabled,
-		"disabled_reason":     a.DisabledReason,
-		"disabled_at":         a.DisabledAt,
-		"restriction_code":    a.RestrictionCode,
-		"recovery_checked_at": a.RecoveryCheckedAt,
-		"recovery_error":      a.RecoveryError,
-		"next_recovery_at":    a.NextRecoveryAt,
-		"availability":        state,
-		"availability_reason": reason,
-		"available":           reason == "",
-		"credential_status":   status,
-		"expires_at":          a.Expires,
-		"models":              models,
-		"catalog":             a.Models,
-		"models_at":           a.ModelsAt,
-		"balance":             a.Balance,
-		"daily_claim":         a.Claim, "claim_at": a.ClaimAt, "bills_at": a.BillsAt, "bill_count": len(a.Bills),
+		"provider":             "raccoon",
+		"account_id":           a.ID,
+		"region":               "cn",
+		"name":                 a.Label,
+		"label":                a.Label,
+		"enabled":              a.Enabled,
+		"disabled":             !a.Enabled,
+		"disabled_reason":      a.DisabledReason,
+		"disabled_at":          a.DisabledAt,
+		"restriction_code":     a.RestrictionCode,
+		"recovery_checked_at":  a.RecoveryCheckedAt,
+		"recovery_error":       a.RecoveryError,
+		"recovery_model":       a.RecoveryModel,
+		"recovery_status":      a.RecoveryStatus,
+		"next_recovery_at":     a.NextRecoveryAt,
+		"availability":         state,
+		"availability_reason":  reason,
+		"available":            reason == "",
+		"credential_status":    status,
+		"renewable":            a.Renewable,
+		"auto_renew_enabled":   renewBefore > 0,
+		"renew_before_seconds": max(0, int64(renewBefore/time.Second)),
+		"exhausted":            a.Exhausted,
+		"renew_blocked":        a.AuthFailed && !a.RenewRequested,
+		"renew_after":          a.RenewNotBefore(false),
+		"balance_unconfirmed":  a.BalanceUnconfirmed(),
+		"renewing":             a.RenewAttempt != "",
+		"renew_error":          a.RenewError,
+		"last_renew_at":        a.LastRenewAt,
+		"renew_pending":        a.RenewRequested,
+		"expires_at":           a.Expires,
+		"models":               models,
+		"catalog":              a.Models,
+		"models_at":            a.ModelsAt,
+		"balance":              a.Balance,
+		"daily_claim":          a.Claim, "claim_at": a.ClaimAt, "bills_at": a.BillsAt, "bill_count": len(a.Bills),
 		"trusted_device": a.Trusted, "session_at": a.SessionAt,
 		"reauthorize_soon":           a.Version > 0 && a.Expires > time.Now().Unix() && a.Expires <= time.Now().Add(24*time.Hour).Unix(),
 		"export_uid":                 a.ExportUID,
@@ -140,7 +161,7 @@ func raccoonRow(a *rr.Account) map[string]any {
 			"actions": actions,
 			"balance": true,
 			"chat":    true,
-			"label":   true,
+			"label":   !a.Deleted, "scheduling": !a.Deleted, "online_actions": true,
 		},
 	}
 }
@@ -189,20 +210,7 @@ func (h *Handler) raccoonAction(r *http.Request, id, action string, names []stri
 	key := provider.GroupKey(provider.Raccoon, id)
 	switch action {
 	case "delete":
-		return rt.Delete(r.Context(), id, func() error {
-			if h.cfg.Groups != nil {
-				if e := h.cfg.Groups.RemoveAccountChecked(key); e != nil {
-					return e
-				}
-			}
-			if h.cfg.Collection != nil {
-				h.cfg.Collection.Forget(key)
-			}
-			if h.cfg.ReqProxy != nil {
-				h.cfg.ReqProxy.UnbindAccount(key)
-			}
-			return nil
-		})
+		return rt.Delete(r.Context(), id, func() error { return h.cleanupMembership(key) })
 	case "groups":
 		a, err := rt.Get(r.Context(), id)
 		if err != nil {
@@ -252,20 +260,16 @@ func (h *Handler) raccoonImport(w http.ResponseWriter, r *http.Request) {
 		raccoonError(w, rc.Fail(503, "raccoon_unavailable"))
 		return
 	}
-	raw, readErr := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<20))
+	raw, readErr := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<20))
 	body, valid := parseRaccoonImport(raw)
 	replace := r.PathValue("id")
 	preview := strings.HasSuffix(r.URL.Path, "/preview")
-	if readErr != nil || !valid || replace != "" && len(body.Accounts) != 1 {
+	if readErr != nil || !valid || replace != "" && (len(body.Accounts) != 1 || body.UpdateExisting || body.AppendGroups || body.Label != "") {
 		raccoonError(w, rc.Fail(400, "invalid_raccoon_import"))
 		return
 	}
-	if !preview && replace == "" {
-		h.accountAdminMu.Lock()
-		defer h.accountAdminMu.Unlock()
-	}
 	var known raccoonGroupSet
-	if replace == "" {
+	if replace == "" && !body.UpdateExisting {
 		var err error
 		known, err = h.compatibleRaccoonGroups()
 		if err == nil {
@@ -288,28 +292,122 @@ func (h *Handler) raccoonImport(w http.ResponseWriter, r *http.Request) {
 	}
 	if replace == "" {
 		confirmation := r.Header.Get("X-Raccoon-Preview")
+		if r.Header.Get("X-Raccoon-Selection") != "" {
+			if !strings.HasPrefix(confirmation, "selected.") {
+				raccoonError(w, rc.Fail(409, "raccoon_preview_changed"))
+				return
+			}
+			confirmation = strings.TrimPrefix(confirmation, "selected.")
+			needsConfirmation = true
+		}
 		if (confirmation != "" || needsConfirmation) && confirmation != raccoonPreviewID(raw, rows) {
 			raccoonError(w, rc.Fail(409, "raccoon_preview_changed"))
 			return
 		}
 	}
-	h.applyRaccoonRows(w, r, rows, ok, replace)
+	if sel := r.Header.Get("X-Raccoon-Selection"); sel != "" {
+		var indices []*int
+		if replace != "" || json.Unmarshal([]byte(sel), &indices) != nil || len(indices) == 0 || len(indices) > ok {
+			raccoonError(w, rc.Fail(400, "invalid_selection"))
+			return
+		}
+		selected := map[int]bool{}
+		for _, index := range indices {
+			if index == nil {
+				raccoonError(w, rc.Fail(400, "invalid_selection"))
+				return
+			}
+			i := *index
+			if i < 0 || i >= len(rows) || rows[i].Status != "new" || selected[i] {
+				raccoonError(w, rc.Fail(400, "invalid_selection"))
+				return
+			}
+			selected[i] = true
+		}
+		for i := range rows {
+			if rows[i].Status == "new" && !selected[i] {
+				rows[i].Status = "skipped"
+				rows[i].Code = "not_selected"
+			}
+		}
+		ok = len(indices)
+	}
+	h.applyRaccoonRows(w, r, rows, ok, replace, known)
 }
-func (h *Handler) applyRaccoonRows(w http.ResponseWriter, r *http.Request, rows []raccoonImportRow, ok int, replace string) {
+func (h *Handler) applyRaccoonRows(w http.ResponseWriter, r *http.Request, rows []raccoonImportRow, ok int, replace string, known raccoonGroupSet) {
+	stream := r.Header.Get("Accept") == "application/x-ndjson"
+	if stream {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		w.Header().Set("X-Accel-Buffering", "no")
+	}
+	encoder := json.NewEncoder(w)
+	total, completed, success := ok, 0, 0
+	stopped := false
 	for i := range rows {
 		row := &rows[i]
 		if row.Status != "new" {
 			continue
 		}
-		if err := h.commitRaccoonRow(r, row, replace); err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
+		if stopped {
+			row.Status, row.Code = "skipped", "stopped_after_failure"
+			ok--
+			continue
+		}
+		target := replace
+		if row.expected != "" {
+			target = row.ID
+		}
+		if err := h.commitSelectedRaccoonRow(r, row, target, known); err != nil {
 			row.Code = rr.Failure(err).Code
 			row.Status = "failed"
+			stopped = r.Header.Get("X-Raccoon-Stop-On-Error") == "1"
 			ok--
 		} else {
 			row.Status = "success"
+			success++
+		}
+		completed++
+		if stream {
+			if encoder.Encode(map[string]int{"completed": completed, "total": total, "success": success}) != nil {
+				return
+			}
+			if err := http.NewResponseController(w).Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+				return
+			}
 		}
 	}
-	writeJSON(w, 200, map[string]any{"preview": false, "success": ok, "results": rows})
+	receipt := map[string]any{"preview": false, "success": ok, "results": rows}
+	if stream {
+		_ = encoder.Encode(receipt)
+		return
+	}
+	writeJSON(w, 200, receipt)
+}
+
+// Serialize one account and its memberships, never an entire file or the
+// response stream. Recheck the group set used for fallback during preview.
+func (h *Handler) commitSelectedRaccoonRow(r *http.Request, row *raccoonImportRow, target string, known raccoonGroupSet) error {
+	if target == "" {
+		h.accountAdminMu.Lock()
+		defer h.accountAdminMu.Unlock()
+		if r.Context().Err() != nil {
+			return r.Context().Err()
+		}
+		current, err := h.compatibleRaccoonGroups()
+		if err != nil {
+			return err
+		}
+		if !maps.Equal(known, current) {
+			return rc.Fail(409, "raccoon_preview_changed")
+		}
+		if err = current.validate(row.Groups); err != nil {
+			return err
+		}
+	}
+	return h.commitRaccoonRow(r, row, target)
 }
 func (h *Handler) raccoonRefresh(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
@@ -331,7 +429,13 @@ func (h *Handler) raccoonRefresh(w http.ResponseWriter, r *http.Request) {
 		raccoonError(w, rc.Fail(503, "raccoon_unavailable"))
 		return
 	}
-	if e := h.cfg.Raccoon.Refresh(r.Context(), r.PathValue("id"), req.Resource, req.IncludeDisabled); e != nil {
+	var e error
+	if req.Resource == "keepalive" {
+		e = h.cfg.Raccoon.Renew(r.Context(), r.PathValue("id"), true)
+	} else {
+		e = h.cfg.Raccoon.Refresh(r.Context(), r.PathValue("id"), req.Resource, req.IncludeDisabled)
+	}
+	if e != nil {
 		raccoonError(w, e)
 		return
 	}

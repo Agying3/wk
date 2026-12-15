@@ -16,10 +16,18 @@ type Stream struct {
 	native  string
 	ended   bool
 	Failure *Failure
+	observe func([]byte)
 }
 
 func NewStream(r io.Reader, model string) (*Stream, error) {
-	s := &Stream{scanner: bufio.NewScanner(r), native: model}
+	return NewStreamWithObserver(r, model, nil)
+}
+
+// NewStreamWithObserver observes each decoded frame before error redaction or
+// model validation. It never observes scanner read-ahead beyond that frame.
+// The observer must not retain payload or expose unverified response content.
+func NewStreamWithObserver(r io.Reader, model string, observe func([]byte)) (*Stream, error) {
+	s := &Stream{scanner: bufio.NewScanner(r), native: model, observe: observe}
 	s.scanner.Buffer(make([]byte, 32<<10), 2<<20)
 	s.next()
 	if s.Failure != nil {
@@ -71,6 +79,9 @@ func (s *Stream) next() {
 	if json.Unmarshal(payload, &obj) != nil || obj == nil {
 		s.fail(Fail(502, "invalid_upstream_stream"))
 		return
+	}
+	if s.observe != nil {
+		s.observe(payload)
 	}
 	if obj["error"] != nil || obj["code"] != nil && obj["code"] != float64(0) && obj["code"] != "0" && obj["code"] != float64(200) && obj["code"] != "200" {
 		s.fail(Classify(200, payload, ""))

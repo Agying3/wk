@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"workbuddy2api/internal/accountpolicy"
 
 	"workbuddy2api/internal/credentialstore"
 	"workbuddy2api/internal/pool"
@@ -49,38 +50,24 @@ type Authority interface {
 	View(context.Context, string) (json.RawMessage, error)
 }
 type Runtime struct {
-	CollectBills, CollectClaim, CheckSession bool
-	Authority                                Authority
-	Secrets                                  credentialstore.Store
-	Transport                                func(context.Context, string, string) (*http.Client, error)
-	MaxInFlight                              int
-	IdlePerHour, IdleMax                     float64
-	AutoInterval, RecoveryInterval           time.Duration
-	BreakerThreshold                         int
-	BreakerCooldown, BreakerMax, BindingTTL  time.Duration
+	CollectBills, CollectClaim, CheckSession    bool
+	Authority                                   Authority
+	Secrets                                     credentialstore.Store
+	Transport                                   func(context.Context, string, string) (*http.Client, error)
+	MaxInFlight                                 int
+	IdlePerHour, IdleMax                        float64
+	AutoInterval, RecoveryInterval, RenewBefore time.Duration
+	BreakerThreshold                            int
+	BreakerCooldown, BreakerMax, BindingTTL     time.Duration
 	// Native model -> uncached input, cached input and output points per 1K.
 	Rates map[string][]float64
 }
 
 // Scheduling is local policy, independent of a credential revision.
-type Scheduling struct {
-	Weight         float64  `json:"weight,omitempty"`
-	ReserveCredits *float64 `json:"reserve_credits,omitempty"`
-	DisabledModels []string `json:"disabled_models,omitempty"`
-}
-
-func (s Scheduling) WeightFactor() float64 {
-	if s.Weight > 0 {
-		return s.Weight
-	}
-	return 1
-}
-
-func (s Scheduling) custom() bool {
-	return s.WeightFactor() != 1 || s.ReserveCredits != nil || len(s.DisabledModels) > 0
-}
+type Scheduling = accountpolicy.Scheduling
 
 type Account struct {
+	RenewBefore time.Duration `json:"-"`
 	// A session probe or a partial collection cannot postpone other resources.
 	ResourceAttempts                                                         map[string]int64 `json:",omitempty"`
 	Bills                                                                    []rc.Bill        `json:",omitempty"`
@@ -94,6 +81,14 @@ type Account struct {
 	PendingGroups                                                            []string
 	ExportUID                                                                string     `json:"export_uid,omitempty"`
 	Scheduling                                                               Scheduling `json:"scheduling,omitempty"`
+	Renewable                                                                bool       `json:",omitempty"`
+	RenewRequested                                                           bool       `json:",omitempty"`
+	RenewAttempt                                                             string     `json:",omitempty"`
+	RenewUntil                                                               int64      `json:",omitempty"`
+	RenewAfter                                                               int64      `json:",omitempty"`
+	AuthRetryAfter                                                           int64      `json:",omitempty"`
+	LastRenewAt                                                              int64      `json:",omitempty"`
+	RenewError                                                               string     `json:",omitempty"`
 	AuthRevision                                                             uint64
 	PendingCleanup                                                           []string
 	ID, Label, Ref                                                           string
@@ -104,6 +99,8 @@ type Account struct {
 	DisabledAt                                                               int64  `json:",omitempty"`
 	RestrictionCode                                                          string `json:",omitempty"`
 	RecoveryCheckedAt                                                        int64  `json:",omitempty"`
+	RecoveryModel                                                            string `json:",omitempty"`
+	RecoveryStatus                                                           int    `json:",omitempty"`
 	RecoveryError                                                            string `json:",omitempty"`
 	NextRecoveryAt                                                           int64  `json:"-"`
 	Expires, ModelsAt, BalanceAt, Cooling, LimitUntil, LastUsed, LastAttempt int64
@@ -140,10 +137,20 @@ type policyState struct {
 
 func encodeState(s *state) (json.RawMessage, error) {
 	s.pruneRoutes(time.Now())
+	schema := 0
 	for _, a := range s.Accounts {
-		if a.Scheduling.custom() {
-			return json.Marshal(policyState{Schema: 2, Pool: s})
+		// A legacy writer must never drop the single-use renewal intent or
+		// clear a terminal error while publishing unrelated lease changes.
+		if a.Renewable || a.RenewAttempt != "" {
+			schema = 3
+			break
 		}
+		if a.Scheduling.Custom() {
+			schema = 2
+		}
+	}
+	if schema != 0 {
+		return json.Marshal(policyState{Schema: schema, Pool: s})
 	}
 	return json.Marshal(s)
 }
@@ -162,7 +169,7 @@ func (r *Runtime) decode(raw json.RawMessage) (*state, error) {
 		switch {
 		case wire.Schema == 0 && wire.Pool == nil:
 			s = wire.state
-		case wire.Schema == 2 && wire.Pool != nil && wire.Accounts == nil && wire.Backend == "" && wire.Bindings == nil:
+		case (wire.Schema == 2 || wire.Schema == 3) && wire.Pool != nil && wire.Accounts == nil && wire.Backend == "" && wire.Bindings == nil:
 			s = *wire.Pool
 		default:
 			return nil, rc.Fail(503, "invalid_raccoon_state")
@@ -188,6 +195,9 @@ func (r *Runtime) decode(raw json.RawMessage) (*state, error) {
 		if a == nil || a.ID != id || !ValidID(id) || (a.Version == 0 && (a.Ref != "" || a.Enabled)) || (a.Version != 0 && !strings.HasPrefix(a.Ref, "workbuddy2api/raccoon/"+id+"/")) {
 			return nil, rc.Fail(503, "invalid_raccoon_state")
 		}
+		if a.RenewAttempt != "" && (!a.Renewable || !validRetiredRef(id, a.renewRef()) || a.renewRef() == a.Ref || a.Version == 0 || a.RenewUntil <= 0 || slices.Contains(a.PendingCleanup, a.renewRef())) {
+			return nil, rc.Fail(503, "invalid_raccoon_state")
+		}
 		if a.LegacyRestricted {
 			a.LegacyRestricted = false
 			// Never opt a previously manually disabled account into recovery.
@@ -199,6 +209,7 @@ func (r *Runtime) decode(raw json.RawMessage) (*state, error) {
 				a.DisabledReason = "manual"
 			}
 		}
+		a.RenewBefore = r.RenewBefore
 		a.NextRecoveryAt = r.nextRecovery(a)
 		for _, ref := range a.PendingCleanup {
 			if strings.EqualFold(ref, a.Ref) || !validRetiredRef(id, ref) {
@@ -283,6 +294,9 @@ func (r *Runtime) ImportWithMetadata(ctx context.Context, c rc.Credential, label
 	return r.ImportPending(ctx, c, label, replace, policy, exported, nil)
 }
 func (r *Runtime) ImportPending(ctx context.Context, c rc.Credential, label, replace string, policy Scheduling, exported json.RawMessage, groups []string) (string, error) {
+	return r.ImportChecked(ctx, c, label, replace, policy, exported, groups, "")
+}
+func (r *Runtime) ImportChecked(ctx context.Context, c rc.Credential, label, replace string, policy Scheduling, exported json.RawMessage, groups []string, expected string) (string, error) {
 	id, exp, uid, err := c.ImportIdentity(time.Now(), exported)
 	if err != nil {
 		return "", err
@@ -299,17 +313,54 @@ func (r *Runtime) ImportPending(ctx context.Context, c rc.Credential, label, rep
 	}
 	var version uint64
 	var validated []rc.Model
-	var priorRef string
+	var priorRef, revision string
+	saved := storedAuthorization{Credential: c}
+	var preserveRateLimit, missingSecret bool
 	if a := accounts[id]; a != nil {
 		if replace == "" || a.Deleted {
 			return id, rc.Fail(409, "account_exists")
 		}
+		if expected != "" && a.Renewable && c.RefreshToken == "" {
+			return id, rc.Fail(409, "refresh_missing")
+		}
+		if expected != "" && a.Expires > exp && !a.AuthFailed {
+			return id, rc.Fail(409, "older_credential")
+		}
 		if a.ExportUID != "" && uid != "" && uid != a.ExportUID {
 			return id, rc.Fail(409, "identity_mismatch")
 		}
+		revision = a.ImportRevision()
+		if expected != "" && expected != revision {
+			return id, rc.Fail(409, "account_changed")
+		}
 		version, priorRef = a.Version, a.Ref
-		if len(a.Leases) > 0 {
+		if a.RenewAttempt != "" || len(a.Leases) > 0 {
 			return id, rc.Fail(409, "account_busy")
+		}
+		if a.Version > 0 {
+			old, e := r.loadAuthorization(ctx, a)
+			switch {
+			case errors.Is(e, credentialstore.ErrNotFound):
+				// Repair a missing record only for an explicit same-subject replacement
+				// after online verification. A missing record has no replay history.
+				missingSecret = true
+				if c.RefreshToken != "" && a.RenewError != "" && a.RenewError != "rate_limited" {
+					return id, rc.Fail(409, "refresh_history_missing")
+				}
+				preserveRateLimit = a.RenewError == "rate_limited"
+			case e != nil:
+				return id, e
+			}
+			if c.RefreshToken != "" && old.RefreshToken == c.RefreshToken {
+				if a.RenewError != "" && a.RenewError != "rate_limited" {
+					return id, rc.Fail(409, "refresh_retired")
+				}
+				preserveRateLimit = true
+			}
+			saved, e = old.replace(c)
+			if e != nil {
+				return id, e
+			}
 		}
 		// Verify the candidate outside the state transaction. A locally valid
 		// JWT alone must never displace a working credential.
@@ -326,12 +377,21 @@ func (r *Runtime) ImportPending(ctx context.Context, c rc.Credential, label, rep
 		if exp <= time.Now().Unix() {
 			return id, rc.ErrExpired
 		}
+		if missingSecret {
+			// A concurrent restore or a backend failure invalidates the repair.
+			if _, e := r.Secrets.Load(check, priorRef); !errors.Is(e, credentialstore.ErrNotFound) {
+				if e != nil {
+					return id, rc.Fail(503, "credential_unavailable")
+				}
+				return id, rc.Fail(409, "account_changed")
+			}
+		}
 	} else if replace != "" {
 		return "", rc.Fail(404, "account_not_found")
 	}
 	tag := nonce()
 	ref := "workbuddy2api/raccoon/" + id + "/" + tag
-	payload, _ := json.Marshal(c)
+	payload, _ := json.Marshal(saved)
 	if err = r.Secrets.Save(ctx, ref, credentialstore.Record{Version: 1, Generation: version + 1, AttemptID: tag, Payload: payload}); err != nil {
 		return "", rc.Fail(503, "credential_store_unavailable")
 	}
@@ -345,10 +405,10 @@ func (r *Runtime) ImportPending(ctx context.Context, c rc.Credential, label, rep
 			a = &Account{ID: id, Label: label, Scheduling: policy, PendingGroups: groups}
 			s.Accounts[id] = a
 		} else {
-			if a == nil || a.Deleted || a.Version != version || a.Ref != priorRef {
+			if a == nil || a.Deleted || a.Version != version || a.Ref != priorRef || a.ImportRevision() != revision {
 				return rc.Fail(409, "account_changed")
 			}
-			if len(a.Leases) > 0 {
+			if a.RenewAttempt != "" || len(a.Leases) > 0 {
 				return rc.Fail(409, "account_busy")
 			}
 			previous = a.Ref
@@ -362,14 +422,23 @@ func (r *Runtime) ImportPending(ctx context.Context, c rc.Credential, label, rep
 		a.Ref = ref
 		a.Expires = exp
 		a.Version = version + 1
+		a.Renewable = c.RefreshToken != ""
+		if !preserveRateLimit {
+			a.RenewError, a.RenewAfter, a.AuthRetryAfter, a.LastRenewAt = "", 0, 0, 0
+		}
+		a.RenewRequested = false
+		a.AuthRevision++
 		a.AuthFailed = false
 		a.Models = validated
 		a.ModelsAt = 0
 		if len(validated) > 0 {
 			a.ModelsAt = time.Now().Unix()
 		}
-		a.Balance, a.BalanceAt, a.Exhausted = nil, 0, false
-		a.Spent, a.UnknownCharges = 0, 0
+		// Reauthorization does not change the account's balance. Only a
+		// successful, non-racing balance read can reset debits or exhaustion.
+		if a.LastError == "authorization_required" {
+			a.LastError = ""
+		}
 		a.Bills, a.Claim, a.Trusted = nil, nil, nil
 		a.BillsAt, a.ClaimAt, a.SessionAt = 0, 0, 0
 		a.RefreshErrors = nil
@@ -410,6 +479,14 @@ func (a *Account) PolicyRevision() string {
 	return hex.EncodeToString(sum[:])
 }
 
+// ImportRevision also fences failures that do not change the secret reference.
+// Keep policy editing independent of credential checks and transient failures.
+func (a *Account) ImportRevision() string {
+	raw, _ := json.Marshal([]any{a.PolicyRevision(), a.Version, a.AuthRevision, a.AuthFailed, a.RenewRequested, a.RenewAttempt, a.RenewAfter, a.AuthRetryAfter, a.RenewError, a.ExportUID, a.Enabled, a.DisabledAt, a.DisabledReason})
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
 func (r *Runtime) Control(ctx context.Context, id, action, label string) error {
 	return r.edit(ctx, id, func(a *Account) error {
 		switch action {
@@ -432,6 +509,7 @@ func (r *Runtime) Control(ctx context.Context, id, action, label string) error {
 			a.Enabled = false
 			a.DisabledReason, a.DisabledAt = "manual", time.Now().Unix()
 			a.RecoveryCheckedAt, a.RecoveryError, a.RestrictionCode = 0, "", ""
+			a.RecoveryModel, a.RecoveryStatus = "", 0
 		case "label":
 			if len(label) > 200 {
 				return rc.Fail(400, "invalid_label")
@@ -450,7 +528,7 @@ func (r *Runtime) Delete(ctx context.Context, id string, cleanup func() error) e
 		if a == nil {
 			return rc.Fail(404, "account_not_found")
 		}
-		if len(a.Leases) > 0 {
+		if a.RenewAttempt != "" || len(a.Leases) > 0 {
 			return rc.Fail(409, "account_busy")
 		}
 		a.Enabled = false
@@ -495,6 +573,7 @@ func (a *Account) limit(f *rc.Failure, now int64) {
 			a.DisabledReason, a.DisabledAt = f.Code, now
 			a.RestrictionCode = f.RestrictionCode
 			a.RecoveryCheckedAt, a.RecoveryError = 0, ""
+			a.RecoveryModel, a.RecoveryStatus = "", 0
 			a.LimitUntil = max(a.LimitUntil, f.RetryAt)
 		}
 		return
@@ -502,14 +581,27 @@ func (a *Account) limit(f *rc.Failure, now int64) {
 	a.LimitUntil = max(a.LimitUntil, now+60, f.RetryAt)
 }
 
-func (a *Account) rejectAuthorization() {
+func (a *Account) rejectAuthorization(f *rc.Failure) {
+	// Local expiry is already enforced by Expires. It must not turn a
+	// recoverable credential into a device or permission rejection.
+	if f.LocalExpiry {
+		return
+	}
+	// A concurrent ordinary 401 cannot downgrade a stronger rejection.
+	a.RenewRequested = f.Renewable401 && a.Renewable && (!a.AuthFailed || a.RenewRequested)
 	a.AuthFailed = true
 	a.AuthRevision++
 }
 
+// A paid request rejected for insufficient points does not establish the
+// balance. Preserve the last snapshot, but stop treating it as current.
+func (a *Account) BalanceUnconfirmed() bool {
+	return a.Exhausted && (a.Balance == nil || *a.Balance > 0)
+}
+
 // EffectiveBalance is unavailable if a paid request has no reliable cost.
 func (a *Account) EffectiveBalance() *float64 {
-	if a.Balance == nil || a.UnknownCharges > 0 {
+	if a.Balance == nil || a.UnknownCharges > 0 || a.BalanceUnconfirmed() {
 		return nil
 	}
 	v := max(0, *a.Balance-a.Spent)
@@ -534,6 +626,8 @@ func (a *Account) Reason(model string) string {
 		return "group_required"
 	case !a.Enabled:
 		return "disabled"
+	case a.RenewAttempt != "":
+		return "refreshing"
 	case a.AuthFailed || a.Expires <= now:
 		return "authorization_required"
 	case a.LimitUntil > now:
@@ -551,17 +645,22 @@ func (a *Account) Reason(model string) string {
 		if model != "" && m.Name != model {
 			continue
 		}
-		if slices.Contains(a.Scheduling.DisabledModels, m.Name) {
+		var value float64
+		if balance != nil {
+			value = *balance
+		}
+		block := a.Scheduling.Block(m.Name, value, balance != nil, m.Rate != nil && *m.Rate == 0)
+		if block == "model_disabled" {
 			if reason == "model_not_found" {
 				reason = "model_disabled"
 			}
 			continue
 		}
-		reserve := a.Scheduling.ReserveCredits
-		if (a.Exhausted || a.Balance != nil && *a.Balance <= a.Spent || reserve != nil && *reserve > 0 && (balance == nil || *balance <= *reserve)) && (m.Rate == nil || *m.Rate != 0) {
+
+		if (a.Exhausted || a.Balance != nil && *a.Balance <= a.Spent || block == "reserve_credits") && (m.Rate == nil || *m.Rate != 0) {
 			if reason == "model_not_found" || reason == "model_disabled" {
 				reason = "insufficient_balance"
-				if !a.Exhausted && reserve != nil && *reserve > 0 {
+				if !a.Exhausted && block == "reserve_credits" {
 					reason = "reserve_credits"
 				}
 			}
@@ -582,7 +681,9 @@ func (r *Runtime) Client(ctx context.Context, a *Account, purpose string) (rc.Cl
 		return rc.Client{}, rc.Fail(503, "credential_unavailable")
 	}
 	if id, _, e := c.Identity(time.Now()); e != nil || id != a.ID {
-		return rc.Client{}, rc.Fail(503, "authorization_required")
+		f := rc.Fail(503, "authorization_required")
+		f.LocalExpiry = id == a.ID && errors.Is(e, rc.ErrExpired)
+		return rc.Client{}, f
 	}
 	httpClient, err := r.Transport(ctx, a.ID, purpose)
 	if err != nil || httpClient == nil {
@@ -594,12 +695,78 @@ func (r *Runtime) Client(ctx context.Context, a *Account, purpose string) (rc.Cl
 // Refresh does not hold an authority transaction during a network operation.
 // Reauthorization or deletion invalidates stale callbacks.
 func (r *Runtime) Refresh(ctx context.Context, id, resource string, includeDisabled bool) error {
+	return r.RefreshPaced(ctx, id, resource, includeDisabled, nil)
+}
+
+// RefreshPaced charges the collection manager for every upstream call,
+// including a credential exchange and the single permitted read retry.
+func (r *Runtime) RefreshPaced(ctx context.Context, id, resource string, includeDisabled bool, wait func(context.Context) error) error {
 	if !slices.Contains([]string{"models", "balance", "credential", "tasks", "usage", "session"}, resource) {
 		return rc.Fail(400, "unsupported_resource")
 	}
+
+	gate := func() error {
+		if wait != nil {
+			return wait(ctx)
+		}
+		return ctx.Err()
+	}
+	a, err := r.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	attempted := a.RenewDue(time.Now())
+	if attempted {
+		if err = gate(); err != nil {
+			return err
+		}
+		if err = r.renewFor(ctx, id, false, a.Ref); err != nil {
+			return err
+		}
+	}
+	if err = gate(); err != nil {
+		return err
+	}
+	if attempted {
+		a, err = r.Get(ctx, id)
+		if err != nil {
+			return err
+		}
+	}
+	err = r.refreshOnce(ctx, id, resource, includeDisabled, a.Ref)
+	if err == nil || attempted || !Failure(err).Renewable401 || ctx.Err() != nil {
+		return err
+	}
+	rejected, e := r.Get(ctx, id)
+	if e != nil || rejected.Ref != a.Ref || !rejected.RenewRequested || !rejected.RenewDue(time.Now()) {
+		return err
+	}
+	if e = gate(); e != nil {
+		return e
+	}
+	if e = r.renewFor(ctx, id, false, rejected.Ref); e != nil {
+		return e
+	}
+	latest, e := r.Get(ctx, id)
+	if e != nil {
+		return e
+	}
+	if latest.Ref == rejected.Ref || latest.AuthFailed || !latest.Enabled {
+		return err
+	}
+	if e = gate(); e != nil {
+		return e
+	}
+	return r.refreshOnce(ctx, id, resource, false, latest.Ref)
+}
+
+func (r *Runtime) refreshOnce(ctx context.Context, id, resource string, includeDisabled bool, expectedRef string) error {
 	var account Account
 	refreshKey := "refresh/" + resource
 	err := r.edit(ctx, id, func(a *Account) error {
+		if a.Ref != expectedRef {
+			return rc.Fail(409, "account_changed")
+		}
 		if a.Version == 0 {
 			return rc.Fail(409, "authorization_required")
 		}
@@ -612,7 +779,7 @@ func (r *Runtime) Refresh(ctx context.Context, id, resource string, includeDisab
 		if resource != "credential" && a.AuthFailed && (resource == "usage" || resource == "tasks" || resource == "session") {
 			return rc.Fail(409, "authorization_required")
 		}
-		if a.Leases[refreshKey] > 0 || resource == "balance" && a.InFlight() > 0 {
+		if a.RenewAttempt != "" || a.Leases[refreshKey] > 0 || resource == "balance" && a.InFlight() > 0 {
 			return rc.Fail(409, "account_busy")
 		}
 		a.LastAttempt = time.Now().Unix()
@@ -671,7 +838,7 @@ func (r *Runtime) Refresh(ctx context.Context, id, resource string, includeDisab
 				a.limit(f, time.Now().Unix())
 			}
 			if a.RefreshError == "authorization_required" {
-				a.rejectAuthorization()
+				a.rejectAuthorization(f)
 			}
 			return nil
 		}
@@ -679,6 +846,7 @@ func (r *Runtime) Refresh(ctx context.Context, id, resource string, includeDisab
 		// Only an explicit credential check started after it can recover.
 		if resource == "credential" && a.AuthRevision == account.AuthRevision {
 			a.AuthFailed = false
+			a.RenewRequested = false
 		}
 		a.clearRefreshError(resource)
 		now := time.Now().Unix()

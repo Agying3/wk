@@ -51,6 +51,7 @@ func (p *Pool) markDirtyAllLocked() {
 // 仅作用域收窄到单账号。
 func (p *Pool) stateAccountOfLocked(e *entry) stateAccount {
 	return stateAccount{
+		DisableCause: e.disableCause, Scheduling: e.savedPolicy(), Label: e.label, UnknownCharges: e.unknownCharges, ChargeRevision: e.chargeRevision, ReservedSpent: e.reservedSpent(), PendingGroups: e.pendingGroups, Deleting: e.deleting,
 		Credits:             e.credits,
 		CapacitySize:        e.capacitySize,
 		CapacityRemain:      e.capacityRemain,

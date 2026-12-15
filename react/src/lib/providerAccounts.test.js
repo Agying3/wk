@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { codeArtsDetailSections, compatibleProviderGroups, filterProviderAccounts, normalizeDiscoveredModelMetadata, providerAccountCSV, providerAccountKey, providerAccountPath, providerAccountReason, providerAccountsSnapshot, providerAccountState, providerAccountView, providerTime, runProviderAccountBatch, supportsAccountAction, workBuddyOnly } from './providerAccounts.js';
+import { accountPolicyDraft, raccoonSummary, raccoonRenewalLabel, raccoonDetailSections, codeArtsDetailSections, compatibleProviderGroups, filterProviderAccounts, normalizeDiscoveredModelMetadata, providerAccountCSV, providerAccountKey, providerAccountPath, providerAccountReason, providerAccountsSnapshot, providerAccountState, providerAccountView, providerTime, runProviderAccountBatch, supportsAccountAction, workBuddyOnly } from './providerAccounts.js';
 
 const wb = (id = 'same', extra = {}) => providerAccountView({ provider: 'workbuddy', account_id: id, enabled: true, groups: ['default'], in_flight: 0, ...extra });
 const ca = (id = 'ca_same', extra = {}) => providerAccountView({ provider: 'codearts', account_id: id, enabled: false, groups: [], ...extra });
@@ -109,4 +109,80 @@ test('model capabilities keep three states and unknown current pricing without d
 test('zero and Go zero timestamps remain unknown', () => {
   for (const value of [null, undefined, '', 0, -1, '0001-01-01T00:00:00Z', 'bad']) assert.equal(providerTime(value), null);
   assert.equal(providerTime(1900000000), 1900000000000);
+});
+
+test('Raccoon renewal capabilities and recovery diagnostics are independent', () => {
+  const base = {provider:'raccoon',account_id:'test',enabled:true,groups:[],renewable:true,capabilities:{actions:['keepalive']}};
+  const a = providerAccountView(base);
+  assert.equal(supportsAccountAction(a,'keepalive'),true);
+  assert.equal(supportsAccountAction(a,'checkin'),false);
+  const detail = changes => Object.fromEntries(raccoonDetailSections({...a,...changes})[0].rows.map(({key,value}) => [key,value]));
+  assert.match(detail({}).renewal, /10 分钟/);
+  assert.match(detail({renew_error:'refresh_uncertain'}).renewal, /停止重试/);
+  assert.match(detail({renewable:false}).renewal, /手动更新/);
+  assert.match(detail({enabled:false}).renewal, /暂停/);
+  assert.match(detail({recovery_error:'invalid_request',recovery_status:422}).recovery, /422/);
+});
+
+test('Raccoon renewal filters never include WorkBuddy or CodeArts', () => {
+  const base = {provider:'raccoon',account_id:'one',enabled:true,groups:[]};
+  const plain = providerAccountView(base);
+  const rotating = providerAccountView({...base,account_id:'two',renewable:true});
+  const rejected = providerAccountView({...base,account_id:'three',renewable:true,renew_error:'refresh_rejected'});
+  const list = [wb(),ca(),plain,rotating,rejected];
+  assert.equal(raccoonRenewalLabel(plain),'仅手动更新');
+  assert.equal(raccoonRenewalLabel(rotating),'自动续期');
+  assert.equal(raccoonRenewalLabel(rejected),'需更新授权');
+  assert.deepEqual(filterProviderAccounts(list,{...filters,expiry:'rc_manual'}),[plain,rejected]);
+  assert.deepEqual(filterProviderAccounts(list,{...filters,expiry:'rc_supplied'}),[rotating,rejected]);
+});
+
+test('Raccoon summary separates providers, missing balances, pending charges and exhaustion', () => {
+  const base = { provider: 'raccoon', enabled: true, available: true, effective_credits: 6, balance_at: 1 };
+  assert.deepEqual(raccoonSummary([wb(), ca(), base, { ...base, effective_credits: 0 },
+    { ...base, balance_at: 0 }, { ...base, unknown_charges: 3 }, { ...base, exhausted: true, enabled: false }]),
+    { total: 5, available: 4, known: 2, points: 6, uncollected: 1, uncertain: 1, unknownCharges: 3, pendingBalance: 1 });
+});
+
+test('blocked and disabled auto renewal are never reported as automatic', () => {
+  const base = { provider: 'raccoon', account_id: 'one', enabled: true, renewable: true, groups: [] };
+  const blocked = providerAccountView({ ...base, credential_status: 'reauthorize_required', expires_at: 1, renew_blocked: true });
+  const manual = providerAccountView({ ...base, auto_renew_enabled: false });
+  assert.equal(raccoonRenewalLabel(blocked), '需核对授权');
+  assert.equal(raccoonRenewalLabel(manual), '仅手动续期');
+  assert.deepEqual(filterProviderAccounts([blocked,manual],{...filters,expiry:'rc_manual'}),[blocked,manual]);
+});
+
+test('Raccoon status distinguishes a queued renewal from manual reauthorization', () => {
+  const base = { provider: 'raccoon', account_id: 'one', enabled: true, renewable: true, groups: [], credential_status: 'reauthorize_required', availability_reason: 'authorization_required' };
+  const pending = providerAccountView({ ...base, renew_blocked: false, renew_pending: true });
+  assert.equal(providerAccountReason(pending), '等待续期');
+  assert.match(providerAccountReason({ ...pending, renew_blocked: true }), /检查设备/);
+  assert.notEqual(providerAccountReason({ ...pending, auto_renew_enabled: false }), '等待续期');
+});
+
+test('a rejected paid request does not turn a positive snapshot into a known zero', () => {
+  const pending = { provider: 'raccoon', enabled: true, available: true, balance_at: 1, exhausted: true, balance: 37, effective_credits: null, balance_unconfirmed: true };
+  const confirmed = { ...pending, balance: 0, effective_credits: 0, balance_unconfirmed: false };
+  const old = { ...pending, balance_unconfirmed: undefined, effective_credits: 37 };
+  assert.equal(raccoonSummary([pending]).known, 0);
+  assert.equal(raccoonSummary([old]).pendingBalance, 1);
+  const summary = raccoonSummary([pending, confirmed, { ...confirmed, exhausted: false, balance: 4, effective_credits: 4 }]);
+  assert.equal(summary.known, 2);
+  assert.equal(summary.points, 4);
+  assert.equal(summary.pendingBalance, 1);
+  assert.equal(summary.available, 3);
+});
+
+test('WorkBuddy uses explicit action grants, separate reasons and versioned policy drafts', () => {
+  const a = wb('w', { enabled: false, disabled_reason: 'import_pending', capabilities: { actions: ['clear-local'], online_actions: true }, policy_revision: 'one', disabled_models: ['a'] });
+  assert.equal(supportsAccountAction(a, 'keepalive'), false);
+  assert.equal(supportsAccountAction(a, 'clear-local'), true);
+  assert.equal(supportsAccountAction(a, 'clear-cooldown'), false);
+  assert.equal(providerAccountReason(a), '导入后等待启用');
+  assert.equal(providerAccountState(wb('w', { availability_reason: 'reserve_credits' })), 'unavailable');
+  const draft = accountPolicyDraft(a);
+  assert.deepEqual(draft, { policy_revision: 'one', weight: 1, reserve_credits: null, disabled_models: ['a'] });
+  draft.disabled_models.push('b');
+  assert.deepEqual(a.disabled_models, ['a']);
 });

@@ -26,6 +26,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"workbuddy2api/internal/accountpolicy"
 
 	project "workbuddy2api"
 	"workbuddy2api/internal/auth"
@@ -337,7 +338,7 @@ func NewHandler(cfg Config) *Handler {
 		cfg.SoftCooldown = 60 * time.Second
 	}
 	if cfg.RefreshSkew <= 0 {
-		cfg.RefreshSkew = 10 * time.Minute
+		cfg.RefreshSkew = accountpolicy.DefaultRenewBefore
 	}
 	if cfg.GrowthBudget == nil {
 		cfg.GrowthBudget = growthlimit.New(growthlimit.Default)
@@ -3182,6 +3183,11 @@ func (h *Handler) persistAccount(cred accountCredential, region string) (map[str
 	if cred.ExpiresIn > 0 {
 		expiresAt = time.Now().Unix() + cred.ExpiresIn
 	}
+	if h.cfg.Pool != nil {
+		if st, ok := h.cfg.Pool.Status(cred.UID); ok && st.Deleting {
+			return nil, 409, errors.New("账号正在删除，请先完成清理")
+		}
+	}
 	path := filepath.Join(h.cfg.AuthDir, "workbuddy-"+cred.UID+".json")
 	metadata, err := h.deviceForLogin(cred.UID, path)
 	if err != nil {
@@ -3818,38 +3824,30 @@ func (h *Handler) deleteAccount(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "账号不存在"})
 		return
 	}
-	account := h.cfg.Pool.AuthByUID(uid)
+	account, busy, err := h.cfg.Pool.BeginDelete(uid)
+	if err != nil {
+		writeJSON(w, 503, map[string]string{"error": "account_delete_pending"})
+		return
+	}
+	if busy {
+		writeJSON(w, 409, map[string]string{"error": "account_busy"})
+		return
+	}
 	if account == nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "账号不存在"})
+		writeJSON(w, 404, map[string]string{"error": "account_not_found"})
 		return
 	}
-	if removed, busy := h.cfg.Pool.Remove(uid); !removed {
-		if busy {
-			writeJSON(w, http.StatusConflict, map[string]string{"error": "账号仍有请求处理中，请稍后再删除"})
-			return
-		}
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "账号不存在"})
+	if err = h.cleanupMembership(uid); err != nil {
+		writeJSON(w, 503, map[string]string{"error": "membership_cleanup_pending"})
 		return
 	}
-	if err := h.removeAccountFile(uid, account); err != nil {
-		// 文件删除失败时恢复内存中的账号，避免控制台显示删除成功但账号仍会在下次同步出现。
-		h.cfg.Pool.Add(account)
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": fmt.Sprintf("删除账号文件失败: %v", err)})
+	if err = h.removeAccountFile(uid, account); err != nil {
+		writeJSON(w, 500, map[string]string{"error": "credential_cleanup_pending"})
 		return
 	}
-	h.cfg.Pool.Flush()
-	// 分组归属一并清理（分组存储启用时）；失败不阻塞删除——残留的
-	if h.cfg.Collection != nil {
-		h.cfg.Collection.Forget(uid)
-	}
-	// 归属记录只影响分组计数展示，下次该 uid 重加时会被覆盖。
-	if h.cfg.Groups != nil {
-		h.cfg.Groups.RemoveAccount(uid)
-	}
-	// 请求代理解绑（reqproxy）：账号没了，其槽位绑定一并释放；槽位空了
-	// 会自动关闭（释放本地端口）。失败不阻塞——残留绑定只占一个端口。
-	if h.cfg.ReqProxy != nil {
-		h.cfg.ReqProxy.UnbindAccount(uid)
+	if removed, _ := h.cfg.Pool.Remove(uid); !removed || h.cfg.Pool.SharedError() != nil || h.cfg.Pool.FlushWithError() != nil {
+		writeJSON(w, 503, map[string]string{"error": "account_delete_pending"})
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "uid": uid, "message": "账号已删除"})
 }
@@ -3923,10 +3921,7 @@ func (h *Handler) removeAccountFile(uid string, account *auth.Auth) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	return auth.WithCredentialWrite(ctx, target, func() error {
-		if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
-			return err
-		}
-		return nil
+		return auth.RemoveCredentialFile(target)
 	})
 }
 
@@ -3938,7 +3933,7 @@ func (h *Handler) healthz(w http.ResponseWriter, r *http.Request) {
 	if !h.cfg.Pool.ServableNow() {
 		status = http.StatusServiceUnavailable
 	}
-	writeJSON(w, status, map[string]any{"healthy": healthy, "total": total, "providers": map[string]any{"workbuddy": map[string]any{"servable": status == http.StatusOK}, "raccoon": h.raccoonAvailability(r.Context()), "codearts": h.codeArtsAvailability(r.Context())}})
+	writeJSON(w, status, map[string]any{"healthy": healthy, "total": total, "providers": map[string]any{"workbuddy": h.workBuddyHealth(), "raccoon": h.raccoonAvailability(r.Context()), "codearts": h.codeArtsAvailability(r.Context())}})
 }
 
 func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
@@ -3967,7 +3962,7 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"accounts":           accounts,
-		"providers":          map[string]any{"workbuddy": map[string]any{"enabled": true}, "raccoon": h.raccoonAvailability(r.Context()), "codearts": h.codeArtsAvailability(r.Context())},
+		"providers":          map[string]any{"workbuddy": h.workBuddyHealth(), "raccoon": h.raccoonAvailability(r.Context()), "codearts": h.codeArtsAvailability(r.Context())},
 		"collection_balance": balances,
 		"account_groups":     accountGroups,
 		"total":              total,
@@ -5557,8 +5552,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 影子扣减：成功请求的真实费用（upstream usage.credit 或费率估算）
 	// 实时回写账号池，weightOf 的有效余额因子据此均衡组内消耗。
 	if h.cfg.Pool != nil {
-		st.spendHook = h.cfg.Pool.SpendCredits
+		st.chargeHook = h.cfg.Pool.RecordCharge
 	}
+	// Settle before releasing the reservation so a balance read cannot
+	// observe a completed request without its charge.
+	defer func() {
+		if st.releaseChargeLease != nil {
+			st.releaseChargeLease()
+		}
+	}()
 	defer st.done()
 	defer captureChatStat(r.Context(), st)
 	defer finishPlaygroundStat(r, st)
@@ -5617,17 +5619,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	// 在途租约：成功选中即占名额；函数出口（含成功 return 与 panic）统一释放。
 	var heldUID string
-	defer func() {
-		if heldUID != "" {
-			route.release(heldUID)
-		}
-	}()
 	releaseHeld := func() {
 		if heldUID != "" {
 			route.release(heldUID)
 			heldUID = ""
 		}
 	}
+	st.releaseChargeLease = releaseHeld
 	// Failed attempts release capacity; only a genuine health transition
 	// permits migration. Busy/transport retries preserve the primary.
 	fail := func(uid string) {
@@ -5636,8 +5634,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	for i := 0; i < h.cfg.MaxRotate; i++ {
-		if scopeFromRequest(r).kind == "playground" {
-			scopeAllow = h.allowSet(scopeFromRequest(r))
+		var allowed bool
+		scopeAllow, allowed = h.workBuddyScope(r)
+		if !allowed {
+			rejectScope(w, st)
+			return
 		}
 		dispatchAllow, riskDelay, riskCode = h.workBuddyDispatchAllow(scopeAllow)
 		if riskDelay > 0 {
@@ -5670,19 +5671,18 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		heldUID = acct.UID
 		// A request may have waited for a lease while another request activated
 		// protection. Recheck before refresh/chat can make another upstream call.
-		if remaining := h.waf.remaining(); remaining > 0 {
-			writeChatRiskHold(w, st, remaining, "upstream_waf_hold")
+		if h.workBuddyRiskBlocked(w, st, acct) {
 			return
 		}
-		if h.cfg.RestrictionHold > 0 {
-			if remaining := h.restrictions.remaining(acct.Region()); remaining > 0 {
-				writeChatRiskHold(w, st, remaining, "upstream_restriction_hold")
-				return
-			}
-		}
 
+		// The lease can outlive the grant or account that was visible at enqueue.
+		if !h.canDispatchWorkBuddy(r, acct, routeModel) {
+			rejectScope(w, st)
+			return
+		}
 		// token 临近过期 → 先 refresh（失败冷却换号）
 		if acct.NeedsRefresh(h.cfg.RefreshSkew) {
+			beforeRefresh := acct.Snapshot()
 			if err := h.cfg.Upstream.RefreshTokenContext(r.Context(), acct); err != nil {
 				// Client cancellation is not an account failure. Return before
 				// applying refresh penalties or attempting another account; the
@@ -5697,7 +5697,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				var ue *upstream.Error
 				switch {
 				case errors.As(err, &ue) && (ue.Kind == upstream.ErrSessionDead || ue.Kind == upstream.ErrAccountDisabled):
-					h.cfg.Pool.Disable(acct.UID, "refresh rejected: "+ue.Kind.String())
+					h.cfg.Pool.DisableIfCurrent(acct, beforeRefresh, "refresh rejected: "+ue.Kind.String())
 				case errors.As(err, &ue) && ue.Kind == upstream.ErrUnauthorized:
 					// The refresh itself was rejected; isolate without immediately
 					// sending the same refresh a second time in the background.
@@ -5719,6 +5719,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		// Refresh may have waited for another writer. Recheck just before dispatch.
+		if h.workBuddyRiskBlocked(w, st, acct) {
+			return
+		}
+		if !h.canDispatchWorkBuddy(r, acct, routeModel) {
+			rejectScope(w, st)
+			return
+		}
 		// 时长策略按请求类型分流：流式走 Stream（默认不限总时长 + 守空闲），
 		// 非流式仍用整个请求的上限。二者语义不同，不能共用一个超时。
 		policy := h.cfg.Upstream.RequestPolicy(stream)
@@ -5732,13 +5740,25 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			st.id = upstreamHeaderID
 		}
 		if terr != nil {
-			// 网络层抖动：只换号，不喂熔断计数（传输层错误对连续失败连坐熔断过于严苛）。
-			// 上游 client 已打 transport error 日志。
-			st.status = http.StatusServiceUnavailable
-			setRequestError(st, "transport_error", terr.Error())
-			lastErr = terr
+			// A lost response does not prove that the upstream skipped inference.
+			delivery := accountpolicy.Uncertain
+			if errors.Is(terr, upstream.ErrNoProxyNode) {
+				delivery = accountpolicy.NotSent
+			} else {
+				h.cfg.Pool.RecordCharge(acct.UID, 0, false)
+			}
 			fail(acct.UID)
-			continue
+			if accountpolicy.CanRotate(delivery, len(tried), h.cfg.MaxRotate) && r.Context().Err() == nil {
+				continue
+			}
+			st.status = http.StatusServiceUnavailable
+			code := "upstream_result_unknown"
+			if delivery == accountpolicy.NotSent {
+				code = "proxy_unavailable"
+			}
+			setRequestError(st, code, code)
+			writeOpenAIError(w, st.status, code, code)
+			return
 		}
 		if status >= 400 {
 			if h.cfg.PromptGuard != nil && promptguard.IsBlocked(status, respBody) {
@@ -5827,6 +5847,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			writeOpenAIError(w, http.StatusForbidden, "upstream_account_restricted", bodyText)
 			return
 		}
+		st.chargePossible = true
 		var streamDenial string
 		rc = &chatRestrictionReader{ReadCloser: rc, denied: func(bodyText string) {
 			streamDenial = bodyText
@@ -5870,7 +5891,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			st.errorMessage = ""
 			return
 		}
-		resp, err := upstream.AggregateWithID(rc, upstreamHeaderID)
+		aggregateStats := newChatStatsReaderSince(rc, st.start)
+		resp, err := upstream.AggregateWithID(aggregateStats, upstreamHeaderID)
+		if v, ok := aggregateStats.CreditUsage(); ok {
+			st.creditsConsumed, st.creditSource = v, "upstream"
+		}
 		rc.Close()
 		if err != nil {
 			// 上游流解析失败：客户端还没看到任何输出，回 502 并告知原因。

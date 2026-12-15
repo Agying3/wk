@@ -166,14 +166,11 @@ func (a *Auth) RefreshShared(ctx context.Context, refresh func(Credentials) (Cre
 	return true, err
 }
 
-func (a *Auth) saveShared(store SharedAuthority, snapshot Credentials) error {
+func (a *Auth) saveShared(store SharedAuthority, snapshot Credentials, baseline string) error {
 	key, err := credentialKey(snapshot.FilePath)
 	if err != nil {
 		return err
 	}
-	a.mu.RLock()
-	baseline := a.sharedBaseline
-	a.mu.RUnlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	return store.Update(ctx, key, func(raw json.RawMessage) (json.RawMessage, error) {
@@ -237,4 +234,30 @@ func WithCredentialWrite(ctx context.Context, path string, fn func() error) erro
 		}
 		return json.Marshal(record)
 	})
+}
+
+// ReplaceVerified installs a verified token pair only if neither a refresh nor
+// a management operation changed the original credential. The caller holds
+// WithCredentialWrite and the pool's idle-account guard. No network I/O here.
+func (a *Auth) ReplaceVerified(before, next Credentials) error {
+	if before.FilePath == "" || next.FilePath != before.FilePath || before.UID != next.UID || before.Domain != next.Domain || before.EnterpriseID != next.EnterpriseID || next.AccessToken == "" || next.RefreshToken == "" {
+		return ErrSharedAccountChanged
+	}
+	a.saveMu.Lock()
+	defer a.saveMu.Unlock()
+	unlock := lockDeviceFile(before.FilePath)
+	defer unlock()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.UID != before.UID || a.Domain != before.Domain || a.EnterpriseID != before.EnterpriseID || a.AccessToken != before.AccessToken || a.RefreshToken != before.RefreshToken || a.ExpiresAt != before.ExpiresAt || a.Authority != before.Authority || a.FilePath != before.FilePath {
+		return ErrStaleCredentials
+	}
+	next.Nickname = a.Nickname
+	if err := writeCredentialLocked(&next, credentialDigest(before)); err != nil {
+		return err
+	}
+	a.AccessToken, a.RefreshToken, a.ExpiresAt = next.AccessToken, next.RefreshToken, next.ExpiresAt
+	a.Authority, a.DeviceID, a.DeviceProfile, a.ImportDisabled = next.Authority, next.DeviceID, next.DeviceProfile, next.ImportDisabled
+	a.sharedBaseline = credentialDigest(next)
+	return nil
 }

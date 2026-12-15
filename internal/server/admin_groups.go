@@ -260,8 +260,20 @@ func (h *Handler) adminAccountGroups(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求格式不正确"})
 			return
 		}
+		if source == provider.WorkBuddy {
+			h.accountAdminMu.Lock()
+			defer h.accountAdminMu.Unlock()
+			if st, ok := h.cfg.Pool.Status(uid); !ok || st.Deleting {
+				writeJSON(w, 409, map[string]string{"error": "account_changed"})
+				return
+			}
+		}
 		if err := h.setAccountGroupsChecked(uid, req.Groups); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if source == provider.WorkBuddy && h.finishManualGroups(uid) != nil {
+			writeJSON(w, 503, map[string]string{"error": "group_update_pending"})
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "groups": h.managedAccountGroups(uid, source)})

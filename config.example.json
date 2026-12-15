@@ -13,6 +13,7 @@
     "pass_directory": "/var/lib/workbuddy2api/raccoon/pass",
     "max_in_flight": 1,
     "collection_interval": "",
+    "renew_before": "10m",
     "recovery_interval": "30m"
   },
   "region": "cn",

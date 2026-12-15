@@ -88,6 +88,29 @@ func (t *Tx) Write(value json.RawMessage) error {
 	t.value = append(json.RawMessage(nil), value...)
 	return nil
 }
+
+// Related records are serialized by the already-locked primary key. They
+// share its commit and rollback, including when an older client rewrites only
+// the primary record. Callers must reserve a distinct key for each companion.
+func (t *Tx) Related(key string) (json.RawMessage, error) {
+	if key == "" || key == t.key || len(key) > 500 {
+		return nil, errors.New("invalid related coordination key")
+	}
+	var raw []byte
+	err := t.tx.QueryRowContext(t.ctx, `SELECT value FROM wb2api_coordination_state WHERE domain=$1 AND key=$2`, t.domain, key).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return raw, err
+}
+func (t *Tx) WriteRelated(key string, value json.RawMessage) error {
+	if key == "" || key == t.key || len(key) > 500 || !json.Valid(value) {
+		return errors.New("invalid related coordination record")
+	}
+	_, err := t.tx.ExecContext(t.ctx, `INSERT INTO wb2api_coordination_state AS s(domain,key,value,revision) VALUES($1,$2,$3::jsonb,1)
+        ON CONFLICT(domain,key) DO UPDATE SET value=EXCLUDED.value,revision=s.revision+1 WHERE s.value IS DISTINCT FROM EXCLUDED.value`, t.domain, key, string(value))
+	return err
+}
 func (t *Tx) CommitCurrent() error { return t.tx.Commit() }
 func (t *Tx) Commit(value json.RawMessage) error {
 	if err := t.Write(value); err != nil {

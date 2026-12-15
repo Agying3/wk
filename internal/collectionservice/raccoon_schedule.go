@@ -12,8 +12,8 @@ import (
 // ScheduleRaccoon runs on the background owner. Only an actual refresh
 // advances the resource clock, so a rejected job is due on the next tick.
 func ScheduleRaccoon(ctx context.Context, rt *rr.Runtime, manager *collection.Manager, a *rr.Account, now time.Time) error {
-	if a.NextRecoveryAt > 0 && a.NextRecoveryAt <= now.Unix() {
-		if manager != nil {
+	run := func(paced bool, fn func() error) error {
+		if paced && manager != nil {
 			if err := manager.WaitRequest(ctx); err != nil {
 				return err
 			}
@@ -23,7 +23,13 @@ func ScheduleRaccoon(ctx context.Context, rt *rr.Runtime, manager *collection.Ma
 			return err
 		}
 		defer done()
-		return rt.CheckRecovery(ctx, a.ID)
+		return fn()
+	}
+	if a.RenewAttempt != "" || a.RenewDue(now) {
+		return run(a.RenewAttempt == "", func() error { return rt.Renew(ctx, a.ID, false) })
+	}
+	if a.NextRecoveryAt > 0 && a.NextRecoveryAt <= now.Unix() {
+		return run(true, func() error { return rt.CheckRecovery(ctx, a.ID) })
 	}
 	if rt.AutoInterval <= 0 || !a.Enabled || a.Deleted || a.AuthFailed || a.Expires <= now.Unix() || a.LimitUntil > now.Unix() {
 		return nil
@@ -37,17 +43,12 @@ func ScheduleRaccoon(ctx context.Context, rt *rr.Runtime, manager *collection.Ma
 		return a.Leases["refresh/"+name] == 0 && (last == 0 || now.Sub(time.Unix(last, 0)) >= rt.AutoInterval)
 	}
 	refresh := func(name string) error {
-		if manager != nil {
-			if err := manager.WaitRequest(ctx); err != nil {
-				return err
+		return run(false, func() error {
+			if manager != nil {
+				return rt.RefreshPaced(ctx, a.ID, name, false, manager.WaitRequest)
 			}
-		}
-		done, e := lifecycle.Default.EnterContext(ctx)
-		if e != nil {
-			return e
-		}
-		defer done()
-		return rt.Refresh(ctx, a.ID, name, false)
+			return rt.Refresh(ctx, a.ID, name, false)
+		})
 	}
 	stop := func(err error) bool {
 		if err == nil {
@@ -71,8 +72,7 @@ func ScheduleRaccoon(ctx context.Context, rt *rr.Runtime, manager *collection.Ma
 			}
 			continue
 		}
-		switch manager.Snapshot(uid, name).State {
-		case "queued", "running", "backoff":
+		if !manager.Snapshot(uid, name).CanSchedule() {
 			continue
 		}
 		resources = append(resources, name)

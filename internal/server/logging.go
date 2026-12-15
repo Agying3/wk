@@ -214,7 +214,10 @@ type chatStat struct {
 	// spendHook 影子扣减回调（handler 注入 Pool.SpendCredits）：请求成功
 	// 且费用已知（upstream/estimated）时按实际金额扣减，供选号均衡。
 	// nil = 不扣（单测未注入 Pool 的场景）。
-	spendHook func(uid string, amount float64)
+	spendHook          func(uid string, amount float64)
+	chargeHook         func(string, float64, bool)
+	releaseChargeLease func()
+	chargePossible     bool
 
 	logged bool
 }
@@ -295,6 +298,9 @@ func (s *chatStat) done() {
 	}
 	success := status >= 200 && status < 300
 	outputTokens := maxInt(s.toks, 0)
+	if s.creditSource == "" && !success && s.chargePossible {
+		s.creditSource = "unknown"
+	}
 	if s.creditSource == "" {
 		if estimated, ok := s.creditPolicy.Estimate(s.inputTokens, outputTokens, s.cacheRead); ok {
 			s.creditsConsumed = estimated
@@ -303,12 +309,18 @@ func (s *chatStat) done() {
 			s.creditSource = "unknown"
 		}
 	}
-	s.finishTraffic(status, elapsed)
-	// 影子扣减：成功请求且费用已知时喂给选号均衡（负反馈）。失败请求不扣
-	// ——上游对失败请求也不收费；unknown 也跳过，宁可不均衡也不错扣。
-	if s.spendHook != nil && success && s.creditSource != "unknown" && s.uid != "" {
+	// Close the accounting window before releasing the slot. Traffic and log
+	// stores can be slow and must not retain capacity after settlement.
+	if s.chargeHook != nil && (success || s.chargePossible) && s.uid != "" {
+		s.chargeHook(s.uid, s.creditsConsumed, s.creditSource == "upstream" || success && s.creditSource == "estimated")
+	} else if s.spendHook != nil && success && s.creditSource != "unknown" && s.uid != "" {
 		s.spendHook(s.uid, s.creditsConsumed)
 	}
+	if s.releaseChargeLease != nil {
+		s.releaseChargeLease()
+		s.releaseChargeLease = nil
+	}
+	s.finishTraffic(status, elapsed)
 	requestMetrics.requests.Add(1)
 	if success {
 		requestMetrics.successes.Add(1)

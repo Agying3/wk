@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"workbuddy2api/internal/accountpolicy"
 	rr "workbuddy2api/internal/raccoonruntime"
 
 	"workbuddy2api/internal/auth"
@@ -99,7 +100,7 @@ func (s *Service) refresh(ctx context.Context, a *auth.Auth, rejectedToken strin
 	if rejectedToken != "" && before.AccessToken != rejectedToken {
 		return nil
 	}
-	if rejectedToken == "" && !a.NeedsRefresh(10*time.Minute) {
+	if rejectedToken == "" && !a.NeedsRefresh(accountpolicy.DefaultRenewBefore) {
 		return nil
 	}
 	if before.RefreshToken == "" {
@@ -108,7 +109,13 @@ func (s *Service) refresh(ctx context.Context, a *auth.Auth, rejectedToken strin
 	copy := frozen(before)
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	if err := s.read(ctx, func() error { return s.Upstream.RefreshTokenContext(ctx, copy) }); err != nil {
+	if err := s.Manager.WaitRequest(ctx); err != nil {
+		return err
+	}
+	if s.Pool.IsDisabled(before.UID) || !s.current(a, before) {
+		return obsolete()
+	}
+	if err := s.Upstream.RefreshTokenContext(ctx, copy); err != nil {
 		return classify(err)
 	}
 	s.AccountLock.Lock()
@@ -132,9 +139,7 @@ func (s *Service) run(ctx context.Context, t collection.Target, previous collect
 		if s.Raccoon == nil {
 			return nil, obsolete()
 		}
-		if e := s.read(ctx, func() error {
-			return s.Raccoon.Refresh(ctx, id, t.Resource, collection.IncludesDisabled(ctx))
-		}); e != nil {
+		if e := s.Raccoon.RefreshPaced(ctx, id, t.Resource, collection.IncludesDisabled(ctx), s.Manager.WaitRequest); e != nil {
 			f := rr.Failure(e)
 			return nil, &collection.Failure{Kind: f.Code, Message: f.Code, Retryable: f.Code == "account_busy" || f.Code == "raccoon_network_error" || f.Code == "raccoon_upstream_error" || f.Code == "proxy_unavailable"}
 		}
@@ -176,7 +181,7 @@ func (s *Service) runOnce(ctx context.Context, t collection.Target, previous col
 		return nil, obsolete()
 	}
 	if t.Resource == "credential" {
-		if !s.Pool.IsDisabled(t.UID) && a.NeedsRefresh(10*time.Minute) {
+		if !s.Pool.IsDisabled(t.UID) && a.NeedsRefresh(accountpolicy.DefaultRenewBefore) {
 			if err := s.refresh(ctx, a, ""); err != nil {
 				return nil, err
 			}
@@ -190,7 +195,7 @@ func (s *Service) runOnce(ctx context.Context, t collection.Target, previous col
 	if t.Resource == "tasks" && a.Region() == auth.RegionGlobal {
 		return nil, &collection.Failure{Kind: "unsupported", Message: "海外版无此成长任务体系", Skip: true}
 	}
-	if a.NeedsRefresh(10*time.Minute) && !s.Pool.IsDisabled(t.UID) {
+	if a.NeedsRefresh(accountpolicy.DefaultRenewBefore) && !s.Pool.IsDisabled(t.UID) {
 		if err := s.refresh(ctx, a, ""); err != nil {
 			return nil, err
 		}
@@ -204,6 +209,10 @@ func (s *Service) runOnce(ctx context.Context, t collection.Target, previous col
 	var err error
 	switch t.Resource {
 	case "balance":
+		read, ok := s.Pool.BeginBalance(a)
+		if !ok {
+			return nil, &collection.Failure{Kind: "account_busy", Message: "账号正在结算，请稍后重试", Retryable: true}
+		}
 		var v upstream.ResourceUsage
 		err = s.read(ctx, func() error { var e error; v, e = s.Upstream.UserResourceDetailsContext(ctx, copy); return e })
 		value = v
@@ -213,7 +222,9 @@ func (s *Service) runOnce(ctx context.Context, t collection.Target, previous col
 			if !s.current(a, initial) {
 				err = obsolete()
 			} else {
-				s.Pool.SetCreditDetail(t.UID, pool.CreditDetail{Remaining: v.Remaining, CapacitySize: v.CapacitySize, CapacityRemain: v.CapacityRemain, CapacityUsed: v.CapacityUsed, CycleCapacitySize: v.CycleCapacitySize, CycleCapacityRemain: v.CycleCapacityRemain, CycleCapacityUsed: v.CycleCapacityUsed})
+				if !s.Pool.CommitBalance(read, pool.CreditDetail{Remaining: v.Remaining, CapacitySize: v.CapacitySize, CapacityRemain: v.CapacityRemain, CapacityUsed: v.CapacityUsed, CycleCapacitySize: v.CycleCapacitySize, CycleCapacityRemain: v.CycleCapacityRemain, CycleCapacityUsed: v.CycleCapacityUsed}) {
+					err = &collection.Failure{Kind: "account_busy", Message: "余额采集与消费重叠，请重新采集", Retryable: true}
+				}
 			}
 			s.AccountLock.Unlock()
 			a.Unlock()

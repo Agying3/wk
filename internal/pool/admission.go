@@ -303,6 +303,7 @@ func (p *Pool) recommendRouteLocked(model string, r RouteRequest, tried, allow m
 		}
 		load := service.Seconds() * float64(e.inFlight.Load()+1) / float64(max(1, p.maxInFlight))
 		load += .25*float64(hot)*p.admission.LeaseMin.Seconds() + .1*float64(active)
+		load /= e.policy.WeightFactor()
 		if load < score || (load == score && best != "" && e.lastUsed.Before(p.byUID[best].lastUsed)) {
 			best, score = uid, load
 		}

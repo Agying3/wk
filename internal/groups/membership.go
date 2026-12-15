@@ -11,6 +11,20 @@ import (
 )
 
 var ErrInvalidMembership = errors.New("invalid account groups")
+var ErrMembershipChanged = errors.New("account_groups_changed")
+
+// EqualMemberships compares group sets without mutating caller inputs.
+func EqualMemberships(a, b []string) bool {
+	left, right := slices.Clone(a), slices.Clone(b)
+	slices.Sort(left)
+	slices.Sort(right)
+	return slices.Equal(slices.Compact(left), slices.Compact(right))
+}
+
+// ResumeAccountGroups never replaces an existing administrator assignment.
+func (s *Store) ResumeAccountGroups(uid, source, region string, names []string) error {
+	return s.changeAccountGroups(uid, source, region, names, "resume")
+}
 
 // changeMemberships reads and writes the membership authority in one transaction.
 // An overlap peer must not merge a previously loaded file snapshot into a later
@@ -67,13 +81,20 @@ func (s *Store) membershipForChange(uid string, implicitDefault bool) []string {
 // merging one composite account's current memberships. Account existence and
 // the CodeArts disable-first transition remain the management caller's job.
 func (s *Store) ChangeAccountGroups(uid, source, region string, names []string, mode string) error {
+	if mode != "replace" && mode != "append" && mode != "add" && mode != "remove" {
+		return ErrInvalidMembership
+	}
+	return s.changeAccountGroups(uid, source, region, names, mode)
+}
+
+func (s *Store) changeAccountGroups(uid, source, region string, names []string, mode string) error {
 	if uid == "" || source != provider.WorkBuddy && source != provider.CodeArts && source != provider.Raccoon {
 		return ErrInvalidMembership
 	}
 	if mode == "add" {
 		mode = "append"
 	}
-	if mode != "replace" && mode != "append" && mode != "remove" {
+	if mode != "replace" && mode != "append" && mode != "remove" && mode != "resume" {
 		return ErrInvalidMembership
 	}
 	return s.changeMemberships(func(current *Store) (map[string][]string, error) {
@@ -90,7 +111,7 @@ func (s *Store) ChangeAccountGroups(uid, source, region string, names []string, 
 		before := current.membershipForChange(uid, source == provider.WorkBuddy)
 		var candidate []string
 		switch mode {
-		case "replace":
+		case "replace", "resume":
 			candidate = targets
 		case "append":
 			candidate = append(slices.Clone(before), targets...)
@@ -116,6 +137,12 @@ func (s *Store) ChangeAccountGroups(uid, source, region string, names []string, 
 			if source == provider.CodeArts && name == DefaultGroup || !RegionCompatible(groupRegion, region) {
 				return nil, fmt.Errorf("%w: incompatible group %s", ErrInvalidMembership, name)
 			}
+		}
+		if existing, exists := current.accountOf[uid]; mode == "resume" && exists {
+			if !EqualMemberships(existing, candidate) {
+				return nil, ErrMembershipChanged
+			}
+			return nil, nil
 		}
 		if existing, exists := current.accountOf[uid]; exists && slices.Equal(existing, candidate) {
 			return nil, nil

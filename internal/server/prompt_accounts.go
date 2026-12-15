@@ -91,11 +91,12 @@ func (h *Handler) promptSession(parent context.Context, item promptguard.Case) p
 	}
 	model, parseErr := provider.Parse(item.Model)
 	if parseErr == nil && model.Provider == provider.CodeArts {
-		return h.codeArtsPromptSession(parent,item,model.Native)
+		return h.codeArtsPromptSession(parent, item, model.Native)
 	}
 	if parseErr != nil || model.Provider != provider.WorkBuddy {
 		return failed("provider_not_supported")
 	}
+	item.Model = upstream.NormalizeModelID(item.Model)
 	if h.cfg.Pool == nil || h.cfg.Upstream == nil {
 		return failed("upstream_unavailable")
 	}
@@ -218,6 +219,9 @@ func (h *Handler) promptSession(parent context.Context, item promptguard.Case) p
 					attempted = true
 					rc, status, raw, _, err := h.cfg.Upstream.ChatStreamPreparedWithPolicy(requestCtx, a, body, upstream.StreamPolicy{Total: 45 * time.Second, Idle: 20 * time.Second})
 					if err != nil {
+						if !errors.Is(err, upstream.ErrNoProxyNode) {
+							h.cfg.Pool.RecordCharge(a.UID, 0, false)
+						}
 						if errors.Is(err, context.DeadlineExceeded) {
 							return unknown(status, "request_timeout")
 						}
@@ -238,7 +242,13 @@ func (h *Handler) promptSession(parent context.Context, item promptguard.Case) p
 						}
 						return unknown(status, "upstream_error")
 					}
-					return classifyPromptStream(rc)
+					stats := newChatStatsReaderSince(rc, time.Now())
+					outcome := classifyPromptStream(stats)
+					amount, known := stats.CreditUsage()
+					if known || outcome.Outcome != "blocked" {
+						h.cfg.Pool.RecordCharge(a.UID, amount, known)
+					}
+					return outcome
 				}
 				return promptguard.ProbeSession{Probe: probe, Close: close, Selection: selection}
 			}

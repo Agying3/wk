@@ -26,6 +26,9 @@ type accountReference struct {
 // The old /status and uid routes keep their WorkBuddy-only semantics.
 // The existing batch registration dispatches composite references itself.
 func (h *Handler) registerAccountRegistry(mux *http.ServeMux) {
+	mux.HandleFunc("POST /admin/providers/workbuddy/accounts/reauthorize/preview", h.withFrontend(h.workBuddyReauthorize))
+	mux.HandleFunc("POST /admin/providers/workbuddy/accounts/reauthorize", h.withFrontend(h.workBuddyReauthorize))
+	mux.HandleFunc("PUT /admin/providers/workbuddy/accounts/{id}/scheduling", h.withFrontend(h.workBuddyScheduling))
 	mux.HandleFunc("GET /admin/accounts", h.withFrontend(h.accountRegistryList))
 	mux.HandleFunc("GET /admin/accounts/{provider}/{account_id}", h.withFrontend(h.accountRegistryDetail))
 	mux.HandleFunc("PATCH /admin/accounts/{provider}/{account_id}", h.withFrontend(h.accountRegistryPatch))
@@ -147,13 +150,19 @@ func (h *Handler) workBuddyRegistryRow(s pool.Status) map[string]any {
 	state, reason := "available", ""
 	switch {
 	case s.Disabled:
-		state, reason = "disabled", "manually_disabled"
+		state, reason = "disabled", workBuddyDisabledReason(s)
 	case !s.AuthUntil.IsZero() && time.Now().Before(s.AuthUntil):
 		state, reason = "unavailable", "authentication_isolated"
-	case s.Cooling:
-		state, reason = "cooldown", s.CoolKind
 	case time.Now().Before(s.BreakerUntil):
 		state, reason = "cooldown", "circuit_breaker"
+	case s.Cooling:
+		state, reason = "cooldown", s.CoolKind
+	case s.Scheduling.Block("", s.EffectiveCredits, s.CreditUpdatedAt > 0 && s.UnknownCharges == 0, false) != "":
+		state, reason = "unavailable", "reserve_credits"
+	}
+	name := s.Label
+	if name == "" {
+		name = s.Nickname
 	}
 	modelCooldowns := map[string]any{}
 	for model, cooldown := range s.ModelCooldowns {
@@ -161,7 +170,11 @@ func (h *Handler) workBuddyRegistryRow(s pool.Status) map[string]any {
 	}
 	return map[string]any{
 		"provider": provider.WorkBuddy, "account_id": s.UID, "uid": s.UID,
-		"name": s.Nickname, "label": s.Nickname, "nickname": s.Nickname,
+		"name": name, "label": s.Label, "nickname": s.Nickname,
+		"disabled_reason": workBuddyDisabledReason(s), "pending_groups": s.PendingGroups,
+		"weight": s.Scheduling.WeightFactor(), "policy_revision": s.PolicyRevision, "disabled_models": s.Scheduling.DisabledModels, "reserve_credits": s.Scheduling.ReserveCredits,
+		"unknown_charges": s.UnknownCharges, "balance_known": s.CreditUpdatedAt > 0 && s.UnknownCharges == 0,
+		"renewable": s.HasRefresh, "available": state == "available",
 		"region": s.Region, "enabled": !s.Disabled, "state": state,
 		"availability": state, "availability_reason": reason,
 		"groups": []string{}, "models": []string{},
@@ -175,7 +188,7 @@ func (h *Handler) workBuddyRegistryRow(s pool.Status) map[string]any {
 		"auth_until": s.AuthUntil, "disabled": s.Disabled, "success_count": s.SuccessCount, "err_total": s.ErrTotal,
 		"risk_strikes": s.RiskStrikes, "last_success": s.LastSuccessTime, "last_err": s.LastErrTime, "last_error_at": s.LastErrTime,
 		"breaker_fails": s.BreakerFails, "breaker_until": s.BreakerUntil,
-		"capabilities": map[string]any{"actions": []string{"enable", "disable", "groups", "delete", "clear-cooldown"}, "label": false, "manual_models": false},
+		"capabilities": map[string]any{"actions": workBuddyActions(s), "label": !s.Deleting, "manual_models": false, "scheduling": !s.Deleting, "online_actions": true},
 	}
 }
 
@@ -334,10 +347,11 @@ func (h *Handler) accountRegistryDetail(w http.ResponseWriter, r *http.Request) 
 }
 
 type registryPatch struct {
-	Enabled *bool     `json:"enabled"`
-	Label   *string   `json:"label"`
-	Models  *[]string `json:"models"`
-	Groups  *[]string `json:"groups"`
+	Enabled        *bool     `json:"enabled"`
+	PolicyRevision string    `json:"policy_revision,omitempty"`
+	Label          *string   `json:"label"`
+	Models         *[]string `json:"models"`
+	Groups         *[]string `json:"groups"`
 }
 
 func decodeRegistryPatch(w http.ResponseWriter, r *http.Request) (registryPatch, bool) {
@@ -364,6 +378,10 @@ func (h *Handler) accountRegistryPatch(w http.ResponseWriter, r *http.Request) {
 	}
 	p, ok := decodeRegistryPatch(w, r)
 	if !ok {
+		return
+	}
+	if ref.Provider != provider.WorkBuddy && p.PolicyRevision != "" {
+		writeJSON(w, 400, map[string]string{"error": "invalid_account_patch"})
 		return
 	}
 	if ref.Provider == provider.Raccoon {
@@ -410,8 +428,13 @@ func (h *Handler) accountRegistryPatch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
-		if p.Label != nil || p.Models != nil {
-			writeJSON(w, 400, map[string]string{"error": "unsupported_account_patch", "detail": "WorkBuddy 备注与模型配置请使用现有专用入口"})
+		if p.Label != nil && len(*p.Label) <= 200 && p.PolicyRevision != "" && p.Models == nil && p.Groups == nil && p.Enabled == nil {
+			label := strings.TrimSpace(*p.Label)
+			h.saveWorkBuddyPolicy(w, ref.AccountID, p.PolicyRevision, nil, &label)
+			return
+		}
+		if p.Label != nil || p.Models != nil || p.PolicyRevision != "" {
+			writeJSON(w, 400, map[string]string{"error": "unsupported_account_patch", "detail": "请单独提交备注和当前版本，模型请在调度设置中修改"})
 			return
 		}
 		if _, err := h.registryAccount(r.Context(), ref); err != nil {
@@ -565,6 +588,9 @@ func (h *Handler) validateRegistryGroups(ref accountReference, names []string) e
 
 func (h *Handler) registryLocalAction(r *http.Request, ref accountReference, action string, names []string, mode string) error {
 	if ref.Provider == provider.Raccoon {
+		if action == "clear-local" {
+			action = "clear-cooldown"
+		}
 		return h.raccoonAction(r, ref.AccountID, action, names, mode)
 	}
 	if action == "groups" || action == "delete" {
@@ -640,6 +666,8 @@ func (h *Handler) registryLocalAction(r *http.Request, ref accountReference, act
 		h.cfg.Pool.Disable(ref.AccountID, "manual disabled")
 	case "clear-cooldown":
 		ok = h.cfg.Pool.ClearCooldown(ref.AccountID)
+	case "clear-local":
+		ok = h.cfg.Pool.ClearLocal(ref.AccountID)
 	default:
 		return &registryActionError{400, "unsupported_account_action", false}
 	}
@@ -688,10 +716,37 @@ func (h *Handler) registryChangeGroups(r *http.Request, ref accountReference, ta
 		}
 		region = account.Region()
 	}
+	if ref.Provider == provider.WorkBuddy {
+		h.accountAdminMu.Lock()
+		defer h.accountAdminMu.Unlock()
+		if st, ok := h.cfg.Pool.Status(ref.AccountID); !ok || st.Deleting {
+			return codeartsruntime.ErrNotFound
+		}
+	}
 	if err := h.cfg.Groups.ChangeAccountGroups(ref.AccountID, ref.Provider, region, targets, mode); err != nil {
 		if errors.Is(err, groups.ErrInvalidMembership) {
 			return codeartsruntime.ErrModels
 		}
+		return codeartsruntime.ErrAuthority
+	}
+	if ref.Provider == provider.WorkBuddy {
+		return h.finishManualGroups(ref.AccountID)
+	}
+	return nil
+}
+
+// All WorkBuddy group mutation paths hold accountAdminMu before calling this.
+// A deliberate manual assignment may replace the original import targets.
+func (h *Handler) finishManualGroups(uid string) error {
+	st, ok := h.cfg.Pool.Status(uid)
+	if !ok || h.cfg.Pool.SharedError() != nil {
+		return codeartsruntime.ErrAuthority
+	}
+	if len(st.PendingGroups) == 0 {
+		return nil
+	}
+	_, registered, err := h.cfg.Groups.RegisteredMembership(uid)
+	if err != nil || !registered || !h.cfg.Pool.CompleteGroups(uid, st.PendingGroups) || h.cfg.Pool.SharedError() != nil || h.cfg.Pool.FlushWithError() != nil {
 		return codeartsruntime.ErrAuthority
 	}
 	return nil

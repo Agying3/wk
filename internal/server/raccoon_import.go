@@ -1,10 +1,7 @@
 package server
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
-	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -21,6 +18,9 @@ import (
 // directly or nested in document when the operator overrides the groups.
 type raccoonImportBody struct {
 	transferGroups [][]string
+	UpdateExisting bool              `json:"update_existing,omitempty"`
+	AppendGroups   bool              `json:"append_groups,omitempty"`
+	Label          string            `json:"override_label,omitempty"`
 	Accounts       []json.RawMessage `json:"accounts"`
 	Groups         []string          `json:"groups"`
 	Document       json.RawMessage   `json:"document"`
@@ -44,7 +44,7 @@ func parseRaccoonImport(raw []byte) (raccoonImportBody, bool) {
 		for k := range fields {
 			switch k {
 			case "accounts", "groups", "document", "version", "realm", "count", "exported_at":
-			case "documents":
+			case "documents", "update_existing", "append_groups", "override_label":
 				if !allowBatch {
 					return false
 				}
@@ -62,14 +62,14 @@ func parseRaccoonImport(raw []byte) (raccoonImportBody, bool) {
 		_, hasGroups := fields["groups"]
 		_, hasAccounts := fields["accounts"]
 		if _, batch := fields["documents"]; batch {
-			return len(dst.Documents) > 0 && len(dst.Documents) <= 100 &&
+			return len(dst.Documents) > 0 && len(dst.Documents) <= 1000 &&
 				!hasAccounts && dst.Document == nil && !v && !r && !c && !at
 		}
 		if dst.Document != nil && hasAccounts {
 			return false
 		}
 		if v || r || c || at {
-			if hasGroups {
+			if hasGroups || dst.UpdateExisting || dst.AppendGroups || dst.Label != "" {
 				return false
 			}
 			return dst.Version != nil && *dst.Version == 1 && dst.Realm == "raccoon" && dst.Count != nil && *dst.Count == len(dst.Accounts) && dst.Document == nil
@@ -94,7 +94,7 @@ func parseRaccoonImport(raw []byte) (raccoonImportBody, bool) {
 			}
 			rows = inner.Accounts
 		}
-		if len(rows) == 0 || len(b.Accounts)+len(rows) > 100 {
+		if len(rows) == 0 || len(b.Accounts)+len(rows) > 1000 {
 			return b, false
 		}
 		b.Accounts = append(b.Accounts, rows...)
@@ -105,9 +105,14 @@ func parseRaccoonImport(raw []byte) (raccoonImportBody, bool) {
 			return b, false
 		}
 		inner.Groups = b.Groups
+		inner.UpdateExisting, inner.AppendGroups, inner.Label = b.UpdateExisting, b.AppendGroups, b.Label
 		b = inner
 	}
-	return b, len(b.Accounts) > 0 && len(b.Accounts) <= 100
+	b.Label = strings.TrimSpace(b.Label)
+	if b.UpdateExisting && (len(b.Groups) != 0 || b.AppendGroups || b.Label != "") || b.Label != "" && (len(b.Accounts) != 1 || len(b.Label) > 200) || b.AppendGroups && len(b.Groups) == 0 {
+		return b, false
+	}
+	return b, len(b.Accounts) > 0 && len(b.Accounts) <= 1000
 }
 
 type raccoonImportItem struct {
@@ -124,11 +129,10 @@ type raccoonImportItem struct {
 	Reserve        *float64        `json:"reserve_credits"`
 	Disabled       []string        `json:"disabled_models"`
 	// These fields are accepted for compatibility and never enter storage.
-	Phone        string   `json:"phone"`
-	DeviceState  string   `json:"device_state"`
-	Points       *float64 `json:"points"`
-	Email        string   `json:"email"`
-	RefreshToken string   `json:"refresh_token"`
+	Phone       string   `json:"phone"`
+	DeviceState string   `json:"device_state"`
+	Points      *float64 `json:"points"`
+	Email       string   `json:"email"`
 }
 
 func parseRaccoonItem(raw json.RawMessage, reauthorize bool) (raccoonImportItem, error) {
@@ -147,8 +151,8 @@ func parseRaccoonItem(raw json.RawMessage, reauthorize bool) (raccoonImportItem,
 	}
 	for k := range fields {
 		switch k {
-		case "access_token", "device_id", "uid", "client_device_id", "expires_at":
-		case "label", "nickname", "note", "group", "proxy_slot", "weight", "reserve_credits", "disabled_models", "email", "refresh_token", "phone", "device_state", "points":
+		case "access_token", "device_id", "uid", "client_device_id", "expires_at", "refresh_token":
+		case "label", "nickname", "note", "group", "proxy_slot", "weight", "reserve_credits", "disabled_models", "email", "phone", "device_state", "points":
 			if reauthorize {
 				delete(fields, k)
 			}
@@ -200,33 +204,8 @@ func (item raccoonImportItem) checkExpiry(exp int64) error {
 }
 
 func (item raccoonImportItem) policy() (rr.Scheduling, error) {
-	var p rr.Scheduling
-	invalid := rc.Fail(400, "invalid_raccoon_policy")
-	if item.Weight != nil {
-		if *item.Weight <= 0 || *item.Weight > 1e6 {
-			return p, invalid
-		}
-		p.Weight = *item.Weight
-	}
-	if item.Reserve != nil && *item.Reserve < 0 || len(item.Disabled) > 1000 {
-		return p, invalid
-	}
-	p.ReserveCredits = item.Reserve
-	seen := map[string]bool{}
-	for _, name := range item.Disabled {
-		name = strings.TrimPrefix(strings.TrimSpace(name), "raccoon/")
-		m, e := provider.Parse("raccoon/" + name)
-		if e != nil || len(name) > 256 || m.Native != name {
-			return p, invalid
-		}
-		if !seen[name] {
-			p.DisabledModels = append(p.DisabledModels, name)
-			seen[name] = true
-		}
-	}
-	return p, nil
+	return (schedulingInput{Weight: item.Weight, Reserve: item.Reserve, Disabled: item.Disabled}).providerPolicy(provider.Raccoon)
 }
-
 func (known raccoonGroupSet) targets(overrides []string, source string) ([]string, bool, error) {
 	if len(overrides) > 0 {
 		return overrides, false, nil
@@ -257,10 +236,12 @@ type raccoonImportRow struct {
 	Groups     []string `json:"groups,omitempty"`
 	Slot       string   `json:"proxy_slot,omitempty"`
 	Warnings   []string `json:"warnings,omitempty"`
+	Renewable  bool     `json:"renewable,omitempty"`
 	credential rc.Credential
 	exportUID  json.RawMessage
 	label      string
 	policy     rr.Scheduling
+	expected   string
 	resume     bool
 }
 
@@ -269,7 +250,8 @@ func (h *Handler) planRaccoonImport(body raccoonImportBody, known raccoonGroupSe
 	pending := map[string]int{}
 	rows := make([]raccoonImportRow, len(body.Accounts))
 	ready := 0
-	needsConfirmation := len(body.Documents) > 0
+	needsConfirmation := len(body.Documents) > 0 || body.UpdateExisting || body.AppendGroups || body.Label != ""
+	replace = replace || body.UpdateExisting
 	now := time.Now()
 	for i, raw := range body.Accounts {
 		targets := body.Groups
@@ -281,18 +263,47 @@ func (h *Handler) planRaccoonImport(body raccoonImportBody, known raccoonGroupSe
 		row.Status = "failed"
 		item, err := parseRaccoonItem(raw, replace)
 		if err == nil {
-			row.ID, row.Expiry, _, err = item.ImportIdentity(now, item.UID)
+			var uid string
+			row.ID, row.Expiry, uid, err = item.ImportIdentity(now, item.UID)
+			if existing := accounts[row.ID]; err == nil && body.UpdateExisting && existing != nil && uid != "" && existing.ExportUID != "" && uid != existing.ExportUID {
+				err = rc.Fail(409, "identity_mismatch")
+			}
 		}
 		if err == nil {
 			err = item.checkExpiry(row.Expiry)
 		}
 		existing := accounts[row.ID]
+		if err == nil && body.UpdateExisting {
+			switch {
+			case existing == nil || existing.Deleted:
+				row.Status, row.Code = "skipped", "account_not_found"
+				continue
+			case seen[row.ID]:
+				row.Status, row.Code = "skipped", "account_exists"
+				continue
+			case existing.Renewable && item.RefreshToken == "":
+				err = rc.Fail(409, "refresh_missing")
+			case existing.Expires > row.Expiry && !existing.AuthFailed:
+				err = rc.Fail(409, "older_credential")
+			default:
+				row.expected = existing.ImportRevision()
+				row.Warnings = append(row.Warnings, "replace_authorization")
+			}
+		}
 		if err == nil && !replace && !seen[row.ID] && existing != nil && !existing.Enabled && !existing.Deleted && existing.Version > 0 && len(existing.PendingGroups) > 0 {
 			row.resume = true
 			row.Groups = existing.PendingGroups
 			err = known.validate(row.Groups)
-			if err == nil && len(targets) > 0 && !slices.Equal(targets, row.Groups) {
+			if err == nil && len(targets) > 0 && !groups.EqualMemberships(targets, row.Groups) {
 				err = rc.Fail(409, "pending_groups_changed")
+			}
+			if err == nil {
+				current, registered, membershipErr := h.cfg.Groups.RegisteredMembership(provider.GroupKey(provider.Raccoon, row.ID))
+				if membershipErr != nil {
+					err = rc.Fail(503, "group_store_unavailable")
+				} else if registered && !groups.EqualMemberships(current, row.Groups) {
+					err = rc.Fail(409, "pending_groups_changed")
+				}
 			}
 			row.Warnings = append(row.Warnings, "resume_groups")
 		}
@@ -305,7 +316,19 @@ func (h *Handler) planRaccoonImport(body raccoonImportBody, known raccoonGroupSe
 			row.policy, err = item.policy()
 			if err == nil {
 				var fallback bool
-				row.Groups, fallback, err = known.targets(targets, item.Group)
+				if body.AppendGroups {
+					row.Groups, fallback, err = known.targets(nil, item.Group)
+					for _, g := range targets {
+						if !slices.Contains(row.Groups, g) {
+							row.Groups = append(row.Groups, g)
+						}
+					}
+					if err == nil {
+						err = known.validate(row.Groups)
+					}
+				} else {
+					row.Groups, fallback, err = known.targets(targets, item.Group)
+				}
 				if err == nil && len(body.transferGroups) > 0 {
 					err = known.validate(row.Groups)
 				}
@@ -313,9 +336,6 @@ func (h *Handler) planRaccoonImport(body raccoonImportBody, known raccoonGroupSe
 					needsConfirmation = true
 					row.Warnings = append(row.Warnings, "group_fallback")
 				}
-			}
-			if item.RefreshToken != "" {
-				row.Warnings = append(row.Warnings, "refresh_ignored")
 			}
 			if err == nil && item.ProxySlot != "" {
 				if h.raccoonImportSlot(row.ID, row.Groups, item.ProxySlot, false, pending[item.ProxySlot]) {
@@ -331,7 +351,11 @@ func (h *Handler) planRaccoonImport(body raccoonImportBody, known raccoonGroupSe
 			continue
 		}
 		row.Status = "new"
+		row.Renewable = item.RefreshToken != "" && !row.resume
 		row.credential, row.label = item.Credential, item.Label
+		if body.Label != "" {
+			row.label = body.Label
+		}
 		row.exportUID = item.UID
 		seen[row.ID] = true
 		ready++
@@ -342,17 +366,19 @@ func (h *Handler) planRaccoonImport(body raccoonImportBody, known raccoonGroupSe
 // Bind a confirmation to the exact input and all resolved outcomes. There is
 // no credential cache, and no process-local preview session to lose at handoff.
 func raccoonPreviewID(raw []byte, rows []raccoonImportRow) string {
-	h := sha256.New()
-	h.Write(raw)
-	h.Write([]byte{0})
-	_ = json.NewEncoder(h).Encode(rows)
-	return hex.EncodeToString(h.Sum(nil))
+	var revisions []string
+	for _, row := range rows {
+		if row.expected != "" {
+			revisions = append(revisions, row.expected)
+		}
+	}
+	return importDigest(raw, rows, revisions...)
 }
 
 func (h *Handler) commitRaccoonRow(r *http.Request, row *raccoonImportRow, replace string) error {
 	var err error
 	if !row.resume {
-		_, err = h.cfg.Raccoon.ImportPending(r.Context(), row.credential, row.label, replace, row.policy, row.exportUID, row.Groups)
+		_, err = h.cfg.Raccoon.ImportChecked(r.Context(), row.credential, row.label, replace, row.policy, row.exportUID, row.Groups, row.expected)
 	}
 	if err != nil && rr.Failure(err).Code == "previous_credential_cleanup_failed" {
 		// The credential switch committed. Do not encourage a second replacement.
@@ -382,56 +408,15 @@ func (h *Handler) commitRaccoonRow(r *http.Request, row *raccoonImportRow, repla
 // credential, policy, or an intervening administrator's group changes.
 func (h *Handler) finishRaccoonGroups(r *http.Request, id string, names []string) error {
 	a, e := h.cfg.Raccoon.Get(r.Context(), id)
-	if e != nil || a.Enabled || a.Deleted || !slices.Equal(a.PendingGroups, names) || len(names) == 0 {
+	if e != nil || a.Enabled || a.Deleted || !groups.EqualMemberships(a.PendingGroups, names) || len(names) == 0 {
 		return rc.Fail(409, "account_changed")
 	}
 	key := provider.GroupKey(provider.Raccoon, id)
-	current := h.cfg.Groups.RegisteredGroups(key)
-	if h.cfg.Groups.CheckShared() != nil {
-		return rc.Fail(503, "group_store_unavailable")
-	}
-	if len(current) == 0 {
-		if err := h.cfg.Groups.ChangeAccountGroups(key, provider.Raccoon, groups.RegionCN, names, "replace"); err != nil {
-			return err
+	if err := h.cfg.Groups.ResumeAccountGroups(key, provider.Raccoon, groups.RegionCN, names); err != nil {
+		if err == errMembershipChanged {
+			return rc.Fail(409, "pending_groups_changed")
 		}
-	} else if !slices.Equal(current, names) {
-		return rc.Fail(409, "pending_groups_changed")
+		return err
 	}
 	return h.cfg.Raccoon.Control(r.Context(), id, "groups-assigned", "")
-}
-
-// Complete replacement requires all three settings and the revision displayed
-// when the editor was opened. Missing fields cannot silently clear a limit.
-func (h *Handler) raccoonScheduling(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
-	if !h.validAPIKey(r) && !h.playgroundSameOrigin(r) {
-		raccoonError(w, rc.Fail(403, "origin_rejected"))
-		return
-	}
-	if h.cfg.Raccoon == nil {
-		raccoonError(w, rc.Fail(503, "raccoon_unavailable"))
-		return
-	}
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2<<20))
-	var fields map[string]json.RawMessage
-	var item raccoonImportItem
-	var revision string
-	if err != nil || !utf8.Valid(raw) || !validUniqueJSON(raw) || json.Unmarshal(raw, &fields) != nil || len(fields) != 4 ||
-		json.Unmarshal(fields["policy_revision"], &revision) != nil || revision == "" || fields["reserve_credits"] == nil ||
-		json.Unmarshal(raw, &item) != nil || item.Weight == nil || item.Disabled == nil || fields["weight"] == nil || fields["disabled_models"] == nil {
-		raccoonError(w, rc.Fail(400, "invalid_raccoon_policy"))
-		return
-	}
-	policy, err := item.policy()
-	if err != nil {
-		raccoonError(w, err)
-		return
-	}
-	h.accountAdminMu.Lock()
-	defer h.accountAdminMu.Unlock()
-	if err = h.cfg.Raccoon.SetScheduling(r.Context(), r.PathValue("id"), policy, revision); err != nil {
-		raccoonError(w, err)
-		return
-	}
-	writeJSON(w, 200, map[string]bool{"ok": true})
 }

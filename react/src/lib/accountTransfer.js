@@ -71,6 +71,8 @@ export function buildAccountImportRequest(source, password, uids, options, singl
 }
 
 export function accountImportDeviceLabel(account) {
+  if (account.device_action === 'reauthorize') return '沿用当前账号设备';
+  if (account.resume_groups) return '仅补办原分组，保留已有凭据';
   if (account.exists || account.device_action === 'skip') return '已存在，跳过设备处理';
   if (account.device_action === 'generate_mac') return '将新建 Mac 设备档案';
   if (account.device_action === 'preserve') {
@@ -211,10 +213,11 @@ export function createAccountImportFileLoader() {
 
 // Each official credential uses the existing single-account endpoint. Stop on
 // uncertain writes so the remaining accounts are never silently replayed.
-export async function runMultiAccountImport(post, sources, options, selected, cancelled = () => false, onProgress = () => {}) {
+export async function runMultiAccountImport(post, sources, options, selected, cancelled = () => false, onProgress = () => {}, receipts = []) {
   const frozenOptions = normalizeAccountImportOptions(options, false);
   const preview = selected === undefined;
   const wanted = new Set(selected || []);
+  const confirmations = new Map(receipts.map(row => [row.uid, row.preview_id]));
   const targets = preview ? sources : sources.filter(source => wanted.has(credentialUID(source.credential)));
   const rows = [];
   let stopped = false;
@@ -229,10 +232,10 @@ export async function runMultiAccountImport(post, sources, options, selected, ca
     }
     try {
       const body = await post(preview ? '/admin/accounts/import/preview' : '/admin/accounts/import',
-        buildAccountImportRequest(source, '', preview ? undefined : [uid], frozenOptions, false));
+        { ...buildAccountImportRequest(source, '', preview ? undefined : [uid], frozenOptions, false), ...(confirmations.get(uid) ? { preview_id: confirmations.get(uid) } : {}) });
       if (preview) {
         if (!Array.isArray(body.accounts) || body.accounts.length !== 1 || body.accounts[0].uid !== uid) throw new Error('预览回执无效');
-        rows.push(body.accounts[0]);
+        rows.push(body.preview_id ? { ...body.accounts[0], preview_id: body.preview_id } : body.accounts[0]);
       } else {
         if (!Array.isArray(body.results) || body.results.length !== 1 || body.results[0].uid !== uid) throw new Error('导入回执不完整，状态可能已变化');
         rows.push(body.results[0]);

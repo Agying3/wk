@@ -549,3 +549,14 @@ test('growth progress uses a whitelist, preserves zero, clamps progress and sepa
   assert.equal(importGrowthJobView({ phase: 'unexpected' }).active, false);
   assert.equal(accountImportResultType({ ok: true, success: 1, results: [{ ok: true, growth_status: 'enqueue_failed' }] }), 'success');
 });
+
+test('separate WorkBuddy imports bind each selected UID to its own preview', async () => {
+  const files = ['a', 'b'].map(id => identifyAccountImport(flatCredential(id)));
+  const preview = await runMultiAccountImport(async (_, req) => ({ accounts: [{ uid: req.credential.uid }], preview_id: 'version-' + req.credential.uid }), files, {});
+  const calls = [];
+  await runMultiAccountImport(async (_, req) => {
+    calls.push([req.uids[0], req.preview_id]);
+    return { results: [{ uid: req.uids[0], ok: true }] };
+  }, files, {}, ['b'], undefined, undefined, preview.accounts);
+  assert.deepEqual(calls, [['b', 'version-b']]);
+});

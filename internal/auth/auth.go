@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"workbuddy2api/internal/accountpolicy"
 
 	"workbuddy2api/internal/device"
 )
@@ -21,6 +22,8 @@ type Auth struct {
 	refreshMu      sync.Mutex
 	saveMu         sync.Mutex
 	sharedBaseline string
+	fileLifetime   *credentialFileLifetime
+	fileGeneration uint64
 	// Ephemeral request state belongs only to an independent task auth value.
 	// It is intentionally absent from Credentials, snapshots and persistence.
 	requestScope any
@@ -78,6 +81,10 @@ func (a *Auth) SetEphemeralRequestScope(scope any) {
 func (a *Auth) Snapshot() Credentials {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
+	return a.snapshotLocked()
+}
+
+func (a *Auth) snapshotLocked() Credentials {
 	return Credentials{
 		AccessToken: a.AccessToken, RefreshToken: a.RefreshToken, ExpiresAt: a.ExpiresAt,
 		Domain: a.Domain, UID: a.UID, EnterpriseID: a.EnterpriseID,
@@ -150,7 +157,7 @@ func (a *Auth) NeedsRefresh(within time.Duration) bool {
 	if expiresAt <= 0 {
 		return true
 	}
-	return time.Now().Add(within).Unix() >= expiresAt
+	return accountpolicy.Due(expiresAt, time.Now(), within)
 }
 
 // Parse 兼容两种磁盘形态：
@@ -300,11 +307,14 @@ func isSafeCredentialField(value string) bool {
 // 防御：accessToken 为空时拒绝写回，避免误用空凭证覆盖有效文件。
 func (a *Auth) SaveAtomic() error {
 	if authority := currentSharedAuthority(); authority != nil {
-		return a.saveShared(authority, a.Snapshot())
+		a.mu.RLock()
+		snapshot, baseline := a.snapshotLocked(), a.sharedBaseline
+		a.mu.RUnlock()
+		return a.saveShared(authority, snapshot, baseline)
 	}
 	a.saveMu.Lock()
 	defer a.saveMu.Unlock()
-	return a.saveAtomicSnapshot(a.Snapshot())
+	return a.saveLocalAtomic()
 }
 
 func (a *Auth) saveAtomicSnapshot(snapshot Credentials) error {
@@ -316,16 +326,35 @@ func (a *Auth) saveAtomicSnapshot(snapshot Credentials) error {
 	}
 	unlock := lockDeviceFile(snapshot.FilePath)
 	defer unlock()
+	if err := writeCredentialLocked(&snapshot, ""); err != nil {
+		return err
+	}
+	a.mu.Lock()
+	a.DeviceID, a.DeviceProfile = snapshot.DeviceID, snapshot.DeviceProfile
+	a.ImportDisabled = snapshot.ImportDisabled
+	a.mu.Unlock()
+	return nil
+}
+
+// An expected digest makes an explicit credential replacement a disk CAS.
+// Callers must hold the per-path device lock.
+func writeCredentialLocked(snapshot *Credentials, expected string) error {
 	// Read the latest document under the file lock, rather than keeping a raw
 	// copy on Auth that a stale refresh could use to erase newer metadata.
 	existingRaw, err := os.ReadFile(snapshot.FilePath)
 	if err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("read credential before save: %w", err)
 	}
+	if expected != "" && err != nil {
+		return ErrStaleCredentials
+	}
 	if err == nil {
 		existing, err := Parse(existingRaw)
 		if err != nil {
 			return fmt.Errorf("save refused: invalid existing credential: %w", err)
+		}
+		if expected != "" && credentialDigest(existing.Snapshot()) != expected {
+			return ErrStaleCredentials
 		}
 		if existing.UID != snapshot.UID {
 			return ErrSharedAccountChanged
@@ -339,7 +368,7 @@ func (a *Auth) saveAtomicSnapshot(snapshot Credentials) error {
 	if snapshot.DeviceProfile.Version == 0 {
 		snapshot.DeviceProfile = device.LegacyWindows(snapshot.UID, snapshot.DeviceID)
 	}
-	doc, err := mergeCredentialDocument(existingRaw, snapshot)
+	doc, err := mergeCredentialDocument(existingRaw, *snapshot)
 	if err != nil {
 		return err
 	}
@@ -375,10 +404,6 @@ func (a *Auth) saveAtomicSnapshot(snapshot Credentials) error {
 	if err := os.Rename(tmp, snapshot.FilePath); err != nil {
 		return err
 	}
-	a.mu.Lock()
-	a.DeviceID, a.DeviceProfile = snapshot.DeviceID, snapshot.DeviceProfile
-	a.ImportDisabled = snapshot.ImportDisabled
-	a.mu.Unlock()
 	return nil
 }
 
@@ -400,15 +425,10 @@ func LoadDir(dir, wantRegion string) ([]*Auth, error) {
 	}
 	var out []*Auth
 	for _, f := range files {
-		raw, err := os.ReadFile(f)
-		if err != nil {
-			continue
-		}
-		a, err := Parse(raw)
+		a, err := loadCredentialFile(f)
 		if err != nil || (wantRegion != RegionAll && a.Region() != wantRegion) {
 			continue
 		}
-		a.FilePath = f
 		out = append(out, a)
 	}
 	return out, nil

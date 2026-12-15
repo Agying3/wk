@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"workbuddy2api/internal/auth"
+	"workbuddy2api/internal/groups"
+	"workbuddy2api/internal/provider"
 )
 
 const accountTransferLimit = 1000
@@ -43,6 +45,7 @@ type accountTransferDocument struct {
 	Accounts  []transferredAccount `json:"accounts"`
 }
 type accountImportRequest struct {
+	PreviewID      string                `json:"preview_id,omitempty"`
 	Bundle         accountTransferBundle `json:"bundle"`
 	Credential     json.RawMessage       `json:"credential,omitempty"`
 	CredentialJSON string                `json:"credential_json,omitempty"`
@@ -54,6 +57,7 @@ type accountImportRequest struct {
 	RunGrowthTasks bool                  `json:"run_growth_tasks,omitempty"`
 }
 type accountImportRow struct {
+	Resume         bool     `json:"resume_groups,omitempty"`
 	UID            string   `json:"uid"`
 	Nickname       string   `json:"nickname"`
 	Region         string   `json:"region"`
@@ -364,6 +368,7 @@ func (h *Handler) handleAccountImport(w http.ResponseWriter, r *http.Request, pr
 	defer h.accountAdminMu.Unlock()
 	rows := []accountImportRow{}
 	items := map[string]transferredAccount{}
+	resume := map[string][]string{}
 	for _, item := range doc.Accounts {
 		a, _ := auth.Parse(item.Credential)
 		items[a.UID] = item
@@ -381,6 +386,23 @@ func (h *Handler) handleAccountImport(w http.ResponseWriter, r *http.Request, pr
 		}
 		if row.Exists {
 			row.DeviceAction = "skip"
+			if existing, ok := h.cfg.Pool.Status(a.UID); ok && existing.Disabled && !existing.Deleting && len(existing.PendingGroups) > 0 && row.Issue == "" {
+				row.Exists = false
+				row.Resume = true
+				row.Groups = existing.PendingGroups
+				if h.cfg.Groups == nil {
+					row.Issue = "group_store_unavailable"
+				} else {
+					current, registered, err := h.cfg.Groups.RegisteredMembership(a.UID)
+					if err != nil {
+						row.Issue = "group_store_unavailable"
+					} else if registered && !groups.EqualMemberships(current, row.Groups) {
+						row.Issue = "account_groups_changed"
+					}
+				}
+				resume[a.UID] = row.Groups
+				row.DeviceAction = "resume_groups"
+			}
 		}
 		rows = append(rows, row)
 	}
@@ -388,8 +410,14 @@ func (h *Handler) handleAccountImport(w http.ResponseWriter, r *http.Request, pr
 		transferError(w, 503, "账号池存储不可用，请恢复后重新预览")
 		return
 	}
+	digestInput, _ := json.Marshal([]any{doc.Accounts, req.GroupMode, req.Groups, req.RunGrowthTasks, req.Nickname})
+	digest := importDigest(digestInput, rows)
 	if preview {
-		writeJSON(w, 200, map[string]any{"accounts": rows, "count": len(rows), "created_at": doc.CreatedAt})
+		writeJSON(w, 200, map[string]any{"accounts": rows, "count": len(rows), "created_at": doc.CreatedAt, "preview_id": digest})
+		return
+	}
+	if req.PreviewID != "" && req.PreviewID != digest {
+		transferError(w, 409, "预览结果已变化，请重新预览")
 		return
 	}
 	uids, err := transferUIDs(req.UIDs)
@@ -409,7 +437,7 @@ func (h *Handler) handleAccountImport(w http.ResponseWriter, r *http.Request, pr
 	}
 	// Only change region for new, compatible accounts from another region.
 	for _, row := range rows {
-		if row.Exists || row.Issue != "" {
+		if row.Exists || row.Resume || row.Issue != "" {
 			continue
 		}
 		selected := false
@@ -451,6 +479,16 @@ func (h *Handler) handleAccountImport(w http.ResponseWriter, r *http.Request, pr
 			continue
 		}
 		if exists {
+			if st, ok := h.cfg.Pool.Status(uid); ok && st.Disabled && !st.Deleting && len(st.PendingGroups) != 0 && groups.EqualMemberships(resume[uid], st.PendingGroups) && req.PreviewID != "" {
+				if err := h.completeImportedGroups(uid, st.PendingGroups); err != nil {
+					results = append(results, map[string]any{"uid": uid, "pending": true, "ok": false, "detail": "补办分组失败，请核对现有归属"})
+					stop = true
+					continue
+				}
+				results = append(results, map[string]any{"uid": uid, "ok": true, "detail": "已补办分组，未修改凭据或启停状态"})
+				success++
+				continue
+			}
 			results = append(results, map[string]any{"uid": uid, "ok": false, "skipped": true, "detail": "目标已有该账号或授权文件，未覆盖"})
 			skipped++
 			continue
@@ -488,7 +526,11 @@ func (h *Handler) handleAccountImport(w http.ResponseWriter, r *http.Request, pr
 		}
 		a.FilePath = path
 		a.ImportDisabled = true
-		added, addErr := h.cfg.Pool.AddDisabledChecked(a, "imported; awaiting administrator enable")
+		var pending []string
+		if h.cfg.Groups != nil {
+			pending = targetGroups
+		}
+		added, addErr := h.cfg.Pool.AddPending(a, "imported; awaiting administrator enable", pending)
 		if !added {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			cleanupErr := auth.WithCredentialWrite(cleanupCtx, path, func() error {
@@ -520,7 +562,7 @@ func (h *Handler) handleAccountImport(w http.ResponseWriter, r *http.Request, pr
 		}
 		detail := "已导入并停用，核对后可手动启用"
 		if h.cfg.Groups != nil {
-			if err := h.setAccountGroupsChecked(uid, targetGroups); err != nil {
+			if err := h.completeImportedGroups(uid, targetGroups); err != nil {
 				results = append(results, map[string]any{"uid": uid, "ok": false, "pending": true, "detail": "账号已导入并停用，但分组保存失败，请核对分组后再启用"})
 				stop = true
 				continue
@@ -599,4 +641,21 @@ func writeNewAccountFile(path string, raw []byte) error {
 		return closeErr
 	}
 	return os.Link(f.Name(), path)
+}
+
+func (h *Handler) completeImportedGroups(uid string, targets []string) error {
+	if h.cfg.Groups == nil {
+		return errors.New("group_store_unavailable")
+	}
+	a := h.cfg.Pool.AuthByUID(uid)
+	if a == nil {
+		return errors.New("account_changed")
+	}
+	if err := h.cfg.Groups.ResumeAccountGroups(uid, provider.WorkBuddy, a.Region(), targets); err != nil {
+		return err
+	}
+	if !h.cfg.Pool.CompleteGroups(uid, targets) || h.cfg.Pool.SharedError() != nil {
+		return errors.New("account_changed")
+	}
+	return nil
 }

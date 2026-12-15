@@ -305,3 +305,15 @@ func (s *Store) RegisteredGroups(uid string) []string {
 	}
 	return nil
 }
+
+// RegisteredMembership preserves the distinction between absence and a
+// deliberate empty (administrator-only) assignment.
+func (s *Store) RegisteredMembership(uid string) ([]string, bool, error) {
+	if err := s.reloadShared(); err != nil {
+		return nil, false, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	names, exists := s.accountOf[uid]
+	return append([]string{}, names...), exists, nil
+}

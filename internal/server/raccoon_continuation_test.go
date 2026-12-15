@@ -129,6 +129,7 @@ func TestRaccoonTransferRoundTrip(t *testing.T) {
 	ctx := t.Context()
 	rt := testRaccoon()
 	c := fakeRaccoon("321")
+	c.RefreshToken = "mock-transfer-refresh"
 	id, e := rt.ImportWithMetadata(ctx, c, "private-label", "", rr.Scheduling{Weight: 3}, json.RawMessage(`"321"`))
 	if e != nil {
 		t.Fatal(e)
@@ -152,7 +153,7 @@ func TestRaccoonTransferRoundTrip(t *testing.T) {
 		r.Header.Set("X-Raccoon-Preview", confirm)
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, r)
-		if w.Code != want || w.Header().Get("Cache-Control") != "no-store" || strings.Contains(w.Body.String(), pw) || strings.Contains(w.Body.String(), c.AccessToken) || strings.Contains(w.Body.String(), "private-label") {
+		if w.Code != want || w.Header().Get("Cache-Control") != "no-store" || strings.Contains(w.Body.String(), pw) || strings.Contains(w.Body.String(), c.AccessToken) || strings.Contains(w.Body.String(), "private-label") || strings.Contains(w.Body.String(), c.RefreshToken) {
 			t.Fatal(action, w.Code, "unexpected response or disclosure")
 		}
 		return w.Body.Bytes()
@@ -188,8 +189,13 @@ func TestRaccoonTransferRoundTrip(t *testing.T) {
 	}
 	call(target, "import", out.PreviewID, 200)
 	a, e := other.Get(ctx, id)
-	if e != nil || a.Enabled || a.Label != "private-label" || a.Scheduling.Weight != 3 || a.ExportUID != "321" || len(dst.RegisteredGroups(key)) != 2 {
+	if e != nil || !a.Renewable || a.Enabled || a.Label != "private-label" || a.Scheduling.Weight != 3 || a.ExportUID != "321" || len(dst.RegisteredGroups(key)) != 2 {
 		t.Fatal("transfer lost metadata")
+	}
+	saved, err := other.Secrets.Load(ctx, a.Ref)
+	var restored rc.Credential
+	if err != nil || json.Unmarshal(saved.Payload, &restored) != nil || restored.RefreshToken != c.RefreshToken {
+		t.Fatal("transfer lost refresh token")
 	}
 	call(target, "import", out.PreviewID, 409)
 	if json.Unmarshal(call(target, "preview", "", 200), &out) != nil || out.Success != 0 {

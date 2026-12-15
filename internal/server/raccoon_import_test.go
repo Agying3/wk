@@ -46,7 +46,7 @@ func TestRaccoonExportImport(t *testing.T) {
 			}
 		}
 	}
-	call("import/preview", doc, `"status":"new"`, `"groups":["sale"]`, "slot_unmatched", "refresh_ignored")
+	call("import/preview", doc, `"status":"new"`, `"groups":["sale"]`, "slot_unmatched", `"renewable":true`)
 	if list, e := rt.List(t.Context()); e != nil || len(list) != 0 || len(gs.RegisteredGroups("raccoon/"+id)) != 0 || len(rt.Secrets.(*codeArtsTestSecrets).records) != 0 {
 		t.Fatal("preview wrote data")
 	}
@@ -62,7 +62,7 @@ func TestRaccoonExportImport(t *testing.T) {
 	}
 	rec, e := rt.Secrets.Load(t.Context(), a.Ref)
 	var secret map[string]string
-	if e != nil || json.Unmarshal(rec.Payload, &secret) != nil || len(secret) != 2 || secret["access_token"] != c.AccessToken || secret["device_id"] != "test-device" {
+	if e != nil || json.Unmarshal(rec.Payload, &secret) != nil || len(secret) != 3 || secret["refresh_token"] != "discard-me" || secret["access_token"] != c.AccessToken || secret["device_id"] != "test-device" {
 		t.Fatal("unexpected credential fields")
 	}
 	call("import", doc, "account_exists", `"success":0`)
@@ -167,7 +167,7 @@ func TestRaccoonImportFailuresAreIsolated(t *testing.T) {
 		`{"accounts":[{"uid":"1","uid":"2"}]}`,
 		`{"accounts":[{}],"Accounts":[]}`,
 		`{"document":{"realm":"raccoon","version":1,"count":1,"accounts":[{}]},"accounts":null}`,
-		`{"accounts":[]}`, `{"accounts":[{}]}{}`, `{"accounts":[` + strings.Repeat("{},", 100) + `{}]}`,
+		`{"accounts":[]}`, `{"accounts":[{}]}{}`, `{"accounts":[` + strings.Repeat("{},", 1000) + `{}]}`,
 	} {
 		if _, ok := parseRaccoonImport([]byte(bad)); ok {
 			t.Fatal("accepted malformed document")
@@ -373,7 +373,7 @@ func TestRaccoonMultiFilePreviewAndImport(t *testing.T) {
 	}
 	record, err := rt.Secrets.Load(t.Context(), a.Ref)
 	var secret map[string]string
-	if err != nil || json.Unmarshal(record.Payload, &secret) != nil || len(secret) != 2 || secret["access_token"] != c.AccessToken || secret["device_id"] != "synthetic-device" {
+	if err != nil || json.Unmarshal(record.Payload, &secret) != nil || len(secret) != 3 || secret["refresh_token"] != "discard-refresh" || secret["access_token"] != c.AccessToken || secret["device_id"] != "synthetic-device" {
 		t.Fatal("unexpected stored credential")
 	}
 }
@@ -385,14 +385,14 @@ func TestRaccoonMultiFileValidation(t *testing.T) {
 		`{"documents":[{"documents":[[{}]]}]}`, `{"documents":[[{"phone":"a","phone":"b"}]]}`,
 		`{"documents":[[{}],{"realm":"raccoon","version":1,"count":2,"accounts":[{}]}]}`,
 		`{"documents":[[{}],{"realm":"other","version":1,"count":1,"accounts":[{}]}]}`,
-		`{"documents":[[` + strings.Repeat("{},", 99) + `{}],[{}]]}`,
+		`{"documents":[[` + strings.Repeat("{},", 999) + `{}],[{}]]}`,
 	} {
 		if _, ok := parseRaccoonImport([]byte(raw)); ok {
 			t.Fatal("invalid batch accepted")
 		}
 	}
-	if b, ok := parseRaccoonImport([]byte(`{"documents":[[` + strings.Repeat("{},", 98) + `{}],[{}]]}`)); !ok || len(b.Accounts) != 100 {
-		t.Fatal("100-row batch rejected")
+	if b, ok := parseRaccoonImport([]byte(`{"documents":[[` + strings.Repeat("{},", 998) + `{}],[{}]]}`)); !ok || len(b.Accounts) != 1000 {
+		t.Fatal("1000-row batch rejected")
 	}
 	for _, raw := range []string{`{"phone":{}}`, `{"device_state":false}`, `{"points":"bad"}`, `{"unrecognized":1}`} {
 		if _, err := parseRaccoonItem([]byte(raw), false); err == nil {

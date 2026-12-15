@@ -31,6 +31,7 @@ type RaccoonConfig struct {
 	GNUPGHome          string               `json:"gnupg_home,omitempty"`
 	MaxInFlight        int                  `json:"max_in_flight,omitempty"`
 	CollectionInterval string               `json:"collection_interval,omitempty"`
+	RenewBefore        string               `json:"renew_before,omitempty"`
 	RecoveryInterval   string               `json:"recovery_interval,omitempty"`
 }
 
@@ -53,6 +54,12 @@ func (c *RaccoonConfig) validate() error {
 		d, e := time.ParseDuration(c.CollectionInterval)
 		if e != nil || d < time.Minute || d > 24*time.Hour {
 			return errors.New("invalid raccoon.collection_interval")
+		}
+	}
+	if c.RenewBefore != "" && c.RenewBefore != "off" {
+		d, err := time.ParseDuration(c.RenewBefore)
+		if err != nil || d < time.Minute || d > 24*time.Hour {
+			return errors.New("invalid raccoon.renew_before")
 		}
 	}
 	if c.RecoveryInterval != "" && c.RecoveryInterval != "off" {
@@ -102,6 +109,10 @@ func openRaccoon(cfg *Config, shared *coordination.Store, manager *reqproxy.Mana
 	}
 	network := &standardCodeArtsTransport{manager: manager}
 	interval, _ := time.ParseDuration(c.CollectionInterval)
+	renewBefore, _ := time.ParseDuration(c.RenewBefore)
+	if c.RenewBefore == "off" {
+		renewBefore = -1
+	}
 	recovery, _ := time.ParseDuration(c.RecoveryInterval)
 	if c.RecoveryInterval == "off" {
 		recovery = -1
@@ -111,7 +122,7 @@ func openRaccoon(cfg *Config, shared *coordination.Store, manager *reqproxy.Mana
 		maxInFlight = cfg.Pool.MaxInFlight
 	}
 	rt := &rr.Runtime{CollectBills: c.CollectBills, CollectClaim: c.CollectClaim, CheckSession: c.CheckSession, Rates: c.Rates, BreakerThreshold: cfg.Pool.BreakerThreshold, BreakerCooldown: cfg.BreakerCooldownDur, BreakerMax: cfg.BreakerCooldownMaxD, BindingTTL: cfg.CachePrefixTTL,
-		IdlePerHour: cfg.Pool.IdleWeightPerHour, IdleMax: cfg.Pool.IdleWeightMax, Authority: store, Secrets: secrets, AutoInterval: interval, RecoveryInterval: recovery, MaxInFlight: maxInFlight, Transport: func(ctx context.Context, id, purpose string) (*http.Client, error) {
+		IdlePerHour: cfg.Pool.IdleWeightPerHour, IdleMax: cfg.Pool.IdleWeightMax, Authority: store, Secrets: secrets, AutoInterval: interval, RenewBefore: renewBefore, RecoveryInterval: recovery, MaxInFlight: maxInFlight, Transport: func(ctx context.Context, id, purpose string) (*http.Client, error) {
 			return network.accountClient(ctx, id, purpose, true)
 		}}
 	return rt, func() { network.Close(); closeStore() }, nil

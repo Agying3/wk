@@ -231,8 +231,14 @@ func TestRaccoonHealthOnlyCountsUsableModels(t *testing.T) {
 		t.Fatal(err)
 	}
 	a, err := rt.Get(ctx, id)
-	if err != nil || a.Balance != nil || a.Exhausted || a.BalanceAt != 0 || a.Reason("paid") != "" || a.Reason("free") != "model_rate_limited" {
-		t.Fatal("replacement kept stale exhaustion or erased explicit limit")
+	if err != nil || a.Balance == nil || !a.Exhausted || a.BalanceAt == 0 || a.Reason("paid") != "insufficient_balance" || a.Reason("free") != "model_rate_limited" {
+		t.Fatal("replacement erased exhaustion or explicit limit")
+	}
+	renewalTransport(rt, func(*http.Request) (*http.Response, error) {
+		return mockRaccoonResponse(200, `{"data":{"available_points":12}}`)
+	})
+	if e := rt.Refresh(ctx, id, "balance", false); e != nil {
+		t.Fatal(e)
 	}
 	block("paid")
 	a, _ = rt.Get(ctx, id)
