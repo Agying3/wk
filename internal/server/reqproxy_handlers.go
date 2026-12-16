@@ -473,7 +473,10 @@ func (h *Handler) reqproxyBindingPut(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
 	switch {
 	case req.SlotID != nil && *req.SlotID == "":
-		h.cfg.ReqProxy.UnbindAccount(uid)
+		if err := h.cfg.ReqProxy.UnbindAccount(uid); err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "proxy_cleanup_pending"})
+			return
+		}
 	case req.PinnedNodeID != nil:
 		h.cfg.ReqProxy.PinAccount(uid, *req.PinnedNodeID)
 	default:

@@ -67,8 +67,9 @@ func (h *Handler) registrySnapshot(ctx context.Context) ([]map[string]any, map[s
 			providers[provider.WorkBuddy] = registryProviderState(false, true, "account_store_unavailable")
 		} else {
 			providers[provider.WorkBuddy] = registryProviderState(true, true, "")
+			snapshots := h.workBuddyModelSnapshots(statuses, nil, true)
 			for _, status := range statuses {
-				rows = append(rows, h.workBuddyRegistryRow(status))
+				rows = append(rows, h.workBuddyRegistryRow(status, snapshots[status.UID]))
 			}
 		}
 	}
@@ -146,7 +147,7 @@ func (h *Handler) registrySnapshot(ctx context.Context) ([]map[string]any, map[s
 	return rows, providers, failed
 }
 
-func (h *Handler) workBuddyRegistryRow(s pool.Status) map[string]any {
+func (h *Handler) workBuddyRegistryRow(s pool.Status, data json.RawMessage) map[string]any {
 	state, reason := "available", ""
 	switch {
 	case s.Disabled:
@@ -168,6 +169,7 @@ func (h *Handler) workBuddyRegistryRow(s pool.Status) map[string]any {
 	for model, cooldown := range s.ModelCooldowns {
 		modelCooldowns[model] = map[string]any{"until": cooldown.Until, "remaining_sec": cooldown.RemainingSec}
 	}
+	models, catalog := workBuddyCatalog(s, reason, data)
 	return map[string]any{
 		"provider": provider.WorkBuddy, "account_id": s.UID, "uid": s.UID,
 		"name": name, "label": s.Label, "nickname": s.Nickname,
@@ -177,7 +179,7 @@ func (h *Handler) workBuddyRegistryRow(s pool.Status) map[string]any {
 		"renewable": s.HasRefresh, "available": state == "available",
 		"region": s.Region, "enabled": !s.Disabled, "state": state,
 		"availability": state, "availability_reason": reason,
-		"groups": []string{}, "models": []string{},
+		"groups": []string{}, "models": models, "catalog": catalog,
 		"in_flight": s.InFlight, "cooldown_until": s.Until, "model_cooldowns": modelCooldowns,
 		"expires_at":       s.TokenExpiresAt,
 		"token_expires_at": s.TokenExpiresAt, "until": s.Until, "reason": reason,
@@ -258,7 +260,8 @@ func (h *Handler) registryAccount(ctx context.Context, ref accountReference) (ma
 		if !ok {
 			return nil, codeartsruntime.ErrNotFound
 		}
-		row := h.workBuddyRegistryRow(s)
+		snapshots := h.workBuddyModelSnapshots([]pool.Status{s}, nil, true)
+		row := h.workBuddyRegistryRow(s, snapshots[s.UID])
 		if err := h.registryRowGroups(ctx, ref, row); err != nil {
 			return nil, err
 		}
@@ -349,6 +352,7 @@ func (h *Handler) accountRegistryDetail(w http.ResponseWriter, r *http.Request) 
 type registryPatch struct {
 	Enabled        *bool     `json:"enabled"`
 	PolicyRevision string    `json:"policy_revision,omitempty"`
+	LabelRevision  string    `json:"label_revision,omitempty"`
 	Label          *string   `json:"label"`
 	Models         *[]string `json:"models"`
 	Groups         *[]string `json:"groups"`
@@ -380,36 +384,99 @@ func (h *Handler) accountRegistryPatch(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	completed := []string{}
 	if ref.Provider != provider.WorkBuddy && p.PolicyRevision != "" {
 		writeJSON(w, 400, map[string]string{"error": "invalid_account_patch"})
 		return
 	}
+	if ref.Provider != provider.Raccoon && p.LabelRevision != "" {
+		writeJSON(w, 400, map[string]string{"error": "invalid_account_patch"})
+		return
+	}
 	if ref.Provider == provider.Raccoon {
-		if p.Models != nil || p.Label != nil && len(*p.Label) > 200 {
+		if p.Models != nil || p.Label != nil && len(*p.Label) > 200 || p.Label == nil && p.LabelRevision != "" {
 			raccoonError(w, rc.Fail(400, "invalid_account_patch"))
 			return
 		}
+		h.accountAdminMu.Lock()
+		defer h.accountAdminMu.Unlock()
+		if h.cfg.Raccoon == nil {
+			raccoonError(w, rc.Fail(503, "raccoon_unavailable"))
+			return
+		}
+		a, err := h.cfg.Raccoon.Get(r.Context(), ref.AccountID)
+		if err != nil {
+			raccoonError(w, err)
+			return
+		}
+		if a.Deleted {
+			raccoonError(w, rc.Fail(409, "deletion_pending"))
+			return
+		}
+		if p.LabelRevision != "" && p.LabelRevision != a.LabelRevision() {
+			raccoonError(w, rc.Fail(409, "raccoon_label_changed"))
+			return
+		}
 		if p.Groups != nil {
-			if err := h.raccoonAction(r, ref.AccountID, "groups", *p.Groups, "replace"); err != nil {
+			if h.cfg.Groups == nil || h.cfg.Groups.CheckShared() != nil {
+				raccoonError(w, rc.Fail(503, "group_store_unavailable"))
+				return
+			}
+			if err := h.raccoonGroups(*p.Groups); err != nil {
 				raccoonError(w, err)
 				return
 			}
+		}
+		if p.Enabled != nil && *p.Enabled {
+			if len(a.PendingGroups) > 0 {
+				raccoonError(w, rc.Fail(409, "group_required"))
+				return
+			}
+			if a.Version == 0 {
+				raccoonError(w, rc.Fail(409, "authorization_required"))
+				return
+			}
+			if h.cfg.Groups == nil || h.cfg.Groups.CheckShared() != nil {
+				raccoonError(w, rc.Fail(503, "group_store_unavailable"))
+				return
+			}
+			registered := h.cfg.Groups.RegisteredGroups(provider.GroupKey(provider.Raccoon, ref.AccountID))
+			if len(registered) == 0 {
+				raccoonError(w, rc.Fail(409, "group_required"))
+				return
+			}
+			if err := h.raccoonGroups(registered); err != nil {
+				raccoonError(w, err)
+				return
+			}
+		}
+		if p.Enabled != nil && !*p.Enabled {
+			if err := h.raccoonActionLocked(r, ref.AccountID, "disable", nil, ""); err != nil {
+				raccoonPatchError(w, err, completed, "disable")
+				return
+			}
+			completed = append(completed, "disable")
+		}
+		if p.Groups != nil {
+			if err := h.raccoonActionLocked(r, ref.AccountID, "groups", *p.Groups, "replace"); err != nil {
+				raccoonPatchError(w, err, completed, "groups")
+				return
+			}
+			completed = append(completed, "groups")
 		}
 		if p.Label != nil {
-			if err := h.raccoonAction(r, ref.AccountID, "label", nil, *p.Label); err != nil {
-				raccoonError(w, err)
+			if err := h.cfg.Raccoon.SetLabel(r.Context(), ref.AccountID, *p.Label, p.LabelRevision); err != nil {
+				raccoonPatchError(w, err, completed, "label")
 				return
 			}
+			completed = append(completed, "label")
 		}
-		if p.Enabled != nil {
-			action := "disable"
-			if *p.Enabled {
-				action = "enable"
-			}
-			if err := h.raccoonAction(r, ref.AccountID, action, nil, ""); err != nil {
-				raccoonError(w, err)
+		if p.Enabled != nil && *p.Enabled {
+			if err := h.raccoonActionLocked(r, ref.AccountID, "enable", nil, ""); err != nil {
+				raccoonPatchError(w, err, completed, "enable")
 				return
 			}
+			completed = append(completed, "enable")
 		}
 	} else if ref.Provider == provider.CodeArts {
 		if codeartsruntime.ValidatePatch(codeartsruntime.Patch{Enabled: p.Enabled, Label: p.Label, Models: p.Models}) != nil {
@@ -471,7 +538,11 @@ func (h *Handler) accountRegistryPatch(w http.ResponseWriter, r *http.Request) {
 		codeArtsAdminError(w, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"ok": true, "provider": ref.Provider, "account_id": ref.AccountID, "account": row})
+	response := map[string]any{"ok": true, "provider": ref.Provider, "account_id": ref.AccountID, "account": row}
+	if ref.Provider == provider.Raccoon {
+		response["completed_actions"] = completed
+	}
+	writeJSON(w, 200, response)
 }
 
 func (h *Handler) accountRegistryDelete(w http.ResponseWriter, r *http.Request) {
@@ -652,6 +723,14 @@ func (h *Handler) registryLocalAction(r *http.Request, ref accountReference, act
 			if recorder.status == 409 {
 				return codeartsruntime.ErrBusy
 			}
+			var result struct {
+				Error string `json:"error"`
+			}
+			_ = json.Unmarshal(recorder.body.Bytes(), &result)
+			switch result.Error {
+			case "proxy_cleanup_pending", "collection_cleanup_pending", "membership_cleanup_pending", "credential_cleanup_pending", "account_delete_pending":
+				return &registryActionError{recorder.status, result.Error, true}
+			}
 			return &registryActionError{recorder.status, "account_delete_failed", recorder.status >= 500}
 		}
 		return nil
@@ -661,6 +740,9 @@ func (h *Handler) registryLocalAction(r *http.Request, ref accountReference, act
 	ok := true
 	switch action {
 	case "enable":
+		if err := h.workBuddyEnableIssue(ref.AccountID); err != nil {
+			return err
+		}
 		ok = h.cfg.Pool.Enable(ref.AccountID)
 	case "disable":
 		h.cfg.Pool.Disable(ref.AccountID, "manual disabled")
@@ -676,6 +758,23 @@ func (h *Handler) registryLocalAction(r *http.Request, ref accountReference, act
 	}
 	if h.cfg.Pool.FlushWithError() != nil {
 		return &registryActionError{503, "account_persistence_failed", true}
+	}
+	return nil
+}
+
+func (h *Handler) workBuddyEnableIssue(id string) error {
+	if h.cfg.Pool == nil {
+		return codeartsruntime.ErrNotFound
+	}
+	status, exists := h.cfg.Pool.Status(id)
+	if !exists {
+		return codeartsruntime.ErrNotFound
+	}
+	if status.Deleting {
+		return &registryActionError{409, "deletion_pending", false}
+	}
+	if len(status.PendingGroups) > 0 {
+		return &registryActionError{409, "group_required", false}
 	}
 	return nil
 }

@@ -61,8 +61,7 @@ func NewWithOptions(store collection.Store, p *pool.Pool, up *upstream.Client, m
 			a, e := s.Raccoon.Get(ctx, id)
 			return e == nil && !a.Deleted && (allow || a.Enabled)
 		}
-		a := p.AuthByUID(uid)
-		return a != nil && (allow || !p.IsDisabled(uid))
+		return p.CollectionEligible(uid, allow)
 	}})
 	if err != nil {
 		return nil, err
@@ -83,9 +82,13 @@ func (s *Service) current(a *auth.Auth, c auth.Credentials) bool {
 	return s.Pool.AuthByUID(c.UID) == a && same(a.Snapshot(), c)
 }
 func marshal(v any) (json.RawMessage, error) { b, e := json.Marshal(v); return b, e }
-func (s *Service) read(ctx context.Context, fn func() error) error {
+func (s *Service) readAccount(ctx context.Context, a *auth.Auth, before auth.Credentials, fn func() error) error {
 	if err := s.Manager.WaitRequest(ctx); err != nil {
 		return err
+	}
+	// Rate limiting can outlive deletion or credential replacement.
+	if !s.Pool.CollectionEligible(before.UID, collection.IncludesDisabled(ctx)) || !s.current(a, before) {
+		return obsolete()
 	}
 	return fn()
 }
@@ -214,7 +217,7 @@ func (s *Service) runOnce(ctx context.Context, t collection.Target, previous col
 			return nil, &collection.Failure{Kind: "account_busy", Message: "账号正在结算，请稍后重试", Retryable: true}
 		}
 		var v upstream.ResourceUsage
-		err = s.read(ctx, func() error { var e error; v, e = s.Upstream.UserResourceDetailsContext(ctx, copy); return e })
+		err = s.readAccount(ctx, a, initial, func() error { var e error; v, e = s.Upstream.UserResourceDetailsContext(ctx, copy); return e })
 		value = v
 		if err == nil {
 			a.Lock()
@@ -230,7 +233,7 @@ func (s *Service) runOnce(ctx context.Context, t collection.Target, previous col
 			a.Unlock()
 		}
 	case "models":
-		err = s.read(ctx, func() error {
+		err = s.readAccount(ctx, a, initial, func() error {
 			var v []upstream.ModelInfo
 			var e error
 			v, e = s.Upstream.FetchModelsContext(ctx, copy)
@@ -238,7 +241,7 @@ func (s *Service) runOnce(ctx context.Context, t collection.Target, previous col
 			return e
 		})
 	case "tasks":
-		err = s.read(ctx, func() error {
+		err = s.readAccount(ctx, a, initial, func() error {
 			var v []upstream.Task
 			var e error
 			v, e = s.Upstream.ListTasksContext(ctx, copy)
@@ -287,7 +290,7 @@ func (s *Service) usage(ctx context.Context, a, copy *auth.Auth, c auth.Credenti
 	for page := 1; page <= 500; page++ {
 		var rows []upstream.RequestUsage
 		var total int
-		err := s.read(ctx, func() error {
+		err := s.readAccount(ctx, a, c, func() error {
 			var e error
 			rows, total, e = s.Upstream.UserRequestUsageContext(ctx, copy, start, end, page, 200)
 			return e

@@ -210,6 +210,7 @@ export default function AccountList({ api, data, refresh }) {
             </Space>} />}
         {detail.provider === 'workbuddy' && detail.capabilities?.scheduling && <Space key={`settings-${detail.key}`} direction="vertical" style={{ marginBottom: 16 }}>
           <Text>调度权重 {detail.weight ?? 1} · 保留积分 {detail.reserve_credits ?? '未设置'} · 禁用模型 {detail.disabled_models?.join('、') || '无'}</Text>
+          {detail.catalog?.length ? <Space wrap><Text>已采集模型</Text>{detail.catalog.map(m => <Tag key={m.name} color={m.reason ? 'default' : 'green'}>{m.name} · {({ model_disabled: '已禁用', model_rate_limited: '模型限流', reserve_credits: '保留积分限制' })[m.reason] || (m.reason ? '账号暂不可用' : '可调度')}</Tag>)}</Space> : <Text type="secondary">暂无已采集的模型目录，仍可手动输入模型 ID。</Text>}
           {detail.unknown_charges > 0 && <Alert type="warning" message={detail.unknown_charges + ' 笔费用待核对，请重新采集余额。'} />}
           <Space wrap><AccountScheduling account={detail} api={api} onComplete={reload} disabled={mutationsBlocked} />
             <WorkBuddyLabel account={detail} api={api} onComplete={reload} disabled={mutationsBlocked} /></Space>

@@ -616,7 +616,7 @@ func (p *Pool) ReleaseLease(lease Lease) error {
 // WaitAcquireShared retains the normal bounded, fair account queue across
 // overlapping processes. It is unrelated to release draining; ready accounts
 // continue accepting work throughout a deployment.
-func (p *Pool) WaitAcquireShared(ctx context.Context, uid, model string, maxPending, maxTotal int, route RouteRequest, tried, allow map[string]bool) (*auth.Auth, Lease, error) {
+func (p *Pool) WaitAcquireShared(ctx context.Context, uid, model string, maxPending, maxTotal int, route RouteRequest, tried, allow map[string]bool, recheck ...func() (map[string]bool, error)) (*auth.Auth, Lease, error) {
 	if !p.SharedEnabled() {
 		return nil, Lease{}, errors.New("shared pool is not enabled")
 	}
@@ -645,6 +645,9 @@ func (p *Pool) WaitAcquireShared(ctx context.Context, uid, model string, maxPend
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for {
+		if err := recheckRouteScope(allow, recheck); err != nil {
+			return nil, Lease{}, err
+		}
 		if err := ctx.Err(); err != nil {
 			return nil, Lease{}, err
 		}

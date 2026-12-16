@@ -31,16 +31,25 @@ func ScheduleRaccoon(ctx context.Context, rt *rr.Runtime, manager *collection.Ma
 	if a.NextRecoveryAt > 0 && a.NextRecoveryAt <= now.Unix() {
 		return run(true, func() error { return rt.CheckRecovery(ctx, a.ID) })
 	}
-	if rt.AutoInterval <= 0 || !a.Enabled || a.Deleted || a.AuthFailed || a.Expires <= now.Unix() || a.LimitUntil > now.Unix() {
+	settings := collection.DefaultSettings()
+	if manager != nil {
+		settings = manager.Settings()
+	}
+	if !settings.Automatic || settings.RaccoonMode == "off" || (settings.RaccoonMode != "shared" && rt.AutoInterval <= 0) ||
+		!a.Enabled || a.Deleted || a.AuthFailed || a.Expires <= now.Unix() || a.LimitUntil > now.Unix() {
 		return nil
 	}
 	due := func(name string) bool {
+		interval := rt.AutoInterval
+		if settings.RaccoonMode == "shared" && name != "session" {
+			interval = time.Duration(settings.Intervals[name]) * time.Second
+		}
 		last := a.ResourceAttempts[name]
 		// Older snapshots only stored the most recent account-wide attempt.
 		if a.ResourceAttempts == nil {
 			last = a.LastAttempt
 		}
-		return a.Leases["refresh/"+name] == 0 && (last == 0 || now.Sub(time.Unix(last, 0)) >= rt.AutoInterval)
+		return interval > 0 && a.Leases["refresh/"+name] == 0 && (last == 0 || now.Sub(time.Unix(last, 0)) >= interval)
 	}
 	refresh := func(name string) error {
 		return run(false, func() error {

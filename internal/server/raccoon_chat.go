@@ -83,6 +83,7 @@ func (h *Handler) raccoonChat(w http.ResponseWriter, r *http.Request, doc map[st
 	}
 	key := resolved.Identity.AccountKey(ref.Public)
 	route := rr.Route{Router: h.cacheRouter, Tried: map[string]bool{}, Recheck: current}
+	route.DisableBinding = resolved.Identity.Source == "prefix" && (h.cacheRouter == nil || h.cacheRouter.Config().Shadow)
 	if h.cacheRouter != nil {
 		route.Tenant = h.cacheRouter.Hash(routeNamespace(r))
 		route.Trace = h.cacheRouter.Build(routeNamespace(r), ref.Public, doc)

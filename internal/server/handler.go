@@ -3776,12 +3776,18 @@ func (h *Handler) promoteMixedRegion() error {
 }
 
 func (h *Handler) enableAccount(w http.ResponseWriter, r *http.Request) {
+	h.accountAdminMu.Lock()
+	defer h.accountAdminMu.Unlock()
 	uid := strings.TrimSpace(r.PathValue("uid"))
 	if uid == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "账号 UID 不能为空"})
 		return
 	}
-	if h.cfg.Pool == nil || !h.cfg.Pool.Enable(uid) {
+	if err := h.workBuddyEnableIssue(uid); err != nil {
+		writeRegistryActionError(w, err)
+		return
+	}
+	if !h.cfg.Pool.Enable(uid) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "账号不存在"})
 		return
 	}
@@ -3838,6 +3844,11 @@ func (h *Handler) deleteAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err = h.cleanupMembership(uid); err != nil {
+		var pending *registryActionError
+		if errors.As(err, &pending) {
+			writeRegistryActionError(w, pending)
+			return
+		}
 		writeJSON(w, 503, map[string]string{"error": "membership_cleanup_pending"})
 		return
 	}
@@ -4176,8 +4187,9 @@ func (h *Handler) modelsForRequest(r *http.Request) []map[string]any {
 }
 
 func (h *Handler) workbuddyModelsForRequest(r *http.Request) []map[string]any {
+	allow := h.allowSet(scopeFromRequest(r))
 	if h.cfg.Collection != nil {
-		infos := h.collectedModels(h.allowSet(scopeFromRequest(r)))
+		infos := h.collectedModels(allow)
 		out := []map[string]any{}
 		for _, mi := range infos {
 			if mi.ContextWindow == 0 {
@@ -4188,9 +4200,9 @@ func (h *Handler) workbuddyModelsForRequest(r *http.Request) []map[string]any {
 		if len(out) == 0 {
 			out = staticModels
 		}
-		return out
+		return h.filterWorkBuddyModels(out, allow)
 	}
-	return h.modelList()
+	return h.filterWorkBuddyModels(h.modelList(), allow)
 }
 
 // modelList 动态获取模型列表并包装成 OpenAI 格式（含 context_length）。
@@ -5615,6 +5627,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	route := h.beginResolvedChatRoute(r, resolved.Identity, routeModel, bodyDoc, dispatchAllow)
+	route.recheck = func() (map[string]bool, error) {
+		latest, ok := h.workBuddyScope(r)
+		if !ok {
+			return nil, pool.ErrRouteScopeRevoked
+		}
+		allowed, _, _ := h.workBuddyDispatchAllow(latest)
+		return allowed, nil
+	}
 	defer route.log(st)
 
 	// 在途租约：成功选中即占名额；函数出口（含成功 return 与 panic）统一释放。
@@ -5647,6 +5667,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		acct, routeErr := route.acquire(r.Context(), tried, dispatchAllow)
 		if routeErr != nil {
+			if errors.Is(routeErr, pool.ErrRouteScopeRevoked) {
+				rejectScope(w, st)
+				return
+			}
 			writeOpenAIError(w, http.StatusRequestTimeout, "request_cancelled", routeErr.Error())
 			st.status = http.StatusRequestTimeout
 			setRequestError(st, "request_cancelled", routeErr.Error())

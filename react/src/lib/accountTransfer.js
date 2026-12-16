@@ -13,7 +13,7 @@ export function validTransferPassword(password) {
 
 export function identifyAccountImport(content) {
   if (isObject(content) && content.format === 'workbuddy2api-accounts') {
-    if (content.version !== 1 || !nonEmptyString(content.salt) || !nonEmptyString(content.nonce) || !nonEmptyString(content.ciphertext)) {
+    if (![1, 2].includes(content.version) || !nonEmptyString(content.salt) || !nonEmptyString(content.nonce) || !nonEmptyString(content.ciphertext)) {
       throw new Error('加密迁移文件格式或版本无效');
     }
     return { kind: 'encrypted', bundle: content };

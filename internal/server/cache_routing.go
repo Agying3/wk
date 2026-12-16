@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -27,6 +28,7 @@ type chatRoute struct {
 	tenant             string
 	authorityErr       error
 	poolLeases         map[string]pool.Lease
+	recheck            func() (map[string]bool, error)
 }
 
 func (c *chatRoute) admissionEnabled() bool {
@@ -132,6 +134,27 @@ func (h *Handler) beginResolvedChatRoute(r *http.Request, identity session.Ident
 }
 
 func (c *chatRoute) acquire(ctx context.Context, tried, allow map[string]bool) (*auth.Auth, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if c.recheck != nil {
+			latest, err := c.recheck()
+			if err != nil {
+				return nil, err
+			}
+			allow = latest
+		}
+		acct, err := c.acquireOnce(ctx, tried, allow)
+		if !errors.Is(err, pool.ErrRouteScopeChanged) {
+			return acct, err
+		}
+		// The old ticket has been removed. Recompute candidates with current
+		// grants without resetting c.wait or consuming an inference attempt.
+	}
+}
+
+func (c *chatRoute) acquireOnce(ctx context.Context, tried, allow map[string]bool) (*auth.Auth, error) {
 	if c.authorityErr != nil {
 		return nil, c.authorityErr
 	}
@@ -174,7 +197,7 @@ func (c *chatRoute) acquire(ctx context.Context, tried, allow map[string]bool) (
 					var waitErr error
 					if p.SharedEnabled() {
 						var lease pool.Lease
-						acct, lease, waitErr = p.WaitAcquireShared(waitCtx, plan.UID, c.model, cfg.MaxPending, cfg.MaxPendingTotal, c.request(plan.CacheTokens >= 512), tried, allow)
+						acct, lease, waitErr = p.WaitAcquireShared(waitCtx, plan.UID, c.model, cfg.MaxPending, cfg.MaxPendingTotal, c.request(plan.CacheTokens >= 512), tried, allow, c.recheck)
 						if acct != nil {
 							if c.poolLeases == nil {
 								c.poolLeases = map[string]pool.Lease{}
@@ -182,7 +205,7 @@ func (c *chatRoute) acquire(ctx context.Context, tried, allow map[string]bool) (
 							c.poolLeases[acct.UID] = lease
 						}
 					} else {
-						acct, waitErr = p.WaitAndAcquireByUIDForRoute(waitCtx, plan.UID, c.model, cfg.MaxPending, cfg.MaxPendingTotal, c.request(plan.CacheTokens >= 512), tried, allow)
+						acct, waitErr = p.WaitAndAcquireByUIDForRoute(waitCtx, plan.UID, c.model, cfg.MaxPending, cfg.MaxPendingTotal, c.request(plan.CacheTokens >= 512), tried, allow, c.recheck)
 					}
 					if waitErr != nil {
 						c.queueReason = waitErr.Error()
@@ -194,6 +217,9 @@ func (c *chatRoute) acquire(ctx context.Context, tried, allow map[string]bool) (
 						return nil, err
 					}
 					c.wait += time.Since(start)
+					if errors.Is(waitErr, pool.ErrRouteScopeChanged) || errors.Is(waitErr, pool.ErrRouteScopeRevoked) {
+						return nil, waitErr
+					}
 					if err := ctx.Err(); err != nil {
 						if acct != nil {
 							c.release(acct.UID)

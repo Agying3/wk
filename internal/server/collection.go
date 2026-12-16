@@ -34,7 +34,11 @@ func (h *Handler) collectionOverview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	jobs, err := h.cfg.Collection.List()
-	writeJSON(w, 200, map[string]any{"jobs": jobs, "settings": h.cfg.Collection.Settings(), "storage_error": err, "now": time.Now().Unix()})
+	out := map[string]any{"jobs": jobs, "settings": h.cfg.Collection.Settings(), "storage_error": err, "now": time.Now().Unix()}
+	if rt := h.cfg.Raccoon; rt != nil {
+		out["raccoon"] = map[string]any{"config_seconds": rt.AutoInterval.Seconds(), "usage": rt.CollectBills, "tasks": rt.CollectClaim, "session": rt.CheckSession}
+	}
+	writeJSON(w, 200, out)
 }
 func decodeCollection(w http.ResponseWriter, r *http.Request, v any) bool {
 	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
@@ -57,7 +61,7 @@ func (h *Handler) collectionSettings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, 200, map[string]any{"ok": true, "settings": s})
+	writeJSON(w, 200, map[string]any{"ok": true, "settings": h.cfg.Collection.Settings()})
 }
 func (h *Handler) collectionSubmit(w http.ResponseWriter, r *http.Request) {
 	if !h.collectionReady(w) {
@@ -186,13 +190,14 @@ func (h *Handler) collectionSnapshots(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) collectedModels(allow map[string]bool) []upstream.ModelInfo {
 	out := []upstream.ModelInfo{}
 	seen := map[string]bool{}
-	for _, st := range h.cfg.Pool.List() {
+	statuses := h.cfg.Pool.List()
+	snapshots := h.workBuddyModelSnapshots(statuses, allow, false)
+	for _, st := range statuses {
 		if st.Disabled || allow != nil && !allow[st.UID] {
 			continue
 		}
-		snap := h.cfg.Collection.Snapshot(st.UID, "models")
 		var infos []upstream.ModelInfo
-		if json.Unmarshal(snap.Data, &infos) != nil {
+		if json.Unmarshal(snapshots[st.UID], &infos) != nil {
 			continue
 		}
 		for _, i := range infos {

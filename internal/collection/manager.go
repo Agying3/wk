@@ -465,6 +465,25 @@ func (m *Manager) Snapshot(uid, r string) Snapshot {
 	s.Data = append(json.RawMessage(nil), s.Data...)
 	return s
 }
+
+// SnapshotData reads a resource for a list in one relay refresh. Returned
+// buffers are independent of later writes and can be decoded outside the lock.
+func (m *Manager) SnapshotData(uids []string, resource string) map[string]json.RawMessage {
+	data := make(map[string]json.RawMessage, len(uids))
+	if len(uids) == 0 {
+		return data
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.refreshRelayLocked()
+	for _, uid := range uids {
+		if s, ok := m.snapshots[(Target{uid, resource}).key()]; ok {
+			data[uid] = append(json.RawMessage(nil), s.Data...)
+		}
+	}
+	return data
+}
+
 func (m *Manager) Settings() Settings {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -487,11 +506,11 @@ func (m *Manager) refreshRelayLocked() {
 
 // Forget invalidates all snapshots on credential replacement/deletion. Any
 // response already in flight belongs to the previous account generation.
-func (m *Manager) Forget(uid string) {
+func (m *Manager) Forget(uid string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !m.active {
-		return
+		return errors.New("采集后台尚未接管")
 	}
 
 	del := []string{}
@@ -501,7 +520,7 @@ func (m *Manager) Forget(uid string) {
 		delete(m.snapshots, k)
 		del = append(del, "snapshot/"+k)
 	}
-	_ = m.save(nil, del)
+	return m.save(nil, del)
 }
 
 func (m *Manager) Invalidate(uid string, resources []string) {
@@ -534,6 +553,9 @@ func (m *Manager) Configure(s Settings) error {
 	s.Intervals = intervals
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if s.RaccoonMode == "" {
+		s.RaccoonMode = m.settings.RaccoonMode
+	}
 	if err := m.save(map[string][]byte{"settings": encode(s)}, nil); err != nil {
 		return err
 	}

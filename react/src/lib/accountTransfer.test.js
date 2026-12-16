@@ -16,6 +16,14 @@ const deferred = () => {
 };
 const file = (name, content) => ({ name, size: 100, text: async () => JSON.stringify(content) });
 
+test('v2 encrypted policy bundles are accepted without dropping envelope version', () => {
+  const v2 = { ...bundle, version: 2 };
+  const source = identifyAccountImport(v2);
+  assert.equal(source.kind, 'encrypted');
+  assert.deepEqual(source.bundle, v2);
+  assert.equal(buildAccountImportRequest(source, password).bundle.version, 2);
+});
+
 test('official credentials build password-free preview and selected import requests', () => {
   const credential = official('u1');
   const source = identifyAccountImport(credential);
@@ -94,7 +102,7 @@ test('encrypted credentials retain bundle/password contract and require a valid 
 test('rejects unsupported shapes and incomplete/versioned bundles without quoting credentials', () => {
   for (const content of [null, [], {}, [official('u1')], { accessToken: 'secret', uid: '' },
     { auth: { accessToken: 'secret' }, account: {} }, { auth: [], account: { uid: 'u1' } },
-    { ...bundle, version: 2 }, { ...bundle, nonce: '' }]) {
+    { ...bundle, version: 3 }, { ...bundle, nonce: '' }]) {
     assert.throws(() => identifyAccountImport(content), error => !error.message.includes('secret'));
   }
 });

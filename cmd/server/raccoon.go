@@ -121,7 +121,7 @@ func openRaccoon(cfg *Config, shared *coordination.Store, manager *reqproxy.Mana
 	if maxInFlight == 0 {
 		maxInFlight = cfg.Pool.MaxInFlight
 	}
-	rt := &rr.Runtime{CollectBills: c.CollectBills, CollectClaim: c.CollectClaim, CheckSession: c.CheckSession, Rates: c.Rates, BreakerThreshold: cfg.Pool.BreakerThreshold, BreakerCooldown: cfg.BreakerCooldownDur, BreakerMax: cfg.BreakerCooldownMaxD, BindingTTL: cfg.CachePrefixTTL,
+	rt := &rr.Runtime{CollectBills: c.CollectBills, CollectClaim: c.CollectClaim, CheckSession: c.CheckSession, Rates: c.Rates, BreakerThreshold: cfg.Pool.BreakerThreshold, BreakerCooldown: cfg.BreakerCooldownDur, BreakerMax: cfg.BreakerCooldownMaxD, BindingTTL: cfg.SessionTTL, BindingsDisabled: !cfg.SessionSticky.Enabled, BindingMaxEntries: cfg.SessionSticky.MaxEntries,
 		IdlePerHour: cfg.Pool.IdleWeightPerHour, IdleMax: cfg.Pool.IdleWeightMax, Authority: store, Secrets: secrets, AutoInterval: interval, RenewBefore: renewBefore, RecoveryInterval: recovery, MaxInFlight: maxInFlight, Transport: func(ctx context.Context, id, purpose string) (*http.Client, error) {
 			return network.accountClient(ctx, id, purpose, true)
 		}}

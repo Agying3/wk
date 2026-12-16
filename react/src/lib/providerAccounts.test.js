@@ -12,7 +12,7 @@ test('Raccoon distinguishes automatic restriction recovery from manual disable',
   assert.equal(providerAccountState(a), 'disabled');
   assert.equal(providerAccountReason(a), '上游受限（200109），等待自动检查');
   assert.match(providerAccountReason({ ...a, next_recovery_at: 0, credential_status: 'reauthorize_required' }), /需更新授权/);
-  assert.equal(providerAccountReason({ ...a, disabled_reason: 'manual' }), '账号已停用');
+  assert.equal(providerAccountReason({ ...a, disabled_reason: 'manual' }), '管理员手动停用');
 });
 
 test('composite account identities never collide and provider must be explicit', () => {

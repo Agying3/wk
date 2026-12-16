@@ -13,8 +13,10 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
+	"workbuddy2api/internal/accountpolicy"
 
 	"workbuddy2api/internal/auth"
 	"workbuddy2api/internal/groups"
@@ -36,9 +38,11 @@ type accountTransferBundle struct {
 	Ciphertext []byte `json:"ciphertext"`
 }
 type transferredAccount struct {
-	Credential json.RawMessage `json:"credential"`
-	Groups     []string        `json:"groups"`
-	Disabled   bool            `json:"disabled"`
+	Label      string                   `json:"label,omitempty"`
+	Scheduling accountpolicy.Scheduling `json:"scheduling"`
+	Credential json.RawMessage          `json:"credential"`
+	Groups     []string                 `json:"groups"`
+	Disabled   bool                     `json:"disabled"`
 }
 type accountTransferDocument struct {
 	CreatedAt time.Time            `json:"created_at"`
@@ -57,16 +61,18 @@ type accountImportRequest struct {
 	RunGrowthTasks bool                  `json:"run_growth_tasks,omitempty"`
 }
 type accountImportRow struct {
-	Resume         bool     `json:"resume_groups,omitempty"`
-	UID            string   `json:"uid"`
-	Nickname       string   `json:"nickname"`
-	Region         string   `json:"region"`
-	Exists         bool     `json:"exists"`
-	SourceDisabled bool     `json:"source_disabled"`
-	Groups         []string `json:"groups"`
-	Issue          string   `json:"issue,omitempty"`
-	DeviceAction   string   `json:"device_action"`
-	DevicePlatform string   `json:"device_platform"`
+	Label          string                   `json:"label,omitempty"`
+	Scheduling     accountpolicy.Scheduling `json:"scheduling"`
+	Resume         bool                     `json:"resume_groups,omitempty"`
+	UID            string                   `json:"uid"`
+	Nickname       string                   `json:"nickname"`
+	Region         string                   `json:"region"`
+	Exists         bool                     `json:"exists"`
+	SourceDisabled bool                     `json:"source_disabled"`
+	Groups         []string                 `json:"groups"`
+	Issue          string                   `json:"issue,omitempty"`
+	DeviceAction   string                   `json:"device_action"`
+	DevicePlatform string                   `json:"device_platform"`
 }
 
 func transferError(w http.ResponseWriter, status int, message string) {
@@ -115,10 +121,13 @@ func accountTransferCipher(password string, salt []byte) (cipher.AEAD, error) {
 	return cipher.NewGCM(block)
 }
 func sealAccounts(doc accountTransferDocument, password string) (accountTransferBundle, error) {
-	return sealTransfer(doc, password, accountTransferFormat)
+	return sealTransferVersion(doc, password, accountTransferFormat, 2)
 }
 func sealTransfer(doc any, password, format string) (accountTransferBundle, error) {
-	b := accountTransferBundle{Format: format, Version: 1, Salt: make([]byte, 16), Nonce: make([]byte, 12)}
+	return sealTransferVersion(doc, password, format, 1)
+}
+func sealTransferVersion(doc any, password, format string, version int) (accountTransferBundle, error) {
+	b := accountTransferBundle{Format: format, Version: version, Salt: make([]byte, 16), Nonce: make([]byte, 12)}
 	if _, err := rand.Read(b.Salt); err != nil {
 		return b, err
 	}
@@ -136,7 +145,7 @@ func sealTransfer(doc any, password, format string) (accountTransferBundle, erro
 	if err != nil {
 		return b, err
 	}
-	b.Ciphertext = aead.Seal(nil, b.Nonce, raw, []byte(format+"/v1"))
+	b.Ciphertext = aead.Seal(nil, b.Nonce, raw, []byte(format+"/v"+strconv.Itoa(b.Version)))
 	return b, nil
 }
 func openAccounts(b accountTransferBundle, password string) (accountTransferDocument, error) {
@@ -144,17 +153,18 @@ func openAccounts(b accountTransferBundle, password string) (accountTransferDocu
 	if err := openTransfer(b, password, accountTransferFormat, &doc); err != nil {
 		return doc, err
 	}
-	return doc, validateTransferDocument(doc)
+	err := normalizeTransferDocument(&doc)
+	return doc, err
 }
 func openTransfer(b accountTransferBundle, password, format string, dst any) error {
-	if !transferPasswordOK(password) || b.Format != format || b.Version != 1 || len(b.Salt) != 16 || len(b.Nonce) != 12 || len(b.Ciphertext) < 16 || len(b.Ciphertext) > accountTransferPlainBytes+16 {
+	if !transferPasswordOK(password) || b.Format != format || (b.Version != 1 && !(format == accountTransferFormat && b.Version == 2)) || len(b.Salt) != 16 || len(b.Nonce) != 12 || len(b.Ciphertext) < 16 || len(b.Ciphertext) > accountTransferPlainBytes+16 {
 		return errors.New("迁移文件格式或密码无效")
 	}
 	aead, err := accountTransferCipher(password, b.Salt)
 	if err != nil {
 		return errors.New("无法读取迁移文件")
 	}
-	raw, err := aead.Open(nil, b.Nonce, b.Ciphertext, []byte(format+"/v1"))
+	raw, err := aead.Open(nil, b.Nonce, b.Ciphertext, []byte(format+"/v"+strconv.Itoa(b.Version)))
 	if err != nil {
 		return errors.New("密码错误或迁移文件已损坏")
 	}
@@ -166,12 +176,13 @@ func openTransfer(b accountTransferBundle, password, format string, dst any) err
 
 // Both export and import use the same limits. Group memberships are bounded by
 // the document size, rather than an import-only per-account group limit.
-func validateTransferDocument(doc accountTransferDocument) error {
+func normalizeTransferDocument(doc *accountTransferDocument) error {
 	if len(doc.Accounts) == 0 || len(doc.Accounts) > accountTransferLimit {
 		return errors.New("迁移文件账号数量无效")
 	}
 	seen := map[string]bool{}
-	for _, item := range doc.Accounts {
+	for i := range doc.Accounts {
+		item := &doc.Accounts[i]
 		if len(item.Credential) > accountCredentialBytes {
 			return errors.New("单个账号凭据超过 64 KiB，请缩小后重试")
 		}
@@ -183,6 +194,18 @@ func validateTransferDocument(doc accountTransferDocument) error {
 			return errors.New("迁移文件包含重复 UID")
 		}
 		seen[a.UID] = true
+		if len(item.Label) > 200 {
+			return errors.New("账号备注超过 200 字节")
+		}
+		weight := item.Scheduling.WeightFactor()
+		policy, err := (schedulingInput{Weight: &weight, Reserve: item.Scheduling.ReserveCredits, Disabled: item.Scheduling.DisabledModels}).providerPolicy(provider.WorkBuddy)
+		if err != nil {
+			return errors.New("迁移文件调度设置无效")
+		}
+		if item.Scheduling.Weight < 0 {
+			return errors.New("迁移文件权重无效")
+		}
+		item.Scheduling.DisabledModels = policy.DisabledModels
 	}
 	return nil
 }
@@ -208,7 +231,8 @@ func openAccountImport(req accountImportRequest) (accountTransferDocument, error
 		return accountTransferDocument{}, errors.New("账号文件须为有效的嵌套或扁平凭据 JSON，且不超过 64 KiB")
 	}
 	doc := accountTransferDocument{Accounts: []transferredAccount{{Credential: req.Credential, Groups: []string{"default"}}}}
-	return doc, validateTransferDocument(doc)
+	err := normalizeTransferDocument(&doc)
+	return doc, err
 }
 
 func validImportCredentialShape(obj map[string]json.RawMessage, token, account *map[string]json.RawMessage) bool {
@@ -232,6 +256,11 @@ func (h *Handler) beginAccountTransfer(w http.ResponseWriter) bool {
 	}
 	if !h.accountTransferMu.TryLock() {
 		transferError(w, 429, "另一项账号迁移正在处理，请稍后重试")
+		return false
+	}
+	if h.cfg.Groups != nil && h.cfg.Groups.CheckShared() != nil {
+		h.accountTransferMu.Unlock()
+		transferError(w, 503, "分组存储不可用，请恢复后重新预览")
 		return false
 	}
 	return true
@@ -276,6 +305,11 @@ func (h *Handler) exportAccounts(w http.ResponseWriter, r *http.Request) {
 			transferError(w, 409, "选中的账号已变化，请刷新列表后重试")
 			return
 		}
+		if st.Deleting || len(st.PendingGroups) != 0 {
+			h.accountAdminMu.Unlock()
+			transferError(w, 409, "账号正在删除或等待补办分组，未生成迁移文件")
+			return
+		}
 		a.DeviceIdentity()
 		c := a.Snapshot()
 		c.DeviceProfile = a.Device()
@@ -285,19 +319,29 @@ func (h *Handler) exportAccounts(w http.ResponseWriter, r *http.Request) {
 		raw, _ := json.Marshal(credential)
 		gs := []string{"default"}
 		if h.cfg.Groups != nil {
-			gs = h.cfg.Groups.AccountGroups(uid)
-			if len(gs) == 0 {
-				gs = []string{"default"}
+			registeredGroups, registered, groupErr := h.cfg.Groups.RegisteredMembership(uid)
+			if groupErr != nil || h.cfg.Groups.CheckShared() != nil {
+				h.accountAdminMu.Unlock()
+				transferError(w, 503, "分组存储不可用，未生成迁移文件")
+				return
+			}
+			if registered && len(registeredGroups) == 0 {
+				h.accountAdminMu.Unlock()
+				transferError(w, 409, "账号明确未分配分组；当前迁移不支持管理员专用空分组，未生成迁移文件")
+				return
+			}
+			if registered {
+				gs = registeredGroups
 			}
 		}
-		doc.Accounts = append(doc.Accounts, transferredAccount{Credential: raw, Groups: gs, Disabled: st.Disabled})
+		doc.Accounts = append(doc.Accounts, transferredAccount{Credential: raw, Groups: gs, Disabled: st.Disabled, Label: st.Label, Scheduling: st.Scheduling.Clone()})
 	}
 	h.accountAdminMu.Unlock()
 	if h.cfg.Pool.SharedError() != nil {
 		transferError(w, 503, "账号池存储不可用，未生成迁移文件")
 		return
 	}
-	if err := validateTransferDocument(doc); err != nil {
+	if err := normalizeTransferDocument(&doc); err != nil {
 		transferError(w, 400, err.Error())
 		return
 	}
@@ -372,7 +416,7 @@ func (h *Handler) handleAccountImport(w http.ResponseWriter, r *http.Request, pr
 	for _, item := range doc.Accounts {
 		a, _ := auth.Parse(item.Credential)
 		items[a.UID] = item
-		row := accountImportRow{UID: a.UID, Nickname: a.Nickname, Region: a.Region(), Exists: h.importAccountExists(a.UID), SourceDisabled: item.Disabled, DeviceAction: "preserve", DevicePlatform: a.DeviceProfile.Platform}
+		row := accountImportRow{UID: a.UID, Nickname: a.Nickname, Region: a.Region(), Exists: h.importAccountExists(a.UID), SourceDisabled: item.Disabled, Label: item.Label, Scheduling: item.Scheduling.Clone(), DeviceAction: "preserve", DevicePlatform: a.DeviceProfile.Platform}
 		row.Groups, row.Issue = h.resolveImportGroups(a, item.Groups, req)
 		if err := h.ensureWorkBuddyImportID(r.Context(), a.UID); err != nil {
 			if errors.Is(err, errAmbiguousAccountID) {
@@ -530,7 +574,7 @@ func (h *Handler) handleAccountImport(w http.ResponseWriter, r *http.Request, pr
 		if h.cfg.Groups != nil {
 			pending = targetGroups
 		}
-		added, addErr := h.cfg.Pool.AddPending(a, "imported; awaiting administrator enable", pending)
+		added, addErr := h.cfg.Pool.AddPendingWithPolicy(a, "imported; awaiting administrator enable", pending, item.Scheduling, item.Label)
 		if !added {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			cleanupErr := auth.WithCredentialWrite(cleanupCtx, path, func() error {

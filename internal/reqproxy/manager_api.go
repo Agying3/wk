@@ -193,12 +193,34 @@ func (m *Manager) replaceSubscriptionNodes(subID, fetchedURL string, res *Subscr
 }
 
 // UnbindAccount 解绑账号。
-func (m *Manager) UnbindAccount(uid string) {
-	if slotID, empty := m.pool.UnbindAccount(uid); empty && slotID != "" {
-		if m.kernel != nil {
-			_ = m.kernel.RemoveSlot(slotID)
-		}
+func (m *Manager) UnbindAccount(uid string) error {
+	// Keep the binding retryable until the last local listener is removed.
+	m.kernMu.Lock()
+	defer m.kernMu.Unlock()
+	p := m.pool
+	p.mu.Lock()
+	if err := p.mu.err; err != nil {
+		p.mu.Unlock()
+		return err
 	}
+	if b, ok := p.bindngs[uid]; ok {
+		if m.kernel != nil && b.SlotID != "" && p.slotCountLocked(b.SlotID) == 1 {
+			if err := m.kernel.RemoveSlot(b.SlotID); err != nil {
+				p.mu.Unlock()
+				return err
+			}
+			delete(m.localPorts, b.SlotID)
+			delete(m.localTargets, b.SlotID)
+		}
+		delete(p.bindngs, uid)
+		p.persistLocked()
+	}
+	p.mu.Unlock()
+	if m.store.mu.shared != nil {
+		return m.SharedError()
+	}
+	// Retry the durable write even if the in-memory binding is gone.
+	return m.store.flushChecked()
 }
 
 // PinAccount 把账号 pin 到指定节点（空 = 取消 pin）。

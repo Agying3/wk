@@ -65,13 +65,22 @@ func normalizeImportOptions(req *accountImportRequest, doc *accountTransferDocum
 		credential["nickname"] = nickname
 	}
 	doc.Accounts[0].Credential, _ = json.Marshal(credential)
-	return validateTransferDocument(*doc)
+	return normalizeTransferDocument(doc)
 }
 
 // Explicit targets are strict: an invalid or incompatible choice is shown in
 // preview and cannot silently send the account to default or a different group.
 func (h *Handler) resolveImportGroups(a *auth.Auth, source []string, req accountImportRequest) ([]string, string) {
+	if h.cfg.Groups != nil && h.cfg.Groups.CheckShared() != nil {
+		return nil, "group_store_unavailable"
+	}
+	if req.GroupMode == "append" && source != nil && len(source) == 0 {
+		return nil, "明确空分组无法安全追加；请明确选择替换分组"
+	}
 	if req.GroupMode == "source" {
+		if source != nil && len(source) == 0 {
+			return nil, "明确空分组无法安全迁移；请明确选择替换分组"
+		}
 		groups := h.importGroups(a, source)
 		if len(groups) == 0 {
 			return nil, "无兼容目标分组，请先配置 default 区域或来源同名分组"

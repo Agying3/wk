@@ -100,6 +100,7 @@ func raccoonRow(a *rr.Account) map[string]any {
 		"region":               "cn",
 		"name":                 a.Label,
 		"label":                a.Label,
+		"label_revision":       a.LabelRevision(),
 		"enabled":              a.Enabled,
 		"disabled":             !a.Enabled,
 		"disabled_reason":      a.DisabledReason,
@@ -170,6 +171,11 @@ func raccoonError(w http.ResponseWriter, err error) {
 	writeJSON(w, f.Status, map[string]any{"error": f.Code, "retryable": f.Status >= 500})
 }
 
+func raccoonPatchError(w http.ResponseWriter, err error, completed []string, failed string) {
+	f := rr.Failure(err)
+	writeJSON(w, f.Status, map[string]any{"error": f.Code, "retryable": f.Status >= 500, "completed_actions": completed, "failed_action": failed, "partial": len(completed) > 0})
+}
+
 type raccoonGroupSet map[string]bool
 
 func (h *Handler) compatibleRaccoonGroups() (raccoonGroupSet, error) {
@@ -207,6 +213,24 @@ func (h *Handler) raccoonAction(r *http.Request, id, action string, names []stri
 	}
 	h.accountAdminMu.Lock()
 	defer h.accountAdminMu.Unlock()
+	return h.raccoonActionLocked(r, id, action, names, mode)
+}
+
+// Caller holds accountAdminMu across compound management updates.
+func (h *Handler) raccoonActionLocked(r *http.Request, id, action string, names []string, mode string) error {
+	rt := h.cfg.Raccoon
+	if rt == nil {
+		return rc.Fail(503, "raccoon_unavailable")
+	}
+	if action != "delete" {
+		a, err := rt.Get(r.Context(), id)
+		if err != nil {
+			return err
+		}
+		if a.Deleted {
+			return rc.Fail(409, "deletion_pending")
+		}
+	}
 	key := provider.GroupKey(provider.Raccoon, id)
 	switch action {
 	case "delete":

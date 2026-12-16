@@ -28,6 +28,7 @@ const errors = {
   stopped_after_failure: '前一条失败，已停止后续操作', invalid_selection: '选择已变化，请重新预览', account_changed: '账号已变化，请重新预览', invalid_raccoon_import: '请检查文件版本、数量、重复字段和格式',
   raccoon_preview_changed: '账号、分组或代理槽位与预览不一致，请重新预览。此次未导入任何账号。',
   raccoon_policy_changed: '账号或调度设置已变化，请刷新后重新编辑。',
+  raccoon_label_changed: '备注已被其他管理员修改，请刷新后重新编辑。',
   invalid_account_groups: '目标分组不存在或地区不兼容',
   account_busy: '账号使用中', imported_disabled_group_assignment_failed: '已保存为停用账号，可再次导入补办分组或手动设置',
 };
@@ -112,6 +113,7 @@ export default function RaccoonAccounts({ api, account, groups, onComplete, disa
   const [result, setResult] = useState(null);
   const [busy, setBusy] = useState(false);
   const [label, setLabel] = useState('');
+  const [labelRevision, setLabelRevision] = useState('');
   const [updateExisting, setUpdateExisting] = useState(false);
   const [appendGroups, setAppendGroups] = useState(false);
   const [checked, setChecked] = useState([]);
@@ -190,11 +192,11 @@ export default function RaccoonAccounts({ api, account, groups, onComplete, disa
   };
   const saveLabel = async () => {
     setBusy(true);
-    try { await api(providerAccountPath(account), request('PATCH', { label: label.trim() })); await onComplete(); message.success('备注已保存'); }
-    catch { message.error('备注保存失败'); } finally { setBusy(false); }
+    try { const reply = await api(providerAccountPath(account), request('PATCH', { label: label.trim(), label_revision: labelRevision })); setLabelRevision(reply.account?.label_revision || ''); await onComplete(); message.success('备注已保存'); }
+    catch (e) { message.error(errors[e.message] || '备注保存失败'); if (e.message === 'raccoon_label_changed') { setOpen(false); clearInput(); try { await onComplete(); } catch { message.warning('请手动刷新列表。'); } } } finally { setBusy(false); }
   };
   return <Space wrap>
-    <Button icon={account ? undefined : <UploadOutlined />} disabled={disabled} onClick={() => { setOpen(true); setLabel(account?.label || ''); }}>{account ? '更新小浣熊授权 / 备注' : '导入商汤小浣熊'}</Button>
+    <Button icon={account ? undefined : <UploadOutlined />} disabled={disabled} onClick={() => { setOpen(true); setLabel(account?.label || ''); setLabelRevision(account?.label_revision || ''); }}>{account ? '更新小浣熊授权 / 备注' : '导入商汤小浣熊'}</Button>
     {account && <Button disabled={disabled || busy} onClick={checkSession}>检查小浣熊会话</Button>}
     {account && raccoonClaimCurrent(account) && account.daily_claim?.status === 'claimable' && <Button href="https://xiaohuanxiong.com/" target="_blank" rel="noopener noreferrer">前往商汤官网领取积分</Button>}
     {account && <AccountScheduling account={account} api={api} onComplete={onComplete} disabled={disabled || busy} />}
@@ -202,7 +204,7 @@ export default function RaccoonAccounts({ api, account, groups, onComplete, disa
       okButtonProps={{ disabled: busy || (!done && (disabled || (encrypted && !validTransferPassword(password)) || (result?.preview ? !result.success || chooseRows && !checked.length : !source))) }}
       okText={result && !result.preview ? '关闭' : account ? '更新授权' : result ? updating ? '确认更新授权' : '确认导入' : encrypted ? '解密预览' : '预览'}>
       <Space direction="vertical" style={{ width: '100%' }}>
-        {account && <Space.Compact style={{ width: '100%' }}><Input aria-label="小浣熊账号备注" maxLength={100} value={label} onChange={e => setLabel(e.target.value)} /><Button disabled={busy} onClick={saveLabel}>保存备注</Button></Space.Compact>}
+        {account && <Space.Compact style={{ width: '100%' }}><Input aria-label="小浣熊账号备注" maxLength={100} value={label} onChange={e => setLabel(e.target.value)} /><Button disabled={busy || !labelRevision || new TextEncoder().encode(label.trim()).length > 200} onClick={saveLabel}>保存备注</Button></Space.Compact>}
         {(!result || result.preview) && <>
           <Alert type="info" showIcon message={account ? '仅更新同一账号的凭据。提交时将在线验证，保留原备注、分组、调度设置和启停状态。新文件若缺少刷新令牌，更新后将只能手动续期。'
             : updating ? '只更新已存在的账号，未匹配的条目会跳过。确认后逐个在线验证，成功后替换授权，保留余额、已扣积分、耗尽状态和本地设置。请重新采集余额核对。'

@@ -411,24 +411,27 @@ func (s *Store) flusher() {
 }
 
 // Flush 立即落盘（若有变更）。
-func (s *Store) Flush() {
+func (s *Store) Flush() { _ = s.flushChecked() }
+
+func (s *Store) flushChecked() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.mu.shared != nil {
-		return
+		return s.mu.err
 	}
 	if !s.dirty || s.fp == "" {
-		return
+		return nil
 	}
 	s.st.Normalize()
 	data, err := json.MarshalIndent(s.st, "", "  ")
 	if err != nil {
-		return // 状态结构必可序列化；失败静默保内存
+		return err
 	}
 	if err := writeFileAtomic(s.fp, data, 0o600); err != nil {
-		return
+		return err
 	}
 	s.dirty = false
+	return nil
 }
 
 // Close 停止 flusher 并做最后落盘。

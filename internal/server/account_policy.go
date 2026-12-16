@@ -129,10 +129,14 @@ func (h *Handler) cleanupMembership(key string) error {
 		}
 	}
 	if h.cfg.Collection != nil {
-		h.cfg.Collection.Forget(key)
+		if err := h.cfg.Collection.Forget(key); err != nil {
+			return &registryActionError{503, "collection_cleanup_pending", true}
+		}
 	}
 	if h.cfg.ReqProxy != nil {
-		h.cfg.ReqProxy.UnbindAccount(key)
+		if err := h.cfg.ReqProxy.UnbindAccount(key); err != nil {
+			return &registryActionError{503, "proxy_cleanup_pending", true}
+		}
 	}
 	return nil
 }

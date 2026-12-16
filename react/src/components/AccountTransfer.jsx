@@ -132,7 +132,8 @@ export default function AccountTransfer({ api, mode, uids = [], groups = [], gro
     <Button type="primary" loading={busy || loadingFile} disabled={loadingFile || (mode === 'export' ? !validPassword || password !== passwordAgain || !uids.length : !source || !!optionError || (encrypted && !validPassword) || (preview && !selected.length))} onClick={act}>{mode === 'export' ? '下载加密文件' : preview ? (replace ? `在线核验并更新 ${selected.length} 个授权` : `确认导入 ${selected.length} 个账号`) : encrypted ? '解密并预览' : '预览账号'}</Button>
   </Space>}>
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
-      {mode === 'export' ? <><Alert type="info" showIcon message={`导出所选 ${uids.length} 个账号的授权凭据与分组信息，来源账号不会删除或停用。`} description="迁移文件使用密码加密。请妥善保管密码和文件；在目标实例验证后，可自行停用来源账号。" />
+      {preview && !result && !replace && <details><summary>核对迁移的备注和调度设置</summary><div style={{ maxHeight: 180, overflow: 'auto' }}>{preview.map(account => <div key={account.uid}>{account.uid} · {account.label || '无备注'} · 权重 {account.scheduling?.weight || 1} · 保留积分 {account.scheduling?.reserve_credits ?? '未设置'} · 禁用模型 {(account.scheduling?.disabled_models || []).join('、') || '无'}</div>)}</div></details>}
+      {mode === 'export' ? <><Alert type="info" showIcon message={`导出所选 ${uids.length} 个账号的授权凭据、分组、备注和调度设置，来源账号不会删除或停用。`} description="新包需要支持 v2 的服务器。删除中、分组待办和明确空分组账号不能导出。请妥善保管密码和文件；在目标实例验证后，可自行停用来源账号。" />
         <div><label htmlFor="account-export-password">迁移密码（至少 12 字符）</label><Input.Password id="account-export-password" autoComplete="new-password" value={password} disabled={busy} onChange={e => setPassword(e.target.value)} /></div>
         <div><label htmlFor="account-export-password-again">再次输入密码</label><Input.Password id="account-export-password-again" autoComplete="new-password" value={passwordAgain} disabled={busy} onChange={e => setPasswordAgain(e.target.value)} /></div>
       </> : <>

@@ -54,12 +54,13 @@ func (r *Runtime) Acquire(ctx context.Context, model, key string, allow map[stri
 }
 
 type Route struct {
-	Tenant  string
-	Recheck func() (map[string]bool, error)
-	Router  *cacheroute.Router
-	Trace   cacheroute.Trace
-	Tried   map[string]bool
-	Wait    time.Duration
+	DisableBinding bool
+	Tenant         string
+	Recheck        func() (map[string]bool, error)
+	Router         *cacheroute.Router
+	Trace          cacheroute.Trace
+	Tried          map[string]bool
+	Wait           time.Duration
 }
 
 type waiter struct {
@@ -145,7 +146,10 @@ func (r *Runtime) AcquireRoute(ctx context.Context, model, key string, allow map
 			var candidates, busy, recoverable []*Account
 			var states []pool.RoutingState
 			var selected *Account
-			primary := s.Bindings[key].ID
+			primary := ""
+			if !r.BindingsDisabled && !route.DisableBinding && key != "" {
+				primary = s.Bindings[key].ID
+			}
 			busyPrimary := false
 			known, missing, limited, catalog := false, false, false, false
 			for _, a := range s.Accounts {
@@ -310,8 +314,12 @@ func (r *Runtime) AcquireRoute(ctx context.Context, model, key string, allow map
 			if route.Router != nil && !cfg.Shadow && !cfg.ProtectionDisabled && key != "" && request.Prefix != "" {
 				s.Active[l.key] = activeSession{ID: selected.ID, Key: hotKey(selected.ID, request)}
 			}
-			if key != "" && !busyPrimary && (primary == selected.ID || !slices.Contains(candidates, s.Accounts[primary])) {
-				if len(s.Bindings) >= 4096 && primary == "" {
+			if !r.BindingsDisabled && !route.DisableBinding && key != "" && !busyPrimary && (primary == selected.ID || !slices.Contains(candidates, s.Accounts[primary])) {
+				maxEntries := r.BindingMaxEntries
+				if maxEntries <= 0 {
+					maxEntries = 10000
+				}
+				for len(s.Bindings) >= maxEntries && primary == "" {
 					var oldest string
 					for k, v := range s.Bindings {
 						if oldest == "" || v.Until < s.Bindings[oldest].Until {

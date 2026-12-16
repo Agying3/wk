@@ -186,6 +186,15 @@ func (p *Pool) CompleteGroups(uid string, expected []string) bool {
 	return true
 }
 
+// A deletion tombstone is never an ordinary disabled account.
+func (p *Pool) CollectionEligible(uid string, includeDisabled bool) bool {
+	p.mu.RLock()
+	e := p.byUID[uid]
+	ok := e != nil && !e.deleting && (includeDisabled || !e.disabled)
+	p.mu.RUnlock()
+	return ok && p.SharedError() == nil
+}
+
 // BeginDelete freezes the original record before external cleanup. Keep it
 // visible for idempotent retry if the credential or membership store fails.
 func (p *Pool) BeginDelete(uid string) (*auth.Auth, bool, error) {

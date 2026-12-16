@@ -91,7 +91,7 @@ func TestAccountTransferEncryptedRoundtripAndTamper(t *testing.T) {
 	if _, err := openAccounts(b, transferTestPassword); err == nil {
 		t.Fatal("tampering accepted")
 	}
-	b.Version = 2
+	b.Version = 3
 	if _, err := openAccounts(b, transferTestPassword); err == nil {
 		t.Fatal("unknown version accepted")
 	}

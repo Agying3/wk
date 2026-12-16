@@ -15,13 +15,19 @@ type Settings struct {
 	Concurrency       int            `json:"concurrency"`
 	RequestsPerSecond int            `json:"requests_per_second"`
 	Automatic         bool           `json:"automatic"`
+	RaccoonMode       string         `json:"raccoon_mode,omitempty"`
 	Intervals         map[string]int `json:"intervals"` // seconds; also defines freshness
 }
 
 func DefaultSettings() Settings {
-	return Settings{4, 4, true, map[string]int{"balance": 900, "usage": 300, "credential": 300, "models": 3600, "tasks": 1800}}
+	return Settings{Concurrency: 4, RequestsPerSecond: 4, Automatic: true, RaccoonMode: "config", Intervals: map[string]int{"balance": 900, "usage": 300, "credential": 300, "models": 3600, "tasks": 1800}}
 }
 func (s Settings) Validate() error {
+	switch s.RaccoonMode {
+	case "", "config", "shared", "off":
+	default:
+		return fmt.Errorf("小浣熊采集模式无效")
+	}
 	if s.Concurrency < 1 || s.Concurrency > 16 || s.RequestsPerSecond < 1 || s.RequestsPerSecond > 20 {
 		return fmt.Errorf("并发范围 1–16，请求速率范围 1–20/秒")
 	}

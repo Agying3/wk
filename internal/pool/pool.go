@@ -851,6 +851,11 @@ func (p *Pool) AddDisabledChecked(a *auth.Auth, reason string) (added bool, err 
 }
 
 func (p *Pool) AddPending(a *auth.Auth, reason string, groups []string) (added bool, err error) {
+	return p.AddPendingWithPolicy(a, reason, groups, accountpolicy.Scheduling{}, "")
+}
+
+// AddPendingWithPolicy installs imported policy and quarantine in one insertion.
+func (p *Pool) AddPendingWithPolicy(a *auth.Auth, reason string, groups []string, policy accountpolicy.Scheduling, label string) (added bool, err error) {
 	func() {
 		p.mu.Lock()
 		defer p.mu.Unlock()
@@ -861,11 +866,11 @@ func (p *Pool) AddPending(a *auth.Auth, reason string, groups []string) (added b
 			return
 		}
 		a.BindPersistence()
-		p.byUID[a.UID] = &entry{a: a, disabled: true, reason: reason, pendingGroups: append([]string(nil), groups...)}
+		p.byUID[a.UID] = &entry{a: a, disabled: true, reason: reason, pendingGroups: append([]string(nil), groups...), policy: policy.Clone(), label: label}
 		p.noteChangeLocked(a.UID)
 		added = true
 	}()
-	if added && len(groups) > 0 && !p.SharedEnabled() {
+	if added && (len(groups) > 0 || policy.Custom() || label != "") && !p.SharedEnabled() {
 		return true, p.FlushWithError()
 	}
 	return added, p.SharedError()

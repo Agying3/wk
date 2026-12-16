@@ -88,8 +88,12 @@ func (h *Handler) accountBatch(w http.ResponseWriter, r *http.Request) {
 		account := h.cfg.Pool.AuthByUID(uid)
 		if account == nil {
 			row.Status, row.Detail = "failed", "账号不存在"
-		} else if st, ok := h.cfg.Pool.Status(uid); !ok || st.Deleting {
+			row.Code = "account_not_found"
+		} else if st, ok := h.cfg.Pool.Status(uid); !ok {
+			row.Status, row.Detail, row.Code = "failed", "账号不存在", "account_not_found"
+		} else if st.Deleting {
 			row.Status, row.Detail = "failed", "账号状态变化或正在删除"
+			row.Code = "deletion_pending"
 		} else if req.Action == "groups" {
 			if err := h.ensureUnambiguousAccountID(r.Context(), uid); err != nil {
 				row.Status = "failed"
@@ -139,6 +143,11 @@ func (h *Handler) accountBatch(w http.ResponseWriter, r *http.Request) {
 			ok := true
 			switch req.Action {
 			case "enable":
+				if err := h.workBuddyEnableIssue(uid); err != nil {
+					e := registryError(err)
+					rows[i].Status, rows[i].Detail, rows[i].Code = "failed", e.code, e.code
+					continue
+				}
 				ok = h.cfg.Pool.Enable(uid)
 			case "disable":
 				h.cfg.Pool.Disable(uid, "manual disabled")

@@ -3,6 +3,7 @@ package pool
 import (
 	"context"
 	"errors"
+	"maps"
 	"sort"
 	"time"
 
@@ -13,6 +14,24 @@ var ErrAccountUnavailable = errors.New("account unavailable for model")
 var ErrWaitQueueFull = errors.New("account wait queue full")
 var ErrRouteReserved = errors.New("account reserved for active sessions")
 var ErrSessionQueueFull = errors.New("session wait queue full")
+var ErrRouteScopeChanged = errors.New("route account scope changed")
+var ErrRouteScopeRevoked = errors.New("route account scope revoked")
+
+// Recheck outside the pool lock: resolving a principal may read shared groups.
+// A changed set returns to the caller to select again within its original budget.
+func recheckRouteScope(allow map[string]bool, recheck []func() (map[string]bool, error)) error {
+	if len(recheck) == 0 || recheck[0] == nil {
+		return nil
+	}
+	latest, err := recheck[0]()
+	if err != nil {
+		return err
+	}
+	if (latest == nil) != (allow == nil) || !maps.Equal(latest, allow) {
+		return ErrRouteScopeChanged
+	}
+	return nil
+}
 
 type slotWaiter struct {
 	id, owner string // populated only for cross-process overlap queues
@@ -146,7 +165,7 @@ func (p *Pool) WaitAndAcquireByUIDForModel(ctx context.Context, uid, model strin
 	return p.WaitAndAcquireByUIDForRoute(ctx, uid, model, maxPending, maxTotal, RouteRequest{}, nil, nil)
 }
 
-func (p *Pool) WaitAndAcquireByUIDForRoute(ctx context.Context, uid, model string, maxPending, maxTotal int, route RouteRequest, tried, allow map[string]bool) (*auth.Auth, error) {
+func (p *Pool) WaitAndAcquireByUIDForRoute(ctx context.Context, uid, model string, maxPending, maxTotal int, route RouteRequest, tried, allow map[string]bool, recheck ...func() (map[string]bool, error)) (*auth.Auth, error) {
 	if p.SharedEnabled() {
 		return nil, errors.New("shared admission requires an explicit request lease")
 	}
@@ -200,6 +219,9 @@ func (p *Pool) WaitAndAcquireByUIDForRoute(ctx context.Context, uid, model strin
 	defer ticker.Stop()
 	defer func() { p.mu.Lock(); p.removeWaiterLocked(uid, w); p.mu.Unlock() }()
 	for {
+		if err := recheckRouteScope(allow, recheck); err != nil {
+			return nil, err
+		}
 		p.mu.Lock()
 		if err := ctx.Err(); err != nil {
 			p.mu.Unlock()

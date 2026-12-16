@@ -66,6 +66,7 @@ export function providerAccountState(account, now = Date.now()) {
   return account.availability === 'unknown' || !account.availability ? 'unknown' : 'unavailable';
 }
 export function providerAccountReason(account) {
+  if (account.availability_reason === 'deletion_pending') return reasons.deletion_pending;
   if (account.provider === 'workbuddy') {
     const code = account.disabled_reason || account.availability_reason || account.reason;
     return Object.hasOwn(reasons, code) ? reasons[code] : accountReason(code);
@@ -82,6 +83,9 @@ export function providerAccountReason(account) {
     if (account.renewing) return '正在续期';
     if (account.renew_blocked) return '请检查设备与授权';
     if (account.renewable && account.auto_renew_enabled !== false && !account.renew_error && (account.renew_pending || account.renew_blocked === false)) return '等待续期';
+  }
+  if (account.provider === 'raccoon' && account.enabled === false && !['group_required', 'deletion_pending'].includes(account.availability_reason)) {
+    return ({ manual: '管理员手动停用', import_pending: '导入后等待启用' })[account.disabled_reason] || '已停用，原因为未知';
   }
   const code = account.availability_reason || account.credential_status || account.refresh_status || account.state;
   return reasons[code] || (code && !['ready', 'available', 'healthy'].includes(code) ? '请在详情中核对账号状态' : '');
@@ -175,6 +179,8 @@ export function raccoonDetailSections(account) {
     : '启用，到期前 ' + ((account.renew_before_seconds || 600) % 60 === 0 ? (account.renew_before_seconds || 600) / 60 + ' 分钟' : account.renew_before_seconds + ' 秒') + '自动续期';
   const rows = [
     ['id', '账号 ID', account.account_id], ['groups', '分组', account.groups.join('、') || '未分组'],
+    ['disabled_reason', '停用原因', account.enabled ? '未停用' : ({ manual: '管理员手动停用', import_pending: '导入后等待启用', account_restricted: '上游账号受限' })[account.disabled_reason] || '已停用，原因为未知'],
+    ['disabled_at', '停用时间', account.disabled_at ? time(account.disabled_at) : '无记录'],
     ['auth', '凭据状态', account.credential_status === 'reauthorize_required' && raccoonRenewalLabel(account) === '等待续期' ? '等待续期' : ({ ready: '已验证', unverified: '待采集验证', reauthorize_required: '需要重新授权' })[account.credential_status] || '未知'],
     ['profile', '上游 UID（导入值）', account.export_uid || '未提供'],
     ['expiry', '凭据有效期', time(account.expires_at) + (account.reauthorize_soon ? '（24 小时内到期）' : '')],

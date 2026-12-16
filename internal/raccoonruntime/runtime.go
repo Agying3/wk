@@ -40,7 +40,7 @@ func (r *Runtime) StagePolicy(ctx context.Context, id, label, uid string, policy
 		if s.Accounts[id] != nil {
 			return rc.Fail(409, "account_exists")
 		}
-		s.Accounts[id] = &Account{ID: id, Label: label, AuthFailed: true, ExportUID: uid, Scheduling: policy, PendingGroups: groups}
+		s.Accounts[id] = &Account{ID: id, Label: label, AuthFailed: true, ExportUID: uid, Scheduling: policy, PendingGroups: groups, DisabledReason: "import_pending", DisabledAt: time.Now().Unix()}
 		return nil
 	})
 }
@@ -59,6 +59,8 @@ type Runtime struct {
 	AutoInterval, RecoveryInterval, RenewBefore time.Duration
 	BreakerThreshold                            int
 	BreakerCooldown, BreakerMax, BindingTTL     time.Duration
+	BindingsDisabled                            bool
+	BindingMaxEntries                           int
 	// Native model -> uncached input, cached input and output points per 1K.
 	Rates map[string][]float64
 }
@@ -96,6 +98,7 @@ type Account struct {
 	Enabled, Deleted, AuthFailed, Exhausted                                  bool
 	LegacyRestricted                                                         bool   `json:"Restricted,omitempty"` // read old snapshots only
 	DisabledReason                                                           string `json:",omitempty"`
+	LabelGeneration                                                          uint64 `json:",omitempty"`
 	DisabledAt                                                               int64  `json:",omitempty"`
 	RestrictionCode                                                          string `json:",omitempty"`
 	RecoveryCheckedAt                                                        int64  `json:",omitempty"`
@@ -272,8 +275,11 @@ func (r *Runtime) Get(ctx context.Context, id string) (*Account, error) {
 func (r *Runtime) edit(ctx context.Context, id string, fn func(*Account) error) error {
 	return r.change(ctx, func(s *state) error {
 		a := s.Accounts[id]
-		if a == nil || a.Deleted {
+		if a == nil {
 			return rc.Fail(404, "account_not_found")
+		}
+		if a.Deleted {
+			return rc.Fail(409, "deletion_pending")
 		}
 		return fn(a)
 	})
@@ -402,7 +408,7 @@ func (r *Runtime) ImportChecked(ctx context.Context, c rc.Credential, label, rep
 			if a != nil {
 				return rc.Fail(409, "account_exists")
 			}
-			a = &Account{ID: id, Label: label, Scheduling: policy, PendingGroups: groups}
+			a = &Account{ID: id, Label: label, Scheduling: policy, PendingGroups: groups, DisabledReason: "import_pending", DisabledAt: time.Now().Unix()}
 			s.Accounts[id] = a
 		} else {
 			if a == nil || a.Deleted || a.Version != version || a.Ref != priorRef || a.ImportRevision() != revision {
@@ -479,6 +485,28 @@ func (a *Account) PolicyRevision() string {
 	return hex.EncodeToString(sum[:])
 }
 
+// LabelRevision fences label edits without coupling them to scheduling or renewal.
+func (a *Account) LabelRevision() string {
+	raw, _ := json.Marshal([]any{a.ID, a.Label, a.LabelGeneration})
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+// An empty expected revision retains compatibility with existing API clients.
+func (r *Runtime) SetLabel(ctx context.Context, id, label, expected string) error {
+	return r.edit(ctx, id, func(a *Account) error {
+		if len(label) > 200 {
+			return rc.Fail(400, "invalid_label")
+		}
+		if expected != "" && expected != a.LabelRevision() {
+			return rc.Fail(409, "raccoon_label_changed")
+		}
+		a.Label = label
+		a.LabelGeneration++
+		return nil
+	})
+}
+
 // ImportRevision also fences failures that do not change the secret reference.
 // Keep policy editing independent of credential checks and transient failures.
 func (a *Account) ImportRevision() string {
@@ -515,6 +543,7 @@ func (r *Runtime) Control(ctx context.Context, id, action, label string) error {
 				return rc.Fail(400, "invalid_label")
 			}
 			a.Label = label
+			a.LabelGeneration++
 		default:
 			return rc.Fail(400, "unsupported_account_action")
 		}
