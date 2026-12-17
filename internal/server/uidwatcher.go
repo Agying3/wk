@@ -303,13 +303,16 @@ type UIDWatcher struct {
 	// logf 外部注入的日志函数（AutoEnroller.logf 走控制台可见链路）。
 	logf func(format string, args ...any)
 
-	mu     sync.Mutex
-	cfg    WatchConfig
-	state  watcherState
-	logs   []string // 活动日志（内存，最近 100 条）
-	cancel context.CancelFunc
+	persistMu sync.Mutex // Snapshot and replacement must have the same order.
+	mu        sync.Mutex
+	cfg       WatchConfig
+	state     watcherState
+	logs      []string // 活动日志（内存，最近 100 条）
+	cancel    context.CancelFunc
 	// loopRunning 值班循环是否在跑（Run 常驻模型，Start 幂等拉起用）。
 	loopRunning bool
+	loopDone    chan struct{}
+	closed      bool
 	reloadCh    chan struct{}
 	// running 是否有值班轮触发的加号任务在跑（区别于 AutoEnroller.running：
 	// 手动任务不算）。用于状态回显。
@@ -369,26 +372,39 @@ func (w *UIDWatcher) log(format string, args ...any) {
 // 重新拉起 goroutine（启动时未配置的部署也能热开启）。依赖缺失时
 // 直接返回（状态接口报不可用）。
 func (w *UIDWatcher) Run(ctx context.Context) {
-	if w.en == nil || w.h5 == nil {
-		w.log("监控不可用：豪猪 H5 或自动加号未配置")
-		return
+	if run := w.reserveLoop(ctx); run != nil {
+		run()
 	}
+}
+
+// Publish cancellation, completion and the initial configuration together.
+// Shutdown can then join a reserved loop even before its goroutine starts.
+func (w *UIDWatcher) reserveLoop(parent context.Context) func() {
 	w.mu.Lock()
-	if w.loopRunning {
-		w.mu.Unlock()
-		return // 已有一个循环（main 启动 + Reconfigure 热启动的双保险）
+	defer w.mu.Unlock()
+	if w.closed || w.loopRunning || w.en == nil || w.h5 == nil {
+		return nil
 	}
-	// 配置快照和通知通道同时发布，避免 Reconfigure 在启动间隙丢失开启信号。
+	ctx, cancel := context.WithCancel(parent)
+	done, reload := make(chan struct{}), make(chan struct{}, 1)
 	cfg := w.cfg
-	reload := make(chan struct{}, 1)
-	w.loopRunning, w.reloadCh = true, reload
-	w.mu.Unlock()
-	defer func() {
-		w.mu.Lock()
-		w.loopRunning = false
-		w.reloadCh = nil
-		w.mu.Unlock()
-	}()
+	w.loopRunning, w.reloadCh, w.loopDone, w.cancel = true, reload, done, cancel
+	return func() {
+		defer func() {
+			cancel()
+			w.mu.Lock()
+			w.loopRunning, w.reloadCh, w.loopDone, w.cancel = false, nil, nil, nil
+			w.lastNextTick = time.Time{}
+			close(done)
+			w.mu.Unlock()
+		}()
+		if ctx.Err() == nil {
+			w.runLoop(ctx, cfg, reload)
+		}
+	}
+}
+
+func (w *UIDWatcher) runLoop(ctx context.Context, cfg WatchConfig, reload <-chan struct{}) {
 
 	var ticker *time.Ticker
 	interval := cfg.interval()
@@ -459,17 +475,21 @@ func (w *UIDWatcher) Stop() {
 // Start 拉起值班循环（幂等：已在跑/已在启动过则跳过）。main 启动时和
 // Reconfigure 热开启时都会调——双保险，谁先到谁拉起。
 func (w *UIDWatcher) Start() {
-	w.mu.Lock()
-	if w.loopRunning || w.en == nil || w.h5 == nil {
-		w.mu.Unlock()
-		return
+	if run := w.reserveLoop(context.Background()); run != nil {
+		go run()
 	}
-	w.mu.Unlock()
-	ctx, cancel := context.WithCancel(context.Background())
+}
+
+// StopAndWait seals hot starts before joining the current loop.
+func (w *UIDWatcher) StopAndWait() {
 	w.mu.Lock()
-	w.cancel = cancel
+	w.closed = true
+	cancel, done := w.cancel, w.loopDone
 	w.mu.Unlock()
-	go w.Run(ctx)
+	if cancel != nil {
+		cancel()
+		<-done
+	}
 }
 
 // Reconfigure 运行时更新配置（PUT /watch）。热生效：运行中的循环收到
@@ -1025,7 +1045,8 @@ func (w *UIDWatcher) executeTrigger(ctx context.Context, cfg WatchConfig, p Watc
 	if maxAttempts > affordable {
 		maxAttempts = affordable
 	}
-	err = w.en.AutoRunWith(AutoRunOptions{
+	completed := make(chan AutoEnrollStatus, 1)
+	err = w.en.autoRunWith(AutoRunOptions{
 		PhoneSelection: &haozhuma.PhoneSelection{UID: uid, ISP: p.ISP, Province: p.Province, CardType: p.CardType},
 		Source:         "monitor",
 		ProviderMode:   "haozhuma",
@@ -1033,36 +1054,16 @@ func (w *UIDWatcher) executeTrigger(ctx context.Context, cfg WatchConfig, p Watc
 		Workers:        cfg.workers(),
 		Groups:         cfg.Groups,
 		MaxAttempts:    maxAttempts,
-	})
+	}, completed)
 	if err != nil {
 		w.log("启动加号失败：%v（本轮放弃）", err)
 		return 0
 	}
-	// 等待任务完成：轮询 Status。AutoEnroller 没有完成回调（run 在内部
-	// goroutine 里跑），这里用轮询 + ctx 感知（粒度 2s，任务通常分钟级）。
-	for {
-		st := w.en.Status()
-		if !st.Running {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			// 服务停机：不再等（AutoEnroller 自己的 ctx 收尾会兜底释放）。
-			// 记账照做——消耗已经发生。
-			st = w.en.Status()
-			if st.Running {
-				// 还在跑：用当前成功数记账（保守），标记状态。
-				w.chargeReceived(uid, price, st.OK, st.MessagesReceived, st.StopReason)
-				w.recordEvent(p, uid, ev, price, want, start, st.OK, st.StopReason)
-				return st.OK
-			}
-			break
-		case <-time.After(2 * time.Second):
-		}
-	}
-	st := w.en.Status()
+	// Canceling the watcher stops future dispatches. The admitted batch owns
+	// its own lifetime and can still receive a billable message during drain.
+	st := <-completed
 	w.chargeReceived(uid, price, st.OK, st.MessagesReceived, st.StopReason)
-	w.recordEvent(p, uid, ev, price, want, start, st.OK, st.StopReason)
+	w.recordEvent(p, uid, ev, price, want, start, st)
 
 	// 差码处理：一轮下来 0 成功（典型 = 给出号收不到码）→ 冷却 +
 	// 从豪猪账户移除。冷却不是拉黑（24h 后自动恢复，真补了好库存仍能
@@ -1073,9 +1074,8 @@ func (w *UIDWatcher) executeTrigger(ctx context.Context, cfg WatchConfig, p Watc
 	return st.OK
 }
 
-// recordEvent 事件流水入账（成果面板数据源）。cost 从当前预算口径
-// 推导（OK×Price），note 带任务结束原因。
-func (w *UIDWatcher) recordEvent(p WatchProject, uid, ev string, price float64, want int, start time.Time, ok int, stopReason string) {
+// recordEvent 与预算使用同一批次的最终收码数和结束原因。
+func (w *UIDWatcher) recordEvent(p WatchProject, uid, ev string, price float64, want int, start time.Time, st AutoEnrollStatus) {
 	now := time.Now()
 	e := watchEvent{
 		Time:     now.Format("2006-01-02 15:04:05"),
@@ -1085,10 +1085,10 @@ func (w *UIDWatcher) recordEvent(p WatchProject, uid, ev string, price float64, 
 		Ev:       ev,
 		Price:    price,
 		Want:     want,
-		OK:       ok,
-		Cost:     round2(price * float64(w.en.Status().MessagesReceived)),
+		OK:       st.OK,
+		Cost:     round2(price * float64(st.MessagesReceived)),
 		Duration: int(now.Sub(start).Round(time.Second).Seconds()),
-		Note:     stopReason,
+		Note:     st.StopReason,
 	}
 	w.mu.Lock()
 	w.state.Events = append(w.state.Events, e)
@@ -1189,6 +1189,8 @@ func (w *UIDWatcher) persist() {
 	if w.statePath == "" {
 		return
 	}
+	w.persistMu.Lock()
+	defer w.persistMu.Unlock()
 	w.mu.Lock()
 	w.state.UpdatedAt = time.Now().Format("2006-01-02 15:04:05")
 	snap := w.state.clone()

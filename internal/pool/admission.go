@@ -210,8 +210,12 @@ func (p *Pool) NoteRouteSuccess(uid string, r RouteRequest, service time.Duratio
 }
 
 func (p *Pool) ReleaseRoute(uid string, r RouteRequest) {
+	_ = p.ReleaseRouteChecked(uid, r)
+}
+
+func (p *Pool) ReleaseRouteChecked(uid string, r RouteRequest) error {
 	if p.SharedEnabled() {
-		return
+		return errNoLocalLease
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -221,7 +225,9 @@ func (p *Pool) ReleaseRoute(uid string, r RouteRequest) {
 	if e := p.byUID[uid]; e != nil && e.inFlight.Load() > 0 {
 		e.inFlight.Add(-1)
 		p.notifyWaiterLocked(uid)
+		return nil
 	}
+	return errNoLocalLease
 }
 
 func (p *Pool) reservedLocked(uid string, r RouteRequest, now time.Time) bool {

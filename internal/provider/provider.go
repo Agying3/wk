@@ -2,10 +2,7 @@
 // It deliberately does not store credentials or vendor-specific account types.
 package provider
 
-import (
-	"errors"
-	"strings"
-)
+import "errors"
 
 const WorkBuddy = "workbuddy"
 const CodeArts = "codearts"
@@ -13,8 +10,8 @@ const Raccoon = "raccoon"
 
 // GroupKey uses a separator forbidden in legacy file-backed UIDs.
 func GroupKey(source, id string) string {
-	if source == Raccoon {
-		return Raccoon + "/" + id
+	if definition, ok := builtinRegistry.Definition(source); ok {
+		return definition.GroupKey(id)
 	}
 	return id
 }
@@ -28,24 +25,11 @@ type Model struct {
 // Parse keeps historical bare WorkBuddy model IDs unchanged. CodeArts is
 // opt-in through its reserved namespace; names never fall across providers.
 func Parse(id string) (Model, error) {
-	id = strings.TrimSpace(id)
-	if id == "" {
-		return Model{}, errors.New("model must be a non-empty string")
+	model, _, err := builtinRegistry.Resolve(id)
+	if err != nil {
+		return Model{}, err
 	}
-	m := Model{Provider: WorkBuddy, Native: id, Public: id}
-	if strings.HasPrefix(id, Raccoon+"/") {
-		m.Provider, m.Native = Raccoon, strings.TrimPrefix(id, Raccoon+"/")
-		if m.Native == "" || strings.ContainsAny(m.Native, " \t\r\n\x00") || strings.HasPrefix(m.Native, "/") {
-			return Model{}, errors.New("invalid Raccoon model ID")
-		}
-	}
-	if strings.HasPrefix(id, CodeArts+"/") {
-		m.Provider, m.Native = CodeArts, strings.TrimPrefix(id, CodeArts+"/")
-		if m.Native == "" || strings.ContainsAny(m.Native, "\r\n\x00") {
-			return Model{}, errors.New("invalid CodeArts model ID")
-		}
-	}
-	return m, nil
+	return model, nil
 }
 
 // Grants interprets absent legacy grants as WorkBuddy only, never all vendors.

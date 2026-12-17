@@ -193,23 +193,7 @@ func (a *AutoEnroller) prepareMonitorClient(ctx context.Context, build func(cont
 }
 
 func (a *AutoEnroller) applyFetchConfig(s haozhuma.Settings, persist func() error) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if err := a.smsBusyLocked(); err != nil {
-		return err
-	}
-	if err := persist(); err != nil {
-		return err
-	}
-	if a.hzm == nil || a.hzm.Provider != "ecode" {
-		a.sid = s.Sid
-	}
-	if a.hzm != nil && a.hzm.Provider != "ecode" {
-		a.hzm.Author, a.hzm.ISP = s.Author, s.ISP
-		a.hzm.SetUID(s.UID)
-		a.hzm.SetUIDs(s.UIDs)
-	}
-	return nil
+	return a.applySMSSettings(nil, nil, &s, persist)
 }
 
 // 监控借用参数期间禁止配置发布和手动任务插入，收尾后才释放租约。
@@ -243,17 +227,50 @@ func (h *Handler) setMonitorEnabled(enabled bool) error {
 	if w == nil {
 		return errors.New("豪猪监控尚未配置")
 	}
+	h.configMu.Lock()
+	defer h.configMu.Unlock()
+	_, doc, err := h.readConfigDocumentLocked()
+	if err != nil {
+		return err
+	}
+	// Snapshot after taking the shared configuration lock. A full watch PUT
+	// cannot publish a newer configuration between this read and our commit.
 	w.mu.Lock()
 	cfg := w.cfg
 	cfg.Projects = append([]WatchProject(nil), cfg.Projects...)
 	cfg.Groups = append([]string(nil), cfg.Groups...)
 	w.mu.Unlock()
+	auto := doc.Section("autoenroll")
+	watch, present := auto["watch"].(map[string]any)
+	if present {
+		// The latest file is authoritative, including updates not reflected in
+		// an older runtime snapshot. Only enabled is persisted by this endpoint.
+		raw, marshalErr := json.Marshal(watch)
+		if marshalErr != nil {
+			return marshalErr
+		}
+		cfg = WatchConfig{}
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			return err
+		}
+	} else {
+		// Legacy startup callers may not have persisted watch yet.
+		raw, marshalErr := json.Marshal(cfg)
+		if marshalErr != nil {
+			return marshalErr
+		}
+		if err := json.Unmarshal(raw, &watch); err != nil {
+			return err
+		}
+	}
 	cfg.Enabled = enabled
 	clean, err := cfg.Validate()
 	if err != nil {
 		return err
 	}
-	if err = h.persistWatchConfig(clean); err != nil {
+	watch["enabled"] = enabled
+	auto["watch"] = watch
+	if err = h.commitConfigDocumentLocked(doc); err != nil {
 		return err
 	}
 	w.Reconfigure(clean)

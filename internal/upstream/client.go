@@ -656,11 +656,28 @@ func (c *Client) chatStreamPrepared(ctx context.Context, a *auth.Auth, outBody [
 	// 再清零 Timeout。D4：钩子报错（无可用节点）直接失败，不回退直连。
 	baseCli, err := c.proxyClientForContext(ctx, a)
 	if err != nil {
+		headerTimer.Stop()
 		cancel()
 		return nil, 0, nil, nil, err
 	}
 	cli := *baseCli
 	cli.Timeout = 0
+	// A 307/308 can otherwise replay the inference POST outside the owner's
+	// budget and without another permission check. This copy serves Chat only.
+	cli.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	if err = reqCtx.Err(); err == nil {
+		if admit, _ := ctx.Value(chatAdmissionKey{}).(func() error); admit != nil {
+			err = admit()
+		}
+	}
+	if err != nil {
+		headerTimer.Stop()
+		cancel()
+		if headerTimedOut.Load() {
+			err = ErrStreamHeaderTimeout
+		}
+		return nil, 0, nil, nil, err
+	}
 	observeChat(ctx, ChatObservation{Phase: "request", URL: req.URL.Scheme + "://" + req.URL.Host + req.URL.Path, RequestHeaders: req.Header, Body: outBody})
 	resp, err := doUpstream(&cli, req)
 	// 声明"响应头已到"：若回调抢先抢到 CAS，这里会失败且 headerTimedOut 已置位。
@@ -686,6 +703,11 @@ func (c *Client) chatStreamPrepared(ctx context.Context, a *auth.Auth, outBody [
 		return nil, 0, nil, nil, err
 	}
 	headers = resp.Header.Clone()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		resp.Body.Close()
+		cancel()
+		return nil, resp.StatusCode, nil, headers, errors.New("unexpected inference redirect")
+	}
 	if resp.StatusCode >= 400 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		resp.Body.Close()

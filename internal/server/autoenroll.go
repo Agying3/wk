@@ -410,6 +410,10 @@ func (a *AutoEnroller) logf(format string, args ...any) {
 func (a *AutoEnroller) Status() AutoEnrollStatus {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	return a.statusLocked()
+}
+
+func (a *AutoEnroller) statusLocked() AutoEnrollStatus {
 	counts := map[string]int{}
 	for k, v := range a.runSupplierCounts {
 		counts[k] = v
@@ -579,6 +583,12 @@ func (a *AutoEnroller) AutoRun(n, workers int) error {
 
 // AutoRunWith 带完整参数启动。已在跑时返回错误。
 func (a *AutoEnroller) AutoRunWith(opts AutoRunOptions) error {
+	return a.autoRunWith(opts, nil)
+}
+
+// A monitor supplies a private buffered result channel. Publish the final
+// generation while still holding the run lock, after workers and releases.
+func (a *AutoEnroller) autoRunWith(opts AutoRunOptions, result chan<- AutoEnrollStatus) error {
 	n := opts.Want
 	workers := opts.Workers
 	if workers <= 0 {
@@ -703,6 +713,9 @@ func (a *AutoEnroller) AutoRunWith(opts AutoRunOptions) error {
 			a.mu.Lock()
 			a.running = false
 			a.cancel = nil
+			if result != nil {
+				result <- a.statusLocked()
+			}
 			a.mu.Unlock()
 		}()
 		// 开跑前先清掉历史遗留：上一轮释放失败（或进程被杀）的号还占着豪猪

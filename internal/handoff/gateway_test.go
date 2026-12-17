@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -43,6 +44,8 @@ func TestStreamDrainsAndQueuedPOSTRunsOnlyOnNewRelease(t *testing.T) {
 	g := gatewayFor(t, a.URL)
 	ingress := httptest.NewServer(g)
 	defer ingress.Close()
+	var finishOnce sync.Once
+	defer finishOnce.Do(func() { close(finish) })
 	oldDone := make(chan string, 1)
 	go func() {
 		r, e := http.Get(ingress.URL)
@@ -54,7 +57,13 @@ func TestStreamDrainsAndQueuedPOSTRunsOnlyOnNewRelease(t *testing.T) {
 		b, _ := io.ReadAll(r.Body)
 		oldDone <- string(b)
 	}()
-	<-started
+	select {
+	case <-started:
+	case v := <-oldDone:
+		t.Fatalf("stream ended before start: %s", v)
+	case <-time.After(3 * time.Second):
+		t.Fatal("old stream did not start")
+	}
 	control(t, g, "/hold?expected=a", 204)
 	control(t, g, "/switch?expected=a&next=b&target="+a.URL, 409)
 	newCalls := make(chan string, 2)
@@ -88,7 +97,7 @@ func TestStreamDrainsAndQueuedPOSTRunsOnlyOnNewRelease(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	close(finish)
+	finishOnce.Do(func() { close(finish) })
 	if v := <-oldDone; !strings.Contains(v, "[DONE]") {
 		t.Fatal(v)
 	}
@@ -108,36 +117,36 @@ func TestStreamDrainsAndQueuedPOSTRunsOnlyOnNewRelease(t *testing.T) {
 	}
 }
 func TestQueueCancelFullAndTimeout(t *testing.T) {
-	g := gatewayFor(t, "http://127.0.0.1:1")
-	g.cfg.Wait = 30 * time.Millisecond
-	control(t, g, "/hold?expected=a", 204)
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { _, err := g.acquire(ctx, 200000); done <- err }()
-	for {
+	synctest.Test(t, func(t *testing.T) {
+		g := gatewayFor(t, "http://127.0.0.1:1")
+		g.cfg.Wait = 30 * time.Millisecond
+		control(t, g, "/hold?expected=a", 204)
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { _, err := g.acquire(ctx, 200000); done <- err }()
+		synctest.Wait()
 		g.mu.Lock()
-		n := len(g.queue)
+		queued := len(g.queue)
 		g.mu.Unlock()
-		if n == 1 {
-			break
+		if queued != 1 {
+			t.Fatalf("expected one blocked request, got %d", queued)
 		}
-		time.Sleep(time.Millisecond)
-	}
-	if _, err := g.acquire(context.Background(), 200000); err == nil {
-		t.Fatal("byte limit ignored")
-	}
-	cancel()
-	if err := <-done; err != context.Canceled {
-		t.Fatal(err)
-	}
-	if _, err := g.acquire(context.Background(), 1); err == nil {
-		t.Fatal("deadline ignored")
-	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if len(g.queue) != 0 || g.bytes != 0 || g.active != 0 {
-		t.Fatal("leaked queue reservation")
-	}
+		if _, err := g.acquire(context.Background(), 200000); err == nil {
+			t.Fatal("byte limit ignored")
+		}
+		cancel()
+		if err := <-done; err != context.Canceled {
+			t.Fatal(err)
+		}
+		if _, err := g.acquire(context.Background(), 1); err == nil {
+			t.Fatal("deadline ignored")
+		}
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		if len(g.queue) != 0 || g.bytes != 0 || g.active != 0 {
+			t.Fatal("leaked queue reservation")
+		}
+	})
 }
 func TestTargetsStayLocal(t *testing.T) {
 	for _, s := range []string{"http://example.com:80", "http://127.0.0.1:80/path", "https://127.0.0.1:80", "http://user:pass@127.0.0.1:80"} {

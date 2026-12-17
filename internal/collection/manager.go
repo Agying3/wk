@@ -18,10 +18,14 @@ import (
 const historyLimit = 100
 
 type work struct {
+	key         string
+	task        *taskWork
 	upgradeDone func()
 	target      Target
 	subscribers map[string]*Item
 	running     bool
+	scheduled   bool
+	generation  string
 	manual      bool
 	allow       bool
 	version     uint64
@@ -38,6 +42,7 @@ type Manager struct {
 	versions     map[string]uint64
 	queue        []*work
 	running      int
+	accounts     map[string]bool
 	wake         chan struct{}
 	ctx          context.Context
 	cancel       context.CancelFunc
@@ -54,7 +59,7 @@ func New(opt Options) (*Manager, error) {
 		return nil, fmt.Errorf("采集需要持久化存储和采集器")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	m := &Manager{opt: opt, settings: DefaultSettings(), jobs: map[string]*Job{}, snapshots: map[string]Snapshot{}, works: map[string]*work{}, versions: map[string]uint64{}, wake: make(chan struct{}, 1), ctx: ctx, cancel: cancel}
+	m := &Manager{opt: opt, settings: DefaultSettings(), jobs: map[string]*Job{}, snapshots: map[string]Snapshot{}, works: map[string]*work{}, versions: map[string]uint64{}, accounts: map[string]bool{}, wake: make(chan struct{}, 1), ctx: ctx, cancel: cancel}
 	if err := m.loadLocked(!opt.StartPaused); err != nil {
 		cancel()
 		return nil, err
@@ -243,7 +248,7 @@ func (m *Manager) submitReadyLocked() error {
 	}
 	active := 0
 	for _, j := range m.jobs {
-		if !terminalJob(j.Status) {
+		if !terminalJob(j.Status) && (len(j.Items) == 0 || !strings.HasPrefix(j.Items[0].Resource, "task:")) {
 			active++
 		}
 	}
@@ -254,7 +259,15 @@ func (m *Manager) submitReadyLocked() error {
 }
 
 func (m *Manager) Submit(req Request) (Job, error) {
-	done, admitted := lifecycle.Default.Enter()
+	return m.SubmitContext(context.Background(), req)
+}
+
+// SubmitContext registers child resource work without readmitting its tracked parent.
+func (m *Manager) SubmitContext(ctx context.Context, req Request) (Job, error) {
+	if err := ctx.Err(); err != nil {
+		return Job{}, err
+	}
+	done, admitted := taskAdmission(ctx)
 	if !admitted {
 		return Job{}, fmt.Errorf("服务正在排空")
 	}
@@ -306,6 +319,14 @@ func (m *Manager) Submit(req Request) (Job, error) {
 			seen[t.key()] = true
 		}
 	}
+	generations := map[string]string{}
+	if m.opt.Generation != nil {
+		for _, t := range unique {
+			if _, ok := generations[t.UID]; !ok {
+				generations[t.UID] = m.opt.Generation(t.UID)
+			}
+		}
+	}
 	eligible := map[string]bool{}
 	if m.opt.Eligible != nil {
 		for _, t := range unique {
@@ -323,8 +344,8 @@ func (m *Manager) Submit(req Request) (Job, error) {
 	}
 	additional := 0
 	for _, t := range unique {
-		w := m.works[t.key()]
-		if w == nil || w.version != m.versions[t.key()] {
+		w := m.works[resourceKey(t, req.IncludeDisabled, req.Source)]
+		if w == nil || w.version != m.versions[t.key()] || w.generation != generations[t.UID] {
 			additional++
 		}
 	}
@@ -358,18 +379,16 @@ func (m *Manager) Submit(req Request) (Job, error) {
 			continue
 		}
 		key := i.Target.key()
-		w := m.works[key]
-		if w == nil || w.version != m.versions[key] {
+		workKey := resourceKey(i.Target, req.IncludeDisabled, req.Source)
+		w := m.works[workKey]
+		if w == nil || w.version != m.versions[key] || w.generation != generations[i.Target.UID] {
 			previous := w
-			w = &work{upgradeDone: lifecycle.Default.Track(), previous: previous, target: i.Target, subscribers: map[string]*Item{}, manual: req.Source == "manual", allow: req.IncludeDisabled, version: m.versions[key]}
-			m.works[key] = w
+			w = &work{key: workKey, upgradeDone: lifecycle.Default.Track(), previous: previous, target: i.Target, subscribers: map[string]*Item{}, manual: req.Source == "manual", scheduled: req.Source == "scheduled" || req.Source == "startup", allow: req.IncludeDisabled, version: m.versions[key], generation: generations[i.Target.UID]}
+			m.works[workKey] = w
 			m.queue = append(m.queue, w)
 		}
 		w.subscribers[j.ID] = i
-		if !w.running {
-			w.allow = w.allow || req.IncludeDisabled
-		}
-		w.manual = w.manual || req.Source == "manual"
+
 		if w.running {
 			i.Status = "running"
 		}
@@ -456,13 +475,37 @@ func (m *Manager) Snapshot(uid, r string) Snapshot {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.refreshRelayLocked()
+	s := m.snapshotLocked(uid, r, time.Now().Unix())
+	s.Data = append(json.RawMessage(nil), s.Data...)
+	return s
+}
+
+// SnapshotMetadata refreshes a relay once per list. Do not expose the
+// collection payload or its backing storage to the status endpoint.
+func (m *Manager) SnapshotMetadata(uids []string, resource string) map[string]Snapshot {
+	out := make(map[string]Snapshot, len(uids))
+	if len(uids) == 0 {
+		return out
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.refreshRelayLocked()
+	now := time.Now().Unix()
+	for _, uid := range uids {
+		s := m.snapshotLocked(uid, resource, now)
+		s.Data = nil
+		out[uid] = s
+	}
+	return out
+}
+
+func (m *Manager) snapshotLocked(uid, r string, now int64) Snapshot {
 	s := m.snapshots[(Target{uid, r}).key()]
 	s.Target = Target{uid, r}
 	if s.State == "" {
 		s.State = "unknown"
 	}
-	s.Stale = s.Invalidated || s.LastSuccess == 0 || time.Now().Unix()-s.LastSuccess >= int64(m.settings.Intervals[r])
-	s.Data = append(json.RawMessage(nil), s.Data...)
+	s.Stale = s.Invalidated || s.LastSuccess == 0 || now-s.LastSuccess >= int64(m.settings.Intervals[r])
 	return s
 }
 
@@ -601,6 +644,21 @@ func (m *Manager) Cancel(id string) (Job, error) {
 	}
 	rows := map[string][]byte{}
 	j.Status = "cancelling"
+	for _, w := range m.works {
+		if w.task != nil && w.task.jobID == id {
+			w.task.cancel()
+			if !w.running {
+				m.cancelQueuedTaskLocked(w, context.Canceled)
+			} else {
+				_ = m.save(map[string][]byte{"job/" + id: jobJSON(j)}, nil)
+			}
+			m.poke()
+			if m.storageError != "" {
+				return cloneJob(j, false), fmt.Errorf("%s", m.storageError)
+			}
+			return cloneJob(j, false), nil
+		}
+	}
 	for _, i := range j.Items {
 		if i.Status != "queued" {
 			continue
@@ -608,9 +666,11 @@ func (m *Manager) Cancel(id string) (Job, error) {
 		i.Status = "cancelled"
 		i.FinishedAt = time.Now().Unix()
 		rows[itemKey(id, i.Target)] = encode(i)
-		if w := m.works[i.Target.key()]; w != nil {
-			delete(w.subscribers, id)
-		}
+	}
+	// A job can own running and queued resources simultaneously. Detach only
+	// queued subscribers, including older generations no longer in m.works.
+	for _, w := range m.queue {
+		delete(w.subscribers, id)
 	}
 	m.count(j)
 	rows["job/"+id] = jobJSON(j)
@@ -628,6 +688,9 @@ func (m *Manager) Retry(id string) (Job, error) {
 	}
 	req := Request{Source: "manual", IncludeDisabled: j.IncludeDisabled, Targets: []Target{}}
 	for _, i := range j.Items {
+		if strings.HasPrefix(i.Resource, "task:") {
+			return Job{}, fmt.Errorf("该任务由原入口或运行时恢复，不能作为资源重试")
+		}
 		if i.Status == "failed" || i.Status == "interrupted" {
 			req.Targets = append(req.Targets, i.Target)
 		}
@@ -644,6 +707,10 @@ func (m *Manager) Close() {
 	m.wg.Wait()
 	m.mu.Lock()
 	for _, w := range m.queue {
+		if w.task != nil {
+			m.finishTaskLocked(w, context.Canceled)
+			continue
+		}
 		if w.upgradeDone != nil {
 			w.upgradeDone()
 		}
@@ -665,8 +732,13 @@ func (m *Manager) loop() {
 		m.mu.Lock()
 		for !m.closed && m.running < m.settings.Concurrency {
 			index := -1
+			seenAccounts := map[string]bool{}
 			for n, w := range m.queue {
-				if w.previous != nil && !w.previous.finished {
+				if seenAccounts[w.target.UID] {
+					continue
+				}
+				seenAccounts[w.target.UID] = true
+				if m.accounts[w.target.UID] || w.previous != nil && !w.previous.finished {
 					continue
 				}
 				if index < 0 || w.manual && !m.queue[index].manual {
@@ -678,13 +750,21 @@ func (m *Manager) loop() {
 			}
 			w := m.queue[index]
 			m.queue = append(m.queue[:index], m.queue[index+1:]...)
+			if w.task != nil {
+				w.running = true
+				m.accounts[w.target.UID] = true
+				m.running++
+				m.wg.Add(1)
+				go m.executeTask(w)
+				continue
+			}
 			if len(w.subscribers) == 0 {
 				if w.upgradeDone != nil {
 					w.upgradeDone()
 				}
 				w.finished = true
-				if m.works[w.target.key()] == w {
-					delete(m.works, w.target.key())
+				if m.works[w.key] == w {
+					delete(m.works, w.key)
 				}
 				if w.version == m.versions[w.target.key()] {
 					s := m.snapshots[w.target.key()]
@@ -695,6 +775,7 @@ func (m *Manager) loop() {
 				continue
 			}
 			w.running = true
+			m.accounts[w.target.UID] = true
 			w.previous = nil
 			for _, i := range w.subscribers {
 				i.Status = "running"
@@ -755,10 +836,12 @@ func (m *Manager) execute(w *work) {
 	defer cancel()
 	for attempt < 3 {
 		attempt++
-		m.update(w, "running", attempt, nil)
 		m.mu.Lock()
 		valid := w.version == m.versions[w.target.key()]
 		m.mu.Unlock()
+		if m.opt.Generation != nil && w.generation != m.opt.Generation(w.target.UID) {
+			valid = false
+		}
 		if !valid {
 			err = &Failure{Kind: "superseded", Message: "账号凭证已替换，旧任务未执行", Skip: true}
 			break
@@ -767,7 +850,22 @@ func (m *Manager) execute(w *work) {
 			err = &Failure{Kind: "ineligible", Message: "账号已删除或禁用，未查询", Skip: true}
 			break
 		}
-		data, err = m.run(context.WithValue(ctx, includeDisabledKey{}, w.allow), w.target)
+		m.update(w, "running", attempt, nil)
+		generation := &generationReceipt{initial: w.generation}
+		attemptCtx := context.WithValue(context.WithValue(ctx, attemptKey{}, attempt), generationKey{}, generation)
+		data, err = m.run(context.WithValue(context.WithValue(attemptCtx, includeDisabledKey{}, w.allow), scheduledKey{}, w.scheduled), w.target)
+		if generation.successor != "" {
+			// No other work for this account can be executing. Only follow the
+			// actual committed exchange, never a fresh lookup of arbitrary state.
+			m.mu.Lock()
+			w.generation = generation.successor
+			for _, q := range m.queue {
+				if q.task == nil && q.target.UID == w.target.UID && q.generation == generation.initial && q.version == m.versions[q.target.key()] {
+					q.generation = generation.successor
+				}
+			}
+			m.mu.Unlock()
+		}
 		if err == nil {
 			break
 		}
@@ -790,20 +888,29 @@ func (m *Manager) execute(w *work) {
 			break
 		}
 	}
+	generationValid := m.opt.Generation == nil || w.generation == m.opt.Generation(w.target.UID)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.running--
+	delete(m.accounts, w.target.UID)
 	w.finished = true
-	if m.works[w.target.key()] == w {
-		delete(m.works, w.target.key())
+	currentWork := m.works[w.key] == w
+	if currentWork {
+		delete(m.works, w.key)
 	}
 	rows := map[string][]byte{}
+	if !generationValid && currentWork && w.version == m.versions[w.target.key()] {
+		// A credential rotation without a Forget callback must not strand the
+		// old running snapshot or publish data from the retired generation.
+		m.snapshots[w.target.key()] = Snapshot{Target: w.target, State: "skipped", Invalidated: true, ErrorKind: "superseded"}
+		rows["snapshot/"+w.target.key()] = encode(m.snapshots[w.target.key()])
+	}
 	s := m.snapshots[w.target.key()]
 	s.NextRetryAt = 0
 	s.Error = ""
 	s.ErrorKind = ""
 	s.State = "success"
-	if w.version != m.versions[w.target.key()] {
+	if w.version != m.versions[w.target.key()] || !generationValid {
 		err = &Failure{Kind: "superseded", Message: "账号已删除或凭证已替换，丢弃旧结果", Skip: true}
 	}
 	if err == nil {
@@ -830,7 +937,7 @@ func (m *Manager) execute(w *work) {
 			s.State = "interrupted"
 		}
 	}
-	if w.version == m.versions[w.target.key()] {
+	if w.version == m.versions[w.target.key()] && generationValid {
 		m.snapshots[w.target.key()] = s
 		rows["snapshot/"+w.target.key()] = encode(s)
 	}
@@ -847,6 +954,14 @@ func (m *Manager) execute(w *work) {
 	}
 	_ = m.save(rows, nil)
 	m.poke()
+}
+
+type scheduledKey struct{}
+
+func Scheduled(ctx context.Context) bool { v, _ := ctx.Value(scheduledKey{}).(bool); return v }
+
+func resourceKey(t Target, allow bool, source string) string {
+	return fmt.Sprintf("%s/%t/%s", t.key(), allow, source)
 }
 
 type includeDisabledKey struct{}
@@ -905,5 +1020,27 @@ func (m *Manager) Schedule(source string) {
 			req.Targets = req.Targets[:10000]
 		}
 		_, _ = m.Submit(req)
+	}
+}
+
+type attemptKey struct{}
+type generationKey struct{}
+
+func Attempt(ctx context.Context) int { v, _ := ctx.Value(attemptKey{}).(int); return v }
+
+type generationReceipt struct{ initial, successor string }
+
+func Generation(ctx context.Context) string {
+	if v, _ := ctx.Value(generationKey{}).(*generationReceipt); v != nil {
+		return v.initial
+	}
+	return ""
+}
+
+// ConfirmRotation is for the synchronous resource runner only. It records
+// a durable rotation performed by this call, never an observed replacement.
+func ConfirmRotation(ctx context.Context, successor string) {
+	if v, _ := ctx.Value(generationKey{}).(*generationReceipt); v != nil && v.initial != "" {
+		v.successor = successor
 	}
 }

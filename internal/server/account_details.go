@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/url"
@@ -78,37 +79,41 @@ func accountDisplayDomain(raw string) string {
 
 func (h *Handler) accountDetails(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if h.cfg.Pool == nil {
-		writeJSON(w, 503, map[string]string{"error": "账号池未启用"})
+	details, err := h.workBuddyAccountDetails(r.Context(), r.PathValue("uid"))
+	if err != nil {
+		e := registryError(err)
+		writeJSON(w, e.status, map[string]string{"error": e.code})
 		return
 	}
-	uid := r.PathValue("uid")
+	writeJSON(w, 200, details)
+}
+
+// Query projection shared by the legacy and composite APIs. It never creates
+// device identities and does not depend on an HTTP request or response.
+func (h *Handler) workBuddyAccountDetails(ctx context.Context, uid string) (map[string]any, error) {
+	if h.cfg.Pool == nil {
+		return nil, &registryActionError{503, "账号池未启用", true}
+	}
 	a := h.cfg.Pool.AuthByUID(uid)
 	if h.cfg.Pool.SharedError() != nil {
-		writeJSON(w, 503, map[string]string{"error": "账号池存储不可用"})
-		return
+		return nil, &registryActionError{503, "账号池存储不可用", true}
 	}
 	if a == nil {
-		writeJSON(w, 404, map[string]string{"error": "账号不存在"})
-		return
+		return nil, &registryActionError{404, "账号不存在", false}
 	}
-	if err := h.ensureUnambiguousAccountID(r.Context(), uid); err != nil {
+	if err := h.ensureUnambiguousAccountID(ctx, uid); err != nil {
 		if errors.Is(err, errAmbiguousAccountID) {
-			writeJSON(w, http.StatusConflict, map[string]string{"error": "ambiguous_account_id"})
-		} else {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "account_state_unavailable"})
+			return nil, &registryActionError{409, "ambiguous_account_id", false}
 		}
-		return
+		return nil, &registryActionError{503, "account_state_unavailable", true}
 	}
 	c := a.Snapshot()
 	status, ok := h.cfg.Pool.Status(uid)
 	if h.cfg.Pool.SharedError() != nil {
-		writeJSON(w, 503, map[string]string{"error": "账号池存储不可用"})
-		return
+		return nil, &registryActionError{503, "账号池存储不可用", true}
 	}
 	if !ok {
-		writeJSON(w, 404, map[string]string{"error": "账号已不在账号池中，请刷新列表"})
-		return
+		return nil, &registryActionError{404, "账号已不在账号池中，请刷新列表", false}
 	}
 	p := c.DeviceProfile
 	view := accountDeviceDetails{ProfileSource: "stored", IdentityPresent: c.DeviceID != ""}
@@ -132,7 +137,7 @@ func (h *Handler) accountDetails(w http.ResponseWriter, r *http.Request) {
 	statusView := accountDetailsStatus{Status: status, SuccessCount: status.SuccessCount, ErrTotal: status.ErrTotal, RiskStrikes: status.RiskStrikes, CoolRemaining: status.CoolRemaining,
 		CapacitySize: status.CapacitySize, CapacityRemain: status.CapacityRemain, CapacityUsed: status.CapacityUsed,
 		CycleCapacitySize: status.CycleCapacitySize, CycleCapacityRemain: status.CycleCapacityRemain, CycleCapacityUsed: status.CycleCapacityUsed}
-	writeJSON(w, 200, map[string]any{
+	return map[string]any{
 		"uid": c.UID, "nickname": c.Nickname, "region": a.Region(),
 		"domain": accountDisplayDomain(c.Domain), "enterprise_id": c.EnterpriseID,
 		"account_type": c.AccountType, "oneid_account_id": c.OneIDAccountID,
@@ -140,5 +145,5 @@ func (h *Handler) accountDetails(w http.ResponseWriter, r *http.Request) {
 		"groups": groups, "status": statusView,
 		"credential": map[string]any{"has_access_token": c.AccessToken != "", "has_refresh_token": c.RefreshToken != "", "expires_at": c.ExpiresAt, "import_disabled": c.ImportDisabled},
 		"device":     view,
-	})
+	}, nil
 }

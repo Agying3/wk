@@ -34,6 +34,7 @@ type healthProcessTarget struct {
 	dir, start, listen, release string
 	executable                  os.FileInfo
 	listener                    healthListener
+	cmdline                     []byte
 }
 type healthListener struct{ inode, address string }
 
@@ -51,7 +52,21 @@ func checkContainerProcessHealth(fs healthProcessFS, root string, selfPID int) e
 	// A shared-netns peer may bind the old address after the selected process
 	// dies, even with the same/empty release. Confirm the same process and socket
 	// still own the listener after both HTTP observations.
-	return verifyHealthProcess(fs, target)
+	if err = verifyHealthProcess(fs, target); err != nil {
+		return err
+	}
+	// Re-inventory too: verifying only the selected PID would miss a second
+	// application appearing while the health requests were in flight.
+	current, err := discoverHealthProcess(fs, root, selfPID)
+	if err != nil {
+		return err
+	}
+	if current.dir != target.dir || current.start != target.start || current.release != target.release ||
+		current.listen != target.listen || current.listener != target.listener ||
+		!os.SameFile(current.executable, target.executable) || !bytes.Equal(current.cmdline, target.cmdline) {
+		return errors.New("application health identity changed during probe")
+	}
+	return verifyHealthProcess(fs, current)
 }
 
 func discoverHealthProcess(fs healthProcessFS, root string, selfPID int) (*healthProcessTarget, error) {
@@ -72,8 +87,14 @@ func discoverHealthProcess(fs healthProcessFS, root string, selfPID int) (*healt
 		dir := filepath.Join(root, entry.Name())
 		info, err := fs.Stat(filepath.Join(dir, "exe"))
 		if os.IsNotExist(err) {
-			continue
-		} // exited process or kernel thread
+			// A vanished process or an empty kernel/zombie command line is
+			// distinguishable from an executable whose identity is unknown.
+			raw, readErr := fs.ReadFile(filepath.Join(dir, "cmdline"))
+			if os.IsNotExist(readErr) || readErr == nil && len(bytes.Trim(raw, "\x00")) == 0 {
+				continue
+			}
+			return nil, errors.New("cannot prove application process inventory")
+		}
 		if err != nil {
 			return nil, errors.New("cannot prove application process inventory")
 		}
@@ -105,7 +126,7 @@ func discoverHealthProcess(fs healthProcessFS, root string, selfPID int) (*healt
 		if err != nil {
 			return nil, err
 		}
-		target = &healthProcessTarget{dir: dir, start: start, listen: listen, release: processFlag(args, "release", ""), executable: info, listener: listener}
+		target = &healthProcessTarget{dir: dir, start: start, listen: listen, release: processFlag(args, "release", ""), executable: info, listener: listener, cmdline: bytes.Clone(raw)}
 	}
 	if target == nil {
 		return nil, errors.New("application process unavailable")
@@ -232,7 +253,7 @@ func ownedHealthListener(fs healthProcessFS, dir, listen string) (healthListener
 			owned[strings.TrimSuffix(strings.TrimPrefix(link, "socket:["), "]")] = true
 		}
 	}
-	var found []healthListener
+	var found, listeners []healthListener
 	for _, family := range []string{"tcp", "tcp6"} {
 		raw, err := fs.ReadFile(filepath.Join(dir, "net", family))
 		if os.IsNotExist(err) {
@@ -243,14 +264,18 @@ func ownedHealthListener(fs healthProcessFS, dir, listen string) (healthListener
 		}
 		for _, line := range strings.Split(string(raw), "\n") {
 			fields := strings.Fields(line)
-			if len(fields) <= 9 || fields[3] != "0A" || !owned[fields[9]] {
+			if len(fields) <= 9 || fields[3] != "0A" {
 				continue
 			}
 			ip, localPort, err := parseHealthTCPAddress(fields[1])
 			if err != nil {
 				return healthListener{}, err
 			}
-			if localPort != portNumber || !healthListenIPMatches(host, ip) {
+			if localPort != portNumber {
+				continue
+			}
+			listeners = append(listeners, healthListener{inode: fields[9], address: net.JoinHostPort(ip.String(), port)})
+			if !owned[fields[9]] || !healthListenIPMatches(host, ip) {
 				continue
 			}
 			probeIP := ip
@@ -266,6 +291,23 @@ func ownedHealthListener(fs healthProcessFS, dir, listen string) (healthListener
 	}
 	if len(found) != 1 {
 		return healthListener{}, errors.New("application listener ownership unavailable or ambiguous")
+	}
+	probeHost, _, _ := net.SplitHostPort(found[0].address)
+	probeIP := net.ParseIP(probeHost)
+	for _, listener := range listeners {
+		if listener.inode == found[0].inode {
+			continue
+		}
+		peerHost, _, _ := net.SplitHostPort(listener.address)
+		peerIP := net.ParseIP(peerHost)
+		sameFamily := (probeIP.To4() == nil) == (peerIP.To4() == nil)
+		// SO_REUSEPORT or a wildcard peer can answer on the probed endpoint
+		// while our selected socket remains alive. An IPv6 wildcard may be
+		// dual-stack; proc/net alone cannot prove its IPV6_V6ONLY setting.
+		if sameFamily && (peerIP.IsUnspecified() || peerIP.Equal(probeIP)) ||
+			probeIP.To4() != nil && peerIP.IsUnspecified() {
+			return healthListener{}, errors.New("application health endpoint has competing listeners")
+		}
 	}
 	return found[0], nil
 }
@@ -318,6 +360,10 @@ func verifyHealthProcess(fs healthProcessFS, target *healthProcessTarget) error 
 	start, err := healthProcessStart(fs, target.dir)
 	if err != nil || start != target.start {
 		return errors.New("application process lifetime changed")
+	}
+	cmdline, err := fs.ReadFile(filepath.Join(target.dir, "cmdline"))
+	if err != nil || !bytes.Equal(cmdline, target.cmdline) {
+		return errors.New("application process arguments changed")
 	}
 	listener, err := ownedHealthListener(fs, target.dir, target.listen)
 	if err != nil || listener != target.listener {

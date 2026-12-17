@@ -7,12 +7,14 @@ import (
 	"io"
 	"log"
 	"math"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	"workbuddy2api/internal/inference"
 	"workbuddy2api/internal/provider"
 	"workbuddy2api/internal/traffic"
 	"workbuddy2api/internal/upstream"
@@ -178,6 +180,12 @@ type CompletionStore interface {
 
 // chatStat 单个 chat 请求的日志统计；handler 挂 defer，请求出口后落一行。
 type chatStat struct {
+	execution             *inference.Observation
+	converted             bool
+	rawTerminal           inference.Outcome
+	accounting            inference.Finalizer
+	chargeChecked         func(string, float64, bool) error
+	releaseChecked        func() inference.Outcome
 	trafficResult         *trafficResult
 	trafficAttempt        *traffic.Lease
 	trafficProxy          *traffic.Lease
@@ -220,6 +228,11 @@ type chatStat struct {
 	chargePossible     bool
 
 	logged bool
+}
+
+func (s *chatStat) bindExecution(r *http.Request) {
+	s.execution = inference.FromContext(r.Context())
+	s.converted, _ = r.Context().Value(convertedChatKey{}).(bool)
 }
 
 // MetricsStore receives one aggregate delta when a request finishes.
@@ -309,16 +322,18 @@ func (s *chatStat) done() {
 			s.creditSource = "unknown"
 		}
 	}
-	// Close the accounting window before releasing the slot. Traffic and log
-	// stores can be slow and must not retain capacity after settlement.
-	if s.chargeHook != nil && (success || s.chargePossible) && s.uid != "" {
-		s.chargeHook(s.uid, s.creditsConsumed, s.creditSource == "upstream" || success && s.creditSource == "estimated")
-	} else if s.spendHook != nil && success && s.creditSource != "unknown" && s.uid != "" {
-		s.spendHook(s.uid, s.creditsConsumed)
-	}
-	if s.releaseChargeLease != nil {
-		s.releaseChargeLease()
-		s.releaseChargeLease = nil
+	// Finalize the original WorkBuddy reservation before any traffic/log I/O.
+	s.finishAccounting(success)
+	if s.mode == "stream" && !s.converted {
+		switch {
+		case !success:
+			s.execution.RecordOutput(inference.Failed)
+		case s.passthrough:
+			s.execution.RecordOutput(s.rawTerminal)
+		default:
+			// The normalizer only returns success after its final sentinel.
+			s.execution.RecordOutput(inference.Confirmed)
+		}
 	}
 	s.finishTraffic(status, elapsed)
 	requestMetrics.requests.Add(1)
@@ -460,6 +475,7 @@ type chatStatsReader struct {
 	ttfb           time.Duration
 	seen           bool // 已见过首个 data 帧（TTFB 只记一次）
 	finished       bool // logical terminal reached; buffered bytes must not change usage
+	sawSentinel    bool
 	hasOutputUsage bool
 	hasUsage       bool // 末帧是否带 usage
 	tokens         int
@@ -507,7 +523,7 @@ func (s *chatStatsReader) parseSSELine(line string) {
 	}
 	payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 	if payload == "[DONE]" {
-		s.finished = true
+		s.finished, s.sawSentinel = true, true
 		return
 	}
 	if !s.seen {

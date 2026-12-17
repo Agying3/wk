@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"net/http"
-	"strings"
 
 	"workbuddy2api/internal/session"
 )
@@ -18,17 +17,10 @@ type requestSessionKey struct{}
 // This is the sole request-admission entry point for affinity identity. All
 // consumers reuse the context value, never rebuild an ID from rewritten text.
 func (h *Handler) resolveSession(doc map[string]any, r *http.Request) (requestSession, error) {
-	namespace := routeNamespace(r)
 	model, _ := doc["model"].(string)
-	model = strings.TrimSpace(model)
-	raccoon := strings.HasPrefix(model, "raccoon/")
-	if raccoon {
-		namespace = "provider:raccoon:v1:" + namespace
-	}
-	codeArts := strings.HasPrefix(model, "codearts/")
-	if codeArts {
-		namespace = "provider:codearts:v1:" + namespace
-	}
+	_, definition, _ := h.providers().names.Resolve(model)
+	module := h.providers().modules[definition.ID]
+	namespace := definition.SessionPrefix + routeNamespace(r)
 	if existing, ok := r.Context().Value(requestSessionKey{}).(requestSession); ok && existing.Namespace == namespace {
 		return existing, nil
 	}
@@ -39,10 +31,8 @@ func (h *Handler) resolveSession(doc map[string]any, r *http.Request) (requestSe
 		if err != nil {
 			return requestSession{}, err
 		}
-		if h.cfg.Upstream != nil && !codeArts && !raccoon {
-			if _, err = h.cfg.Upstream.PrepareChatBodyWithRewrite(normalized, nil); err != nil {
-				return requestSession{}, err
-			}
+		if err = module.prepareSession(h, normalized); err != nil {
+			return requestSession{}, err
 		}
 	}
 	resolved := requestSession{Identity: h.sessionResolver.Resolve(namespace, doc, normalized, r.Header), Namespace: namespace}

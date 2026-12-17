@@ -117,5 +117,7 @@ type Options struct {
 	StartPaused bool
 	// Eligible is rechecked immediately before dispatch, including disabled state.
 	Eligible func(uid string, includeDisabled bool) bool
-	UIDs     func() []string
+	// Generation is an opaque, non-secret, process-local identity. Never persisted.
+	Generation func(uid string) string
+	UIDs       func() []string
 }

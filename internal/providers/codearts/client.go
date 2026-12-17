@@ -72,7 +72,7 @@ func New(cfg Config) (*Client, error) {
 	if now == nil {
 		now = time.Now
 	}
-	return &Client{http: &clone, endpoints: e, now: now, preflightLimit: limit, preflightTimeout: timeout}, nil
+	return &Client{http: &clone, endpoints: e, now: now, preflightLimit: limit, preflightTimeout: timeout, beforeModelRequest: cfg.BeforeModelRequest}, nil
 }
 
 func isLoopback(host string) bool {

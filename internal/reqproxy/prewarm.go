@@ -23,7 +23,15 @@ type AccountSource interface {
 
 // SetAccounts 注入账号清单（nil = 关闭预热）。
 func (m *Manager) SetAccounts(src AccountSource) {
+	m.acctMu.Lock()
 	m.acctSrc = src
+	m.acctMu.Unlock()
+}
+
+func (m *Manager) accounts() AccountSource {
+	m.acctMu.RLock()
+	defer m.acctMu.RUnlock()
+	return m.acctSrc
 }
 
 // PrewarmAll 给全部未绑定账号预建槽位。返回 (新建绑定数, 失败数)。
@@ -31,14 +39,15 @@ func (m *Manager) SetAccounts(src AccountSource) {
 // 已绑定的跳过（稳定性优先）；无可用节点不报错（保持惰性路径兜底）；
 // 单账号失败不阻塞其余。每个新建槽位立即接内核（端口立即可用）。
 func (m *Manager) PrewarmAll() (bound, failed int) {
-	if m.acctSrc == nil {
+	src := m.accounts()
+	if src == nil {
 		return 0, 0
 	}
 
-	uids := m.acctSrc.UIDs()
+	uids := src.UIDs()
 	sort.Strings(uids)
 	for _, uid := range uids {
-		region := m.acctSrc.RegionOf(uid)
+		region := src.RegionOf(uid)
 		if region == "" {
 			region = "cn"
 		}
@@ -74,7 +83,7 @@ func (m *Manager) PrewarmAll() (bound, failed int) {
 // 节点立即可分配）时预热——供健康检查轮/订阅刷新后/启用切换后调用；
 // 池空时静默跳过。
 func (m *Manager) PrewarmIfDue() {
-	if m.acctSrc == nil {
+	if m.accounts() == nil {
 		return
 	}
 	// 池里没有任何候选（静态筛选后为空）→ 分配必失败，不浪费

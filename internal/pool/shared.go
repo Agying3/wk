@@ -1,7 +1,6 @@
 package pool
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -9,10 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"workbuddy2api/internal/accountpolicy"
 	"workbuddy2api/internal/auth"
 	"workbuddy2api/internal/coordination"
 )
@@ -46,6 +47,8 @@ func (m *poolMutex) RUnlock() { m.Unlock() }
 
 type sharedFailure struct{ err error }
 type sharedPool struct {
+	// Set only by the isolated benchmark before either member runs.
+	observe      func(phase string, elapsed time.Duration, bytes int)
 	store        *coordination.Store
 	owner        string
 	alive        func(string) (bool, error)
@@ -53,8 +56,8 @@ type sharedPool struct {
 	tx           *coordination.Tx
 	cancel       context.CancelFunc
 	state        sharedState
-	before       sharedState
-	baseline     []byte
+	original     []byte
+	baseline     sharedState
 	observations observations
 	reaped       bool
 	hidden       map[string]*entry
@@ -210,6 +213,28 @@ func (s *sharedPool) fail(err error) {
 	}
 }
 
+// Keep production reads free of timers. These wrappers measure full runtime
+// rows only, excluding observations, account restore and database encoding.
+func (s *sharedPool) encodeState(state sharedState) ([]byte, error) {
+	if s.observe == nil {
+		return json.Marshal(state)
+	}
+	start := time.Now()
+	raw, err := json.Marshal(state)
+	s.observe("encode", time.Since(start), len(raw))
+	return raw, err
+}
+
+func (s *sharedPool) decodeState(raw []byte, state *sharedState) error {
+	if s.observe == nil {
+		return json.Unmarshal(raw, state)
+	}
+	start := time.Now()
+	err := json.Unmarshal(raw, state)
+	s.observe("decode", time.Since(start), len(raw))
+	return err
+}
+
 func (s *sharedPool) begin(p *Pool) {
 	// An ambiguous commit is a permanent fence for this process. It must not
 	// guess whether a state mutation succeeded and overwrite a newer revision.
@@ -220,7 +245,14 @@ func (s *sharedPool) begin(p *Pool) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	s.cancel = cancel
+	var start time.Time
+	if s.observe != nil {
+		start = time.Now()
+	}
 	tx, err := s.store.Begin(ctx, "pool/runtime")
+	if err == nil && s.observe != nil {
+		s.observe("begin", time.Since(start), 0)
+	}
 	if err != nil {
 		cancel()
 		s.cancel = nil
@@ -230,22 +262,12 @@ func (s *sharedPool) begin(p *Pool) {
 		return
 	}
 	raw := tx.Value()
-	var state, before sharedState
-	if err = json.Unmarshal(raw, &state); err == nil && ((state.Version != 1 && state.Version != 2) || state.Accounts == nil || state.Leases == nil) {
+	var state sharedState
+	if err = s.decodeState(raw, &state); err == nil && ((state.Version != 1 && state.Version != 2) || state.Accounts == nil || state.Leases == nil) {
 		err = errors.New("incompatible shared pool state")
-	}
-	// Keep a distinct rollback snapshot: leases and queue records are mutated in place.
-	if err == nil {
-		err = json.Unmarshal(raw, &before)
 	}
 	if err == nil {
 		s.observations, err = restoreObservations(tx, &state)
-		if err == nil {
-			before.Accounts = make(map[string]sharedAccount, len(state.Accounts))
-			for uid, a := range state.Accounts {
-				before.Accounts[uid] = a
-			}
-		}
 	}
 	var reaped bool
 	if err == nil {
@@ -262,7 +284,9 @@ func (s *sharedPool) begin(p *Pool) {
 	}
 	s.tx = tx
 	s.state = state
-	s.before = before
+	// Only a failed transaction needs a rollback decode. Keep the original row
+	// and companion observations, never a second mutable copy of the authority.
+	s.original = raw
 	s.reaped = reaped
 	s.restore(p, state)
 	// Compare the restored representation, not PostgreSQL's JSONB encoding or
@@ -274,18 +298,9 @@ func (s *sharedPool) begin(p *Pool) {
 		// These account changes must still be written back to the authority.
 		account.State = state.Accounts[uid].State
 		account.CredentialPath = state.Accounts[uid].CredentialPath
-		baseline.Accounts[uid] = account
+		baseline.Accounts[uid] = canonicalSharedAccount(account)
 	}
-	if s.baseline, err = json.Marshal(baseline); err != nil {
-		tx.Rollback()
-		cancel()
-		s.tx = nil
-		s.cancel = nil
-		s.fail(err)
-		s.hidden = p.byUID
-		p.byUID = map[string]*entry{}
-		return
-	}
+	s.baseline = cloneSharedBaseline(baseline)
 }
 
 func (s *sharedPool) finish(p *Pool) {
@@ -303,18 +318,23 @@ func (s *sharedPool) finish(p *Pool) {
 	// retaining them until MaxSessions is reached. Running streams keep theirs.
 	p.pruneLeasesLocked(time.Now())
 	next := s.capture(p)
-	raw, err := json.Marshal(next)
-	if err == nil {
-		if !s.reaped && bytes.Equal(raw, s.baseline) {
-			err = tx.CommitCurrent()
-		} else {
-			err = commitRuntime(tx, next, raw, s.observations)
-		}
+	var err error
+	if !s.reaped && reflect.DeepEqual(next, s.baseline) {
+		err = tx.CommitCurrent()
 	} else {
-		tx.Rollback()
+		var raw []byte
+		if raw, err = s.encodeState(next); err == nil {
+			// No listeners need a wakeup when the queue is empty. Registering
+			// a ticket cannot free capacity and must not wake its own waiter.
+			if len(next.Waiters) > 0 && (s.reaped || !addedWaiter(s.baseline.Waiters, next.Waiters)) {
+				tx.NotifyOnCommit()
+			}
+			err = commitRuntime(tx, next, raw, s.observations)
+		} else {
+			tx.Rollback()
+		}
 	}
-	s.baseline = nil
-	s.observations = nil
+	s.baseline = sharedState{}
 	s.reaped = false
 	if s.cancel != nil {
 		s.cancel()
@@ -322,9 +342,17 @@ func (s *sharedPool) finish(p *Pool) {
 	}
 	if err != nil {
 		s.fail(err)
-		s.restore(p, s.before)
+		var before sharedState
+		if decodeErr := s.decodeState(s.original, &before); decodeErr == nil {
+			applyObservations(&before, s.observations)
+			s.restore(p, before)
+		}
+		s.original = nil
+		s.observations = nil
 		return
 	}
+	s.original = nil
+	s.observations = nil
 	s.state = next
 	p.dirty.Store(false)
 	p.dirtySet = map[string]dirtyOp{}
@@ -356,7 +384,7 @@ func (s *sharedPool) capture(p *Pool) sharedState {
 		if e.credentialGeneration > 0 || e.policy.Custom() || e.label != "" || e.deleting || len(e.pendingGroups) > 0 {
 			r.Version = 2
 		}
-		r.Accounts[uid] = sharedAccount{State: p.stateAccountOfLocked(e), CredentialPath: path, CredentialGeneration: e.credentialGeneration, Spent: e.spent, LastUsed: e.lastUsed, BreakerUntil: e.breakerUntil, Fails: e.fails, RetryCount: e.retryCount, RecoveryID: e.authRecoveryID, Recovering: e.authRecovering, RecoveryOwner: owner}
+		r.Accounts[uid] = canonicalSharedAccount(sharedAccount{State: p.stateAccountOfLocked(e), CredentialPath: path, CredentialGeneration: e.credentialGeneration, Spent: e.spent, LastUsed: e.lastUsed, BreakerUntil: e.breakerUntil, Fails: e.fails, RetryCount: e.retryCount, RecoveryID: e.authRecoveryID, Recovering: e.authRecovering, RecoveryOwner: owner})
 	}
 	for uid, routes := range p.routeLeases {
 		r.Routes[uid] = map[string]sharedRoute{}
@@ -381,6 +409,10 @@ func (s *sharedPool) capture(p *Pool) sharedState {
 }
 
 func (s *sharedPool) restore(p *Pool, r sharedState) {
+	s.restoreAt(p, r, time.Now())
+}
+
+func (s *sharedPool) restoreAt(p *Pool, r sharedState, sampledAt time.Time) {
 	next := map[string]*entry{}
 	for uid, account := range r.Accounts {
 		a := &auth.Auth{UID: uid}
@@ -401,7 +433,7 @@ func (s *sharedPool) restore(p *Pool, r sharedState) {
 			}
 		}
 		v := account.State
-		e := &entry{a: a, credentialGeneration: account.CredentialGeneration, disableCause: v.DisableCause, policy: loadPolicy(v.Scheduling), label: v.Label, unknownCharges: v.UnknownCharges, chargeRevision: v.ChargeRevision, pendingGroups: v.PendingGroups, deleting: v.Deleting, credits: v.Credits, capacitySize: v.CapacitySize, capacityRemain: v.CapacityRemain, capacityUsed: v.CapacityUsed, cycleCapacitySize: v.CycleCapacitySize, cycleCapacityRemain: v.CycleCapacityRemain, cycleCapacityUsed: v.CycleCapacityUsed, creditUpdatedAt: v.CreditUpdatedAt, disabled: v.Disabled, reason: v.Reason, until: v.Until, coolKind: v.CoolKind, modelCooldowns: loadModelCooldowns(v.ModelCooldowns), successCount: v.SuccessCount, errTotal: v.ErrTotal, lastErr: v.LastErr, lastSuccess: v.LastSuccess, riskStrikes: v.RiskStrikes, authUntil: v.AuthUntil, spent: account.Spent, lastUsed: account.LastUsed, breakerUntil: account.BreakerUntil, fails: account.Fails, retryCount: account.RetryCount, authRecoveryID: account.RecoveryID, authRecovering: account.Recovering}
+		e := &entry{a: a, credentialGeneration: account.CredentialGeneration, disableCause: v.DisableCause, policy: loadPolicy(v.Scheduling), label: v.Label, unknownCharges: v.UnknownCharges, chargeRevision: v.ChargeRevision, pendingGroups: v.PendingGroups, deleting: v.Deleting, credits: v.Credits, capacitySize: v.CapacitySize, capacityRemain: v.CapacityRemain, capacityUsed: v.CapacityUsed, cycleCapacitySize: v.CycleCapacitySize, cycleCapacityRemain: v.CycleCapacityRemain, cycleCapacityUsed: v.CycleCapacityUsed, creditUpdatedAt: v.CreditUpdatedAt, disabled: v.Disabled, reason: v.Reason, until: v.Until, coolKind: v.CoolKind, modelCooldowns: loadModelCooldownsAt(v.ModelCooldowns, sampledAt), successCount: v.SuccessCount, errTotal: v.ErrTotal, lastErr: v.LastErr, lastSuccess: v.LastSuccess, riskStrikes: v.RiskStrikes, authUntil: v.AuthUntil, spent: account.Spent, lastUsed: account.LastUsed, breakerUntil: account.BreakerUntil, fails: account.Fails, retryCount: account.RetryCount, authRecoveryID: account.RecoveryID, authRecovering: account.Recovering}
 		next[uid] = e
 	}
 	for _, lease := range r.Leases {
@@ -577,6 +609,9 @@ func (p *Pool) AcquireShared(model string, r RouteRequest, tried, allow map[stri
 	}
 	p.mu.Unlock()
 	if err := p.SharedError(); err != nil {
+		if lease.ID != "" {
+			return nil, Lease{}, &accountpolicy.LeaseAdmissionError{Cause: err}
+		}
 		return nil, Lease{}, err
 	}
 	return a, lease, nil
@@ -617,6 +652,28 @@ func (p *Pool) ReleaseLease(lease Lease) error {
 // overlapping processes. It is unrelated to release draining; ready accounts
 // continue accepting work throughout a deployment.
 func (p *Pool) WaitAcquireShared(ctx context.Context, uid, model string, maxPending, maxTotal int, route RouteRequest, tried, allow map[string]bool, recheck ...func() (map[string]bool, error)) (*auth.Auth, Lease, error) {
+	return p.waitAcquireShared(ctx, uid, model, maxPending, maxTotal, route, tried, allow, sharedWaitStrategy{notices: true, fallback: time.Second}, recheck...)
+}
+
+func addedWaiter(before, after map[string][]sharedWaiter) bool {
+	for uid, q := range after {
+		if len(q) > len(before[uid]) {
+			return true
+		}
+	}
+	return false
+}
+
+type sharedWaitStrategy struct {
+	notices  bool
+	fallback time.Duration
+	// Isolated tests can fail or drop hints without failing the authority.
+	changes func(context.Context) (<-chan struct{}, error)
+}
+
+// Keeping the strategy explicit lets the isolated benchmark replay the exact
+// same queued work with the previous 100ms polling policy.
+func (p *Pool) waitAcquireShared(ctx context.Context, uid, model string, maxPending, maxTotal int, route RouteRequest, tried, allow map[string]bool, strategy sharedWaitStrategy, recheck ...func() (map[string]bool, error)) (*auth.Auth, Lease, error) {
 	if !p.SharedEnabled() {
 		return nil, Lease{}, errors.New("shared pool is not enabled")
 	}
@@ -642,9 +699,24 @@ func (p *Pool) WaitAcquireShared(ctx context.Context, uid, model string, maxPend
 			p.mu.Unlock()
 		}
 	}()
-	ticker := time.NewTicker(100 * time.Millisecond)
+	ticker := time.NewTicker(strategy.fallback)
 	defer ticker.Stop()
 	for {
+		var changed <-chan struct{}
+		if strategy.notices {
+			// Subscribe BEFORE the authority recheck. A commit in the read/wait
+			// gap closes this generation; a disconnect also wakes it. Notification
+			// failure falls back to polling and cannot bypass the authority fence.
+			subscribe := strategy.changes
+			if subscribe == nil {
+				subscribe = p.shared.Load().store.Changes
+			}
+			var notificationErr error
+			changed, notificationErr = subscribe(ctx)
+			if notificationErr != nil {
+				changed = nil
+			}
+		}
 		if err := recheckRouteScope(allow, recheck); err != nil {
 			return nil, Lease{}, err
 		}
@@ -722,11 +794,11 @@ func (p *Pool) WaitAcquireShared(ctx context.Context, uid, model string, maxPend
 			a := e.a
 			p.mu.Unlock()
 			if err := p.SharedError(); err != nil {
-				return nil, Lease{}, err
+				return nil, Lease{}, &accountpolicy.LeaseAdmissionError{Cause: err}
 			}
 			if err := ctx.Err(); err != nil {
-				_ = p.ReleaseLease(lease)
-				return nil, Lease{}, err
+				releaseErr := p.ReleaseLease(lease)
+				return nil, Lease{}, &accountpolicy.LeaseAdmissionError{Cause: err, ReleaseConfirmed: releaseErr == nil}
 			}
 			return a, lease, nil
 		}
@@ -737,6 +809,7 @@ func (p *Pool) WaitAcquireShared(ctx context.Context, uid, model string, maxPend
 		select {
 		case <-ctx.Done():
 			return nil, Lease{}, ctx.Err()
+		case <-changed:
 		case <-ticker.C:
 		}
 	}

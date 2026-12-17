@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"slices"
@@ -257,7 +256,7 @@ func (h *Handler) metadataPreviewRows(ctx context.Context, entries []accountMeta
 				row.Code = registryError(err).code
 			} else if existing.ID != "" {
 				row.AccountID = existing.ID
-				if err := h.ensureUnambiguousAccountID(ctx, existing.ID); err != nil {
+				if err := h.codeArtsMetadataGroups(ctx, existing, entry.Groups); err != nil {
 					row.Status = "failed"
 					row.Code = registryError(err).code
 				}
@@ -324,37 +323,15 @@ func (h *Handler) accountMetadataImport(w http.ResponseWriter, r *http.Request) 
 			}
 			continue
 		}
-		// The source reference is untrusted provenance only. StageMetadata
-		// allocates a new local ca_ ID and installs no authentication facts.
-		h.accountAdminMu.Lock()
-		account, err := h.cfg.CodeArts.StageMetadata(r.Context(), entry.Label, entry.ManualModels, entry.SourceAccountID)
-		if err != nil {
-			h.accountAdminMu.Unlock()
-			rows[i].Status = "failed"
-			rows[i].Code = registryError(err).code
-			stop = true
-			continue
-		}
+		account, err := h.importCodeArtsMetadata(r.Context(), entry)
 		rows[i].AccountID = account.ID
-		if err := h.ensureUnambiguousAccountID(r.Context(), account.ID); err != nil {
+		if err != nil {
 			rows[i].Status = "failed"
-			if errors.Is(err, errAmbiguousAccountID) {
-				rows[i].Code = "ambiguous_account_id"
-			} else {
-				rows[i].Code = "account_state_unavailable"
-			}
-			stop = true
-			h.accountAdminMu.Unlock()
+			e := registryError(err)
+			rows[i].Code = e.code
+			stop = e.status >= 500 || r.Context().Err() != nil
 			continue
 		}
-		if err := h.cfg.Groups.SetAccountGroups(account.ID, entry.Groups); err != nil {
-			h.accountAdminMu.Unlock()
-			rows[i].Status = "failed"
-			rows[i].Code = "group_update_failed"
-			stop = true
-			continue
-		}
-		h.accountAdminMu.Unlock()
 		rows[i].Status = "success"
 	}
 	writeJSON(w, 200, map[string]any{"version": 2, "mode": "metadata", "results": rows, "stop": stop, "requires_authorization": true, "credentials_included": false})

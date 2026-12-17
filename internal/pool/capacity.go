@@ -18,8 +18,11 @@ func (p *Pool) CapacityForModel(model string) Capacity {
 	model = normalizeModel(model)
 	p.mu.RLock()
 	defer p.mu.RUnlock()
+	return p.capacityForModelLocked(model, time.Now())
+}
+
+func (p *Pool) capacityForModelLocked(model string, now time.Time) Capacity {
 	out := Capacity{Model: model, PerAccount: p.maxInFlight, Unlimited: p.maxInFlight <= 0}
-	now := time.Now()
 	for _, e := range p.byUID {
 		used := e.inFlight.Load()
 		out.InFlight += used // includes requests still finishing on a cooling account

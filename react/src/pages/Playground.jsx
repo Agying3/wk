@@ -1,7 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Alert, App, Button, Card, Collapse, Descriptions, Empty, Form, Input, InputNumber, Select, Space, Switch, Table, Tag, Typography } from 'antd';
 import { CopyOutlined, ReloadOutlined, SendOutlined, StopOutlined } from '@ant-design/icons';
-import { buildPlaygroundRequest, defaultPlaygroundForm, playgroundAccounts, playgroundUsage, readPlaygroundResponse, reconcilePlaygroundSelection, redactPlaygroundSecrets, rememberPlaygroundRun } from '../lib/playground';
+import { buildPlaygroundRequest, defaultPlaygroundForm, playgroundAccounts, playgroundUsage, readPlaygroundResponse, reconcileAvailableModel, reconcilePlaygroundSelection, redactPlaygroundSecrets, rememberPlaygroundRun } from '../lib/playground';
+import { useConsoleResources } from '../lib/useConsoleResources';
+import { businessReceipt, readManagementReceipt, receiptNotice } from '../lib/managementReceipt';
 import './playground.css';
 
 const { Text } = Typography;
@@ -11,7 +13,7 @@ const accountReasons = { disabled: '已停用', cooling_or_unhealthy: '冷却或
 const token = value => value === null || value === undefined ? '未知' : value.toLocaleString();
 const seconds = value => value === null || value === undefined ? '—' : `${(value / 1000).toFixed(2)}s`;
 
-export default function Playground({ api, headers = {}, models = [], onUnauthorized }) {
+export default function Playground({ api, resources, sessionSignal, headers = {}, models = [], catalogReady = true, onUnauthorized }) {
   const { message } = App.useApp();
   const [form, setForm] = useState({ ...defaultPlaygroundForm });
   const [options, setOptions] = useState({ groups: [], accounts: [] });
@@ -25,32 +27,42 @@ export default function Playground({ api, headers = {}, models = [], onUnauthori
   const [history, setHistory] = useState([]);
   const [validationError, setValidationError] = useState('');
   const alive = useRef(true), active = useRef(null), unauthorized = useRef(onUnauthorized);
+  const initialModel = useRef(false);
+  const optionResources = useConsoleResources(resources, ['options']);
+  const optionResource = optionResources.get('options');
   const formRef = useRef(form); formRef.current = form;
   unauthorized.current = onUnauthorized;
   useEffect(() => { alive.current = true; return () => { alive.current = false; active.current?.controller.abort(); }; }, []);
   useEffect(() => {
-    setForm(current => current.model || !models.length ? current : { ...current, model: models[0].id });
+    setForm(current => {
+      const available = reconcileAvailableModel(models, current.model);
+      if (current.model && !available) {
+        setSelectionNotice('选定模型已不在服务端可用清单中，请重新选择后发送。');
+        initialModel.current = true;
+        return { ...current, model: '' };
+      }
+      if (!initialModel.current && models.length) { initialModel.current = true; return { ...current, model: models[0].id }; }
+      return current;
+    });
   }, [models]);
   useEffect(() => {
-    let disposed = false;
-    const controller = new AbortController();
-    setOptionsLoading(true); setOptionsReady(false); setOptionsError('');
-    api('/admin/playground/options', { signal: controller.signal, cache: 'no-store' }).then(body => {
-      if (disposed) return;
-      const next = { groups: Array.isArray(body.groups) ? body.groups : [], accounts: Array.isArray(body.accounts) ? body.accounts : [] };
-      setOptions(next); setOptionsReady(true);
-      const previous = formRef.current, valid = reconcilePlaygroundSelection(next, previous);
-      if (valid.group !== previous.group || valid.account_uid !== previous.account_uid) setSelectionNotice('路由选项已变化，失效的分组或账号选择已清除。请核对后再发送。');
-      setForm(current => ({ ...current, ...reconcilePlaygroundSelection(next, current) }));
-    }).catch(error => {
-      if (disposed) return;
-      if (error.status === 401) unauthorized.current?.();
-      setOptionsError(`读取分组和账号选项失败${error.status ? `（HTTP ${error.status}）` : ''}，请刷新选项后再发送。`);
-      // Keep the user's scope on a failed refresh, but block sending until a fresh snapshot succeeds.
-      // Clearing it here could silently widen a later retry to the entire pool.
-    }).finally(() => { if (!disposed) setOptionsLoading(false); });
-    return () => { disposed = true; controller.abort(); };
-  }, [api, optionsRevision]);
+    if (optionsRevision) void resources.load('options', { force: true });
+  }, [resources, optionsRevision]);
+  useEffect(() => {
+    setOptionsLoading(optionResource.loading);
+    if (optionResource.error) {
+      setOptionsReady(false);
+      setOptionsError('读取分组和账号选项失败，请刷新选项后再发送。');
+      return;
+    }
+    if (!optionResource.data || optionResource.stale || optionResource.loading) { setOptionsReady(false); return; }
+    const body = optionResource.data;
+    const next = { groups: Array.isArray(body.groups) ? body.groups : [], accounts: Array.isArray(body.accounts) ? body.accounts : [] };
+    setOptions(next); setOptionsReady(true); setOptionsError('');
+    const previous = formRef.current, valid = reconcilePlaygroundSelection(next, previous);
+    if (valid.group !== previous.group || valid.account_uid !== previous.account_uid) setSelectionNotice('路由选项已变化，失效的分组或账号选择已清除。请核对后再发送。');
+    setForm(current => ({ ...current, ...reconcilePlaygroundSelection(next, current) }));
+  }, [optionResource.version, optionResource.loading, optionResource.error, optionResource.stale]);
 
   const change = patch => { setForm(current => ({ ...current, ...patch })); setValidationError(''); };
   const chooseGroup = group => {
@@ -65,7 +77,8 @@ export default function Playground({ api, headers = {}, models = [], onUnauthori
   };
   const cancel = () => { if (active.current) { active.current.reason = 'cancelled'; active.current.controller.abort(); } };
   const send = async () => {
-    if (active.current || !optionsReady) return;
+    if (active.current || !optionsReady || !catalogReady) return;
+    if (!reconcileAvailableModel(models, form.model)) { setValidationError('选定模型已不可用，请刷新后重新选择。'); return; }
     let request;
     try { request = buildPlaygroundRequest(form); } catch (error) { setValidationError(error.message); return; }
     const selection = reconcilePlaygroundSelection(options, form);
@@ -84,11 +97,14 @@ export default function Playground({ api, headers = {}, models = [], onUnauthori
     };
     setBusy(true); setValidationError(''); setRun(current);
     const timer = request.timeoutMs === null ? null : window.setTimeout(() => { task.reason = 'timeout'; controller.abort(); }, request.timeoutMs);
+    let management = { applicability: 'unavailable', state: 'unknown' };
     try {
       const response = await fetch(request.path, {
-        method: 'POST', credentials: 'same-origin', signal: controller.signal,
+        method: 'POST', credentials: 'same-origin', signal: sessionSignal ? AbortSignal.any([sessionSignal, controller.signal]) : controller.signal,
         headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify(request.envelope),
       });
+      if (sessionSignal?.aborted || controller.signal.aborted || !alive.current) throw new DOMException('Request cancelled', 'AbortError');
+      management = readManagementReceipt(response, request.path, 'POST');
       update({ httpStatus: response.status });
       if (response.status === 401) unauthorized.current?.();
       update(await readPlaygroundResponse(response, snapshot.protocol, snapshot.stream, update));
@@ -100,6 +116,7 @@ export default function Playground({ api, headers = {}, models = [], onUnauthori
         } });
       } else update({ state: 'failed', error: { message: `连接或读取失败：${redactPlaygroundSecrets(error.message || '网络错误').slice(0, 2000)}`, type: 'network_error', code: 'read_failed', request_id: current.requestID } });
     } finally {
+      update({ management, business: businessReceipt(null, current.state !== 'completed') });
       if (timer !== null) window.clearTimeout(timer);
       if (active.current === task) active.current = null;
       if (alive.current) {
@@ -110,13 +127,13 @@ export default function Playground({ api, headers = {}, models = [], onUnauthori
   };
   const loadHistory = entry => {
     const selection = reconcilePlaygroundSelection(options, entry.form);
-    setForm({ ...entry.form, ...selection });
+    setForm({ ...entry.form, ...selection, model: reconcileAvailableModel(models, entry.form.model) });
     setSelectionNotice('已载入历史参数；不会自动发送。请核对分组、账号与模型后手动点击发送。'); setValidationError('');
   };
   const usage = playgroundUsage(run?.usage);
   const diagnostic = run ? JSON.stringify({ protocol: run.form.protocol, model: run.form.model, group: run.form.group, account_uid: run.form.account_uid, state: run.state, http_status: run.httpStatus, request_id: run.error?.request_id || run.requestID, response_id: run.responseID, duration_ms: Math.round(run.duration), ttft_ms: run.ttft, usage: run.usage, error: run.error }, null, 2) : '';
   const modelOptions = models.map(model => ({ value: model.id, label: model.id }));
-  if (form.model && !modelOptions.some(model => model.value === form.model)) modelOptions.unshift({ value: form.model, label: `${form.model}（目录未列出）` });
+
   return <div className="playground">
     <div className="playground-intro"><Text type="secondary">手动验证协议、路由与响应。发送会产生真实推理用量；选项为本机状态快照，实际可用性以发送时校验为准。</Text><Tag>管理员测试入口</Tag></div>
     <div className="playground-layout">
@@ -139,12 +156,13 @@ export default function Playground({ api, headers = {}, models = [], onUnauthori
             <Text type="secondary" className="playground-full">可选参数是否支持由模型与服务决定；浏览器超时不修改服务端超时配置。</Text>
           </div> }]} />
           {(validationError || previewError) && <Alert type="warning" showIcon style={{ marginTop: 14 }} message={validationError || previewError} />}
-          <Space wrap style={{ marginTop: 18 }}><Button aria-label="发送请求" type="primary" icon={<SendOutlined />} loading={busy} disabled={!!previewError || !optionsReady} onClick={send}>发送请求</Button>{busy && <Button aria-label="停止请求" icon={<StopOutlined />} onClick={cancel}>取消请求</Button>}</Space>
+          <Space wrap style={{ marginTop: 18 }}><Button aria-label="发送请求" type="primary" icon={<SendOutlined />} loading={busy} disabled={!!previewError || !optionsReady || !catalogReady} onClick={send}>发送请求</Button>{busy && <Button aria-label="停止请求" icon={<StopOutlined />} onClick={cancel}>取消请求</Button>}</Space>
         </Form>
       </Card>
       <div className="playground-results">
         <Card title="响应" extra={run && <Space><Tag color={stateColors[run.state]}>{stateLabels[run.state]}</Tag><Button size="small" icon={<CopyOutlined />} onClick={() => copy(run.text || '')} disabled={!run.text}>复制正文</Button></Space>}>
           {run ? <>
+            {run.management && <Alert type={run.management.applicability === 'confirmed' && ['committed', 'reconciled'].includes(run.management.state) ? 'info' : 'warning'} showIcon message={receiptNotice({ management: run.management, business: run.business })} style={{ marginBottom: 12 }} />}
             <Space wrap style={{ marginBottom: 12 }}><Tag>{run.form.protocol === 'responses' ? 'Responses' : 'Chat'}</Tag><Text>{run.form.model}</Text><Text type="secondary">{run.form.group || '自动分组'} / {run.form.account_uid || '自动账号'}</Text></Space>
             <div className="playground-metrics" aria-live="polite">{[['HTTP', run.httpStatus ?? '未收到响应'], ['耗时', seconds(run.duration)], ['首 token', seconds(run.ttft)], ['输入 tokens', token(usage.input)], ['输出 tokens', token(usage.output)], ['缓存命中 tokens', token(usage.cached)], ['推理 tokens', token(usage.reasoning)]].map(([label, value]) => <div key={label}><Text type="secondary">{label}</Text><strong>{value}</strong></div>)}</div>
             {(run.requestID || run.responseID) && <Descriptions size="small" column={1} items={[{ key: 'request', label: 'Request ID', children: <Text copyable={!!run.requestID}>{run.requestID || '—'}</Text> }, { key: 'response', label: 'Response ID', children: <Text copyable={!!run.responseID}>{run.responseID || '—'}</Text> }]} />}

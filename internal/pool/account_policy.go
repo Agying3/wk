@@ -148,9 +148,18 @@ func (p *Pool) CommitBalance(read BalanceRead, detail CreditDetail) bool {
 	return read.account != nil && p.applyCreditDetail(read.account.UID, detail, &read) && p.SharedError() == nil
 }
 func (p *Pool) RecordCharge(uid string, amount float64, known bool) {
+	_ = p.RecordChargeChecked(uid, amount, known)
+}
+
+var errNoLocalLease = errors.New("local inference lease not held")
+
+// RecordChargeChecked acknowledges the charge entry, including an explicit
+// unknown amount. A shared commit failure is sticky and must not be retried.
+func (p *Pool) RecordChargeChecked(uid string, amount float64, known bool) error {
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	found := false
 	if e := p.byUID[uid]; e != nil {
+		found = true
 		e.chargeRevision++
 		if !known || amount < 0 || math.IsNaN(amount) || math.IsInf(e.spent+amount, 0) {
 			known = false
@@ -162,6 +171,14 @@ func (p *Pool) RecordCharge(uid string, amount float64, known bool) {
 			p.noteChangeLocked(uid)
 		}
 	}
+	p.mu.Unlock()
+	if err := p.SharedError(); err != nil {
+		return err
+	}
+	if !found {
+		return errors.New("charge account no longer present")
+	}
+	return nil
 }
 
 // DispatchAllowed rechecks non-borrowable constraints after a queue wait or

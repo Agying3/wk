@@ -350,7 +350,8 @@ func (m *Manager) ReassignNow() string {
 
 // reassignAll 重分配主体（ReassignNow 的后台执行体）。
 func (m *Manager) reassignAll() (int, string) {
-	if m.acctSrc == nil {
+	src := m.accounts()
+	if src == nil {
 		return 0, "账号清单不可用（预热未启用）"
 	}
 	// 1. 清空（ResetSlots 返回 uid→原节点 pin 映射）
@@ -364,12 +365,12 @@ func (m *Manager) reassignAll() (int, string) {
 		}
 	}
 	// 3. 逐个重新分配（Assign 锁内选节点/槽位；返回 op 锁外接内核）
-	uids := m.acctSrc.UIDs()
+	uids := src.UIDs()
 	sort.Strings(uids)
 	bound := 0
 	var addOps []KernelOp
 	for _, uid := range uids {
-		region := m.acctSrc.RegionOf(uid)
+		region := src.RegionOf(uid)
 		if region == "" {
 			region = "cn"
 		}

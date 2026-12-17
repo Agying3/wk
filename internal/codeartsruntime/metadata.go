@@ -52,20 +52,30 @@ func (r *Runtime) PreviewMetadata(ctx context.Context, label string, manualModel
 // StageMetadata creates a disabled, unverified local identity without secrets.
 // Its source reference is provenance only, never an authenticated subject.
 func (r *Runtime) StageMetadata(ctx context.Context, label string, manualModels []string, sourceRef string) (Account, error) {
+	account, _, err := r.StageMetadataWithReceipt(ctx, label, manualModels, sourceRef)
+	return account, err
+}
+
+// StageMetadataWithReceipt distinguishes creation from reuse within the
+// transaction. A preview alone cannot prove this caller owns the group write.
+func (r *Runtime) StageMetadataWithReceipt(ctx context.Context, label string, manualModels []string, sourceRef string) (Account, bool, error) {
 	models, err := validateMetadata(label, manualModels, sourceRef)
 	if err != nil {
-		return Account{}, err
+		return Account{}, false, err
 	}
 	if err = r.start(); err != nil {
-		return Account{}, err
+		return Account{}, false, err
 	}
 	defer r.end()
 	id, err := randomID("ca_")
 	if err != nil {
-		return Account{}, err
+		return Account{}, false, err
 	}
-	account := Account{ID: id, Provider: "codearts", SourceRef: sourceRef, Label: label, Region: "cn-north-4", Models: models, ManualModels: models, DiscoveredModels: []codearts.ModelInfo{}, CredentialRef: legacyCredentialRef(id), State: "pending_credential", Generation: 1, CreatedAt: r.now(), Capabilities: Capabilities{Chat: true, Tools: true, Images: true}}
+	candidate := Account{ID: id, Provider: "codearts", SourceRef: sourceRef, Label: label, Region: "cn-north-4", Models: models, ManualModels: models, DiscoveredModels: []codearts.ModelInfo{}, CredentialRef: legacyCredentialRef(id), State: "pending_credential", Generation: 1, CreatedAt: r.now(), Capabilities: Capabilities{Chat: true, Tools: true, Images: true}}
+	account := candidate
+	created := false
 	err = r.update(ctx, func(s *runtimeState) error {
+		account, created = candidate, false
 		existing, matchErr := matchingMetadata(s, label, models, sourceRef)
 		if matchErr != nil {
 			return matchErr
@@ -75,12 +85,13 @@ func (r *Runtime) StageMetadata(ctx context.Context, label string, manualModels 
 			return nil
 		}
 		s.Accounts[id] = &accountRecord{Account: account}
+		created = true
 		return nil
 	})
 	if err != nil {
-		return Account{}, err
+		return Account{}, false, err
 	}
-	return cloneAccount(account), nil
+	return cloneAccount(account), created, nil
 }
 func stagedMetadata(a *accountRecord) bool {
 	return a != nil && a.DeletedAt == nil && !a.Enabled && a.Subject == "" && a.Tenant == "" && a.Scope == "" && a.State == "pending_credential" && a.SourceRef != "" && a.InstallAttempt == "" && !handoffBlocks(a)

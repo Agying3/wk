@@ -96,12 +96,22 @@ func (a *Account) RenewDue(now time.Time) bool {
 // Renew reserves one durable attempt across processes. Never hold the shared
 // authority around I/O or replay a refresh whose result may have been lost.
 func (r *Runtime) Renew(ctx context.Context, id string, manual bool) error {
-	return r.renewFor(ctx, id, manual, "")
+	return r.RenewPaced(ctx, id, manual, nil)
+}
+
+// RenewPaced waits only for a new exchange, before claiming the durable
+// intent. Reconciliation of an existing intent is local and uses no slot.
+func (r *Runtime) RenewPaced(ctx context.Context, id string, manual bool, wait func(context.Context) error) error {
+	return r.renewForPaced(ctx, id, manual, "", wait)
 }
 
 // RecoverUnauthorized is bound to the rejected credential, so a delayed
 // worker cannot rotate a replacement credential.
 func (r *Runtime) RecoverUnauthorized(ctx context.Context, rejected Account) error {
+	return r.RecoverUnauthorizedPaced(ctx, rejected, nil)
+}
+
+func (r *Runtime) RecoverUnauthorizedPaced(ctx context.Context, rejected Account, wait func(context.Context) error) error {
 	a, err := r.Get(ctx, rejected.ID)
 	if err != nil {
 		return err
@@ -109,10 +119,27 @@ func (r *Runtime) RecoverUnauthorized(ctx context.Context, rejected Account) err
 	if a.Ref != rejected.Ref || !a.RenewRequested {
 		return nil
 	}
-	return r.renewFor(ctx, a.ID, false, a.Ref)
+	return r.renewForPaced(ctx, a.ID, false, a.Ref, wait)
 }
 
 func (r *Runtime) renewFor(ctx context.Context, id string, manual bool, expectedRef string) error {
+	return r.renewForPaced(ctx, id, manual, expectedRef, nil)
+}
+
+// RenewQueued fences a delayed task against replacement. Credential refs are
+// unique for every import and rotation, even after account recreation.
+func (r *Runtime) RenewQueued(ctx context.Context, expected *Account, manual bool, wait func(context.Context) error) error {
+	if expected.Version == 0 || expected.Ref == "" {
+		return rc.Fail(409, "refresh_unavailable")
+	}
+	return r.renewForPaced(ctx, expected.ID, manual, expected.Ref, wait)
+}
+
+func (r *Runtime) renewForPaced(ctx context.Context, id string, manual bool, expectedRef string, wait func(context.Context) error) error {
+	return r.renewAttempt(ctx, id, manual, expectedRef, wait, nil)
+}
+
+func (r *Runtime) renewAttempt(ctx context.Context, id string, manual bool, expectedRef string, wait func(context.Context) error, successor *string) error {
 	a, err := r.Get(ctx, id)
 	if err != nil {
 		return err
@@ -127,6 +154,9 @@ func (r *Runtime) renewFor(ctx context.Context, id string, manual bool, expected
 				return rc.Fail(409, "account_busy")
 			}
 			return nil
+		}
+		if successor != nil {
+			*successor = a.renewRef()
 		}
 		return r.reconcileRenewal(ctx, a)
 	}
@@ -156,6 +186,14 @@ func (r *Runtime) renewFor(ctx context.Context, id string, manual bool, expected
 	if err != nil || httpClient == nil {
 		return rc.Fail(503, "proxy_unavailable")
 	}
+	if wait != nil {
+		if err := wait(work); err != nil {
+			return err
+		}
+	}
+	if err := work.Err(); err != nil {
+		return err
+	}
 	tag := nonce()
 	err = r.edit(work, id, func(current *Account) error {
 		t := time.Now()
@@ -171,6 +209,9 @@ func (r *Runtime) renewFor(ctx context.Context, id string, manual bool, expected
 	})
 	if err != nil {
 		return err
+	}
+	if successor != nil {
+		*successor = a.renewRef()
 	}
 	// Before claiming the intent we obey caller cancellation. After the
 	// commit the single-use exchange belongs to the runtime. Keep it bounded

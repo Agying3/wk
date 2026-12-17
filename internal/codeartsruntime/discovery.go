@@ -39,6 +39,11 @@ type modelDiscoveryIntent struct {
 	CredentialRef    string    `json:"credential_ref"`
 	CommittedAttempt string    `json:"committed_attempt"`
 }
+type modelFlightKey struct {
+	id, ref, publication, mode string
+	generation                 uint64
+}
+
 type modelFlight struct {
 	done    chan struct{}
 	account Account
@@ -148,6 +153,17 @@ func migrateModelState(a *accountRecord) error {
 // It does not enable it or consume a chat admission slot. Cancellation stops only
 // this waiter; the tracked, bounded shared task still publishes its result.
 func (r *Runtime) RefreshModels(ctx context.Context, id string) (Account, error) {
+	// Manual work can outlive its HTTP waiter. Admit it before starting the
+	// detached worker, which then only tracks its already accepted children.
+	if r.opts.ModelRefreshAdmission != nil && r.opts.RunModelTask != nil {
+		release, ok := r.opts.ModelRefreshAdmission()
+		if !ok {
+			return Account{}, ErrBusy
+		}
+		if release != nil {
+			defer release()
+		}
+	}
 	return r.refreshModels(ctx, id, "manual", false)
 }
 
@@ -163,7 +179,7 @@ func (r *Runtime) refreshModels(ctx context.Context, id, mode string, admitted b
 	if a == nil || a.DeletedAt != nil || handoffBlocks(a) {
 		return Account{}, ErrNotFound
 	}
-	flightID := id + "/" + a.CredentialRef
+	flightID := modelFlightKey{id: id, ref: a.CredentialRef, publication: a.CommittedAttempt, generation: a.Generation, mode: mode}
 	r.mu.Lock()
 	if err := ctx.Err(); err != nil {
 		r.mu.Unlock()
@@ -184,7 +200,16 @@ func (r *Runtime) refreshModels(ctx context.Context, id, mode string, admitted b
 			defer trackDone()
 			worker, cancel := context.WithTimeout(context.Background(), r.opts.ModelRefreshTimeout)
 			defer cancel()
-			f.account, f.err = r.runModelDiscovery(worker, id, mode)
+			run := func(task context.Context) error {
+				result, err := r.runModelDiscovery(task, id, mode, a)
+				f.account = result
+				return err
+			}
+			if r.opts.RunModelTask != nil {
+				f.err = r.opts.RunModelTask(worker, id, mode == "manual", run)
+			} else {
+				f.err = run(worker)
+			}
 			r.mu.Lock()
 			delete(r.modelFlights, flightID)
 			close(f.done)
@@ -221,32 +246,56 @@ func (r *Runtime) RefreshDueModels(ctx context.Context) error {
 		}
 	}
 	sort.Strings(ids)
+	limit := 1
+	if r.opts.ModelWorkers != nil {
+		limit = min(16, max(1, r.opts.ModelWorkers()))
+	}
+	// Bound outstanding submissions, including those waiting for other
+	// providers. Each periodic task obtains admission before detaching.
+	results := make(chan error, limit)
 	var failures []error
+	pending := 0
+	collect := func() {
+		if err := <-results; err != nil {
+			failures = append(failures, err)
+		}
+		pending--
+	}
 	for _, id := range ids {
-		if err := ctx.Err(); err != nil {
-			return err
+		if pending == limit {
+			collect()
+		}
+		if ctx.Err() != nil {
+			break
 		}
 		done := func() {}
 		if r.opts.ModelRefreshAdmission != nil {
 			var allowed bool
 			done, allowed = r.opts.ModelRefreshAdmission()
 			if !allowed {
-				return errors.Join(failures...)
+				break
 			}
 			if done == nil {
 				done = func() {}
 			}
 		}
-		_, refreshErr := r.refreshModels(ctx, id, "periodic", true)
-		done()
-		if refreshErr != nil {
-			failures = append(failures, refreshErr)
-		}
+		pending++
+		go func(id string, release func()) {
+			_, refreshErr := r.refreshModels(ctx, id, "periodic", true)
+			release()
+			results <- refreshErr
+		}(id, done)
+	}
+	for pending > 0 {
+		collect()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	return errors.Join(failures...)
 }
 
-func (r *Runtime) runModelDiscovery(ctx context.Context, id, mode string) (Account, error) {
+func (r *Runtime) runModelDiscovery(ctx context.Context, id, mode string, queued *accountRecord) (Account, error) {
 	attempt, err := randomID("models_")
 	if err != nil {
 		return Account{}, err
@@ -259,6 +308,12 @@ func (r *Runtime) runModelDiscovery(ctx context.Context, id, mode string) (Accou
 			a := s.Accounts[id]
 			if a == nil || a.DeletedAt != nil || handoffBlocks(a) {
 				return ErrNotFound
+			}
+			// A waiting request must not silently migrate across a login or a
+			// credential replacement. A refresh owned by this task may still
+			// publish its successor below under the original intent.
+			if !samePublication(a, queued) {
+				return ErrUnavailable
 			}
 			if mode == "periodic" && (!a.Enabled || r.now().Before(a.ModelDiscovery.NextRefresh)) {
 				skip = true
@@ -335,6 +390,22 @@ func (r *Runtime) runModelDiscovery(ctx context.Context, id, mode string) (Accou
 	if err != nil {
 		return r.finishModelDiscovery(id, attempt, publication, codearts.ModelCatalog{}, err)
 	}
+	ctx = codearts.WithModelRequestCheck(ctx, func(request context.Context) error {
+		// Directory sources pace independently. A deletion, replacement or
+		// policy change during that wait must stop the old signed request too,
+		// rather than only rejecting its eventual publication.
+		current, err := r.view(request)
+		if err != nil {
+			return err
+		}
+		a := current.Accounts[id]
+		if !samePublication(a, publication) || handoffBlocks(a) || a.ModelTask == nil ||
+			a.ModelTask.AttemptID != attempt || !modelTaskMatches(a, a.ModelTask) ||
+			!r.now().Before(a.ModelTask.Deadline) || mode == "periodic" && !a.Enabled {
+			return ErrUnavailable
+		}
+		return request.Err()
+	})
 	catalog, err := discoverer.DiscoverModels(ctx, cred)
 	return r.finishModelDiscovery(id, attempt, publication, catalog, err)
 }

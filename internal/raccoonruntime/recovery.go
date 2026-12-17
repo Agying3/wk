@@ -75,11 +75,30 @@ var errNotDue = errors.New("raccoon recovery not due")
 // under the shared authority before doing any network I/O. A crash leaves a
 // bounded lease and a persisted attempt time, never an enabled account.
 func (r *Runtime) CheckRecovery(ctx context.Context, id string) error {
+	return r.CheckRecoveryPaced(ctx, id, nil)
+}
+
+// CheckRecoveryPaced admits the catalog, model check and any follow-up
+// balance request separately. Never hold an authority transaction while waiting.
+func (r *Runtime) CheckRecoveryPaced(ctx context.Context, id string, wait func(context.Context) error) error {
+	return r.checkRecovery(ctx, id, nil, wait)
+}
+
+// CheckRecoveryQueued reports the upstream outcome to the task receipt.
+// Legacy callers keep their original persistence-only error contract.
+func (r *Runtime) CheckRecoveryQueued(ctx context.Context, expected *Account, wait func(context.Context) error) error {
+	return r.checkRecovery(ctx, expected.ID, expected, wait)
+}
+
+func (r *Runtime) checkRecovery(ctx context.Context, id string, expected *Account, wait func(context.Context) error) error {
 	var snapshot Account
 	var model string
 	key := "recovery/" + nonce()
 	err := r.edit(ctx, id, func(a *Account) error {
 		now := time.Now().Unix()
+		if expected != nil && (a.Ref != expected.Ref || a.Version != expected.Version) {
+			return rc.Fail(409, "account_changed")
+		}
 		if a.NextRecoveryAt == 0 || a.NextRecoveryAt > now || len(a.Leases) != 0 {
 			return errNotDue
 		}
@@ -96,6 +115,9 @@ func (r *Runtime) CheckRecovery(ctx context.Context, id string) error {
 	if errors.Is(err, errNotDue) {
 		return nil
 	}
+	if expected != nil && err == nil && snapshot.ID == "" {
+		return rc.Fail(409, "no_eligible_model")
+	}
 	if err != nil || snapshot.ID == "" {
 		return err
 	}
@@ -103,11 +125,30 @@ func (r *Runtime) CheckRecovery(ctx context.Context, id string) error {
 	check, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	client, err := r.Client(check, &snapshot, "chat")
+	var admissionErr error
+	admit := func() error {
+		if wait != nil {
+			if admissionErr = wait(check); admissionErr != nil {
+				return admissionErr
+			}
+		}
+		// A manual decision during credential loading or pacing takes precedence.
+		current, e := r.Get(check, id)
+		if e != nil {
+			return e
+		}
+		if !current.sameRecovery(&snapshot, key) || current.Expires <= time.Now().Unix() {
+			return rc.Fail(409, "account_changed")
+		}
+		return check.Err()
+	}
 	// An account may have been restricted during its very first catalog fetch.
 	// A directory response alone can never re-enable it.
 	var catalog []rc.Model
 	if err == nil && (len(snapshot.Models) == 0 || snapshot.RecoveryError == "invalid_request") {
-		catalog, err = client.Catalog(check)
+		if err = admit(); err == nil {
+			catalog, err = client.Catalog(check)
+		}
 		if err == nil {
 			snapshot.Models = catalog
 			model = snapshot.recoveryModel()
@@ -117,13 +158,7 @@ func (r *Runtime) CheckRecovery(ctx context.Context, id string) error {
 		}
 	}
 	if err == nil {
-		// A manual decision while loading the credential takes precedence.
-		var current *Account
-		current, err = r.Get(check, id)
-		if err == nil && !current.sameRecovery(&snapshot, key) {
-			err = rc.Fail(409, "account_changed")
-		}
-		if err == nil {
+		if err = admit(); err == nil {
 			err = client.CheckChat(check, model)
 		}
 	}
@@ -152,7 +187,7 @@ func (r *Runtime) CheckRecovery(ctx context.Context, id string) error {
 			a.RecoveryCheckedAt = snapshot.RecoveryCheckedAt
 			return nil
 		}
-		if err == nil || check.Err() != nil {
+		if err == nil || check.Err() != nil || admissionErr != nil {
 			a.RecoveryError = "check_cancelled"
 			return nil
 		}
@@ -180,9 +215,15 @@ func (r *Runtime) CheckRecovery(ctx context.Context, id string) error {
 	if commit == nil && paid && ctx.Err() == nil {
 		// Refresh rechecks Enabled and protects concurrent debits. If unavailable,
 		// the unknown charge stays visible until a later balance refresh.
-		_ = r.Refresh(ctx, id, "balance", false)
+		_, _ = r.RefreshQueued(ctx, &snapshot, "balance", false, wait)
 	}
-	return commit
+	if commit != nil {
+		return commit
+	}
+	if expected != nil && err != nil {
+		return err
+	}
+	return admissionErr
 }
 
 func (a *Account) sameRecovery(snapshot *Account, key string) bool {

@@ -25,6 +25,8 @@ type Membership struct {
 	mu                   sync.Mutex
 	files                []*os.File
 	owner                *os.File
+	closed               bool
+	closeErr             error
 }
 
 var memberID = regexp.MustCompile(`^[a-f0-9]{32}$`)
@@ -100,8 +102,7 @@ func lockFile(path string, mode int) (*os.File, error) {
 		return nil, err
 	}
 	if err = syscall.Flock(int(f.Fd()), mode); err != nil {
-		f.Close()
-		return nil, err
+		return nil, errors.Join(err, f.Close())
 	}
 	return f, nil
 }
@@ -137,7 +138,7 @@ func JoinOverlap(lockPath, dir string) (_ *Membership, err error) {
 	m := &Membership{dir: dir}
 	defer func() {
 		if err != nil {
-			m.Close()
+			err = errors.Join(err, m.Close())
 		}
 	}()
 	f, err := lockFile(lockPath, syscall.LOCK_SH|syscall.LOCK_NB)
@@ -240,6 +241,9 @@ func (m *Membership) Alive(id string) (bool, error) {
 func (m *Membership) ClaimOwner() (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closed {
+		return false, errors.New("overlap member closed")
+	}
 	if m.owner != nil {
 		return true, nil
 	}
@@ -257,13 +261,17 @@ func (m *Membership) ClaimOwner() (bool, error) {
 func (m *Membership) Close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closed {
+		return m.closeErr
+	}
+	m.closed = true
 	for i := len(m.files) - 1; i >= 0; i-- {
-		_ = m.files[i].Close()
+		m.closeErr = errors.Join(m.closeErr, m.files[i].Close())
 	}
 	m.files = nil
 	if m.owner != nil {
-		_ = m.owner.Close()
+		m.closeErr = errors.Join(m.closeErr, m.owner.Close())
 		m.owner = nil
 	}
-	return nil
+	return m.closeErr
 }

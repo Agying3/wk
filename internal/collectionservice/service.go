@@ -4,6 +4,7 @@ package collectionservice
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"weak"
 	"workbuddy2api/internal/accountpolicy"
 	rr "workbuddy2api/internal/raccoonruntime"
 
@@ -31,6 +33,12 @@ type Service struct {
 	// Shared with account import/delete: stale HTTP responses cannot recreate
 	// deleted credential files or overwrite replacement accounts.
 	AccountLock *sync.Mutex
+	// Lineage entries retain only a digest and a weak account identity. They
+	// never keep deleted credential objects alive or expose token-derived IDs.
+	wbMu           sync.Mutex
+	wbLineages     map[string]workBuddyLineage
+	wbNext         uint64
+	wbObservations uint32
 }
 
 func New(store collection.Store, p *pool.Pool, up *upstream.Client, metrics metricsstore.Backend, lock *sync.Mutex) (*Service, error) {
@@ -45,7 +53,7 @@ func NewWithOptions(store collection.Store, p *pool.Pool, up *upstream.Client, m
 	if len(runtimes) > 0 {
 		s.Raccoon = runtimes[0]
 	}
-	m, err := collection.New(collection.Options{StartPaused: startPaused, Store: store, Run: s.run, UIDs: func() []string {
+	m, err := collection.New(collection.Options{StartPaused: startPaused, Store: store, Run: s.run, Generation: s.generation, UIDs: func() []string {
 		out := []string{}
 		for _, st := range p.List() {
 			out = append(out, st.UID)
@@ -73,13 +81,10 @@ func frozen(c auth.Credentials) *auth.Auth {
 	return &auth.Auth{UID: c.UID, AccessToken: c.AccessToken, RefreshToken: c.RefreshToken, ExpiresAt: c.ExpiresAt, Domain: c.Domain, EnterpriseID: c.EnterpriseID, Nickname: c.Nickname, FilePath: c.FilePath, DeviceID: c.DeviceID, DeviceProfile: c.DeviceProfile, Authority: c.Authority}
 }
 func same(a, b auth.Credentials) bool {
-	return a.AccessToken == b.AccessToken && a.RefreshToken == b.RefreshToken && a.Domain == b.Domain
+	return a.UID == b.UID && a.EnterpriseID == b.EnterpriseID && a.Domain == b.Domain && a.AccessToken == b.AccessToken && a.RefreshToken == b.RefreshToken && a.ExpiresAt == b.ExpiresAt && a.Authority == b.Authority
 }
 func obsolete() error {
 	return &collection.Failure{Kind: "superseded", Message: "账号已删除或凭证已更新，丢弃旧响应", Skip: true}
-}
-func (s *Service) current(a *auth.Auth, c auth.Credentials) bool {
-	return s.Pool.AuthByUID(c.UID) == a && same(a.Snapshot(), c)
 }
 func marshal(v any) (json.RawMessage, error) { b, e := json.Marshal(v); return b, e }
 func (s *Service) readAccount(ctx context.Context, a *auth.Auth, before auth.Credentials, fn func() error) error {
@@ -87,7 +92,7 @@ func (s *Service) readAccount(ctx context.Context, a *auth.Auth, before auth.Cre
 		return err
 	}
 	// Rate limiting can outlive deletion or credential replacement.
-	if !s.Pool.CollectionEligible(before.UID, collection.IncludesDisabled(ctx)) || !s.current(a, before) {
+	if !s.Pool.CollectionEligible(before.UID, collection.IncludesDisabled(ctx)) || !s.workBuddyCurrent(ctx, a, before) {
 		return obsolete()
 	}
 	return fn()
@@ -97,8 +102,14 @@ func (s *Service) refresh(ctx context.Context, a *auth.Auth, rejectedToken strin
 	a.Lock()
 	defer a.Unlock()
 	// A concurrent urgent recovery may already have replaced this token bundle.
-	if !same(before, a.Snapshot()) {
+	if current := a.Snapshot(); !same(before, current) {
+		if !s.workBuddyCurrent(ctx, a, current) {
+			return obsolete()
+		}
 		return nil
+	}
+	if !s.workBuddyCurrent(ctx, a, before) {
+		return obsolete()
 	}
 	if rejectedToken != "" && before.AccessToken != rejectedToken {
 		return nil
@@ -115,7 +126,7 @@ func (s *Service) refresh(ctx context.Context, a *auth.Auth, rejectedToken strin
 	if err := s.Manager.WaitRequest(ctx); err != nil {
 		return err
 	}
-	if s.Pool.IsDisabled(before.UID) || !s.current(a, before) {
+	if s.Pool.IsDisabled(before.UID) || !s.workBuddyCurrent(ctx, a, before) {
 		return obsolete()
 	}
 	if err := s.Upstream.RefreshTokenContext(ctx, copy); err != nil {
@@ -123,11 +134,8 @@ func (s *Service) refresh(ctx context.Context, a *auth.Auth, rejectedToken strin
 	}
 	s.AccountLock.Lock()
 	defer s.AccountLock.Unlock()
-	if !s.current(a, before) {
-		return obsolete()
-	}
 	after := copy.Snapshot()
-	if !a.ApplyRefreshIfCurrent(before, after) {
+	if !s.applyWorkBuddyRefresh(ctx, a, before, after) {
 		return obsolete()
 	}
 	if a.FilePath != "" {
@@ -142,11 +150,34 @@ func (s *Service) run(ctx context.Context, t collection.Target, previous collect
 		if s.Raccoon == nil {
 			return nil, obsolete()
 		}
-		if e := s.Raccoon.RefreshPaced(ctx, id, t.Resource, collection.IncludesDisabled(ctx), s.Manager.WaitRequest); e != nil {
-			f := rr.Failure(e)
-			return nil, &collection.Failure{Kind: f.Code, Message: f.Code, Retryable: f.Code == "account_busy" || f.Code == "raccoon_network_error" || f.Code == "raccoon_upstream_error" || f.Code == "proxy_unavailable"}
+		a, err := s.Raccoon.Get(ctx, id)
+		if err != nil {
+			return nil, obsolete()
 		}
-		a, e := s.Raccoon.Get(ctx, id)
+		if expected := collection.Generation(ctx); expected != "" && expected != raccoonGeneration(a) {
+			return nil, obsolete()
+		}
+
+		if collection.Scheduled(ctx) {
+			settings := s.Manager.Settings()
+			now := time.Now()
+			checked := *a
+			if collection.Attempt(ctx) > 1 {
+				checked.ResourceAttempts = map[string]int64{t.Resource: 0}
+			}
+			if !raccoonResourceDue(s.Raccoon, settings, &checked, t.Resource, now) {
+				return nil, &collection.Failure{Kind: "not_due", Message: "自动采集已暂停或资源无需刷新", Skip: true}
+			}
+		}
+		read, e := s.Raccoon.RefreshQueued(ctx, a, t.Resource, collection.IncludesDisabled(ctx), s.Manager.WaitRequest)
+		if read.SuccessorRef != "" {
+			collection.ConfirmRotation(ctx, fmt.Sprintf("%s/%d", read.SuccessorRef, read.SuccessorVersion))
+		}
+		if e != nil {
+			f := rr.Failure(e)
+			return nil, &collection.Failure{Kind: f.Code, Message: f.Code, Retryable: read.Ordinary && (f.Code == "account_busy" || f.Code == "raccoon_network_error" || f.Code == "raccoon_upstream_error" || f.Code == "proxy_unavailable")}
+		}
+		a, e = s.Raccoon.Get(ctx, id)
 		if e != nil {
 			return nil, obsolete()
 		}
@@ -168,6 +199,14 @@ func (s *Service) run(ctx context.Context, t collection.Target, previous collect
 		return nil, obsolete()
 	}
 	initial := a.Snapshot()
+	expected := collection.Generation(ctx)
+	if expected == "" {
+		expected = s.workBuddyGeneration(t.UID)
+	}
+	ctx = context.WithValue(ctx, workBuddyLineageKey{}, expected)
+	if !s.workBuddyCurrent(ctx, a, initial) {
+		return nil, obsolete()
+	}
 	data, err := s.runOnce(ctx, t, previous)
 	var f *collection.Failure
 	if errors.As(err, &f) && f.Kind == "unauthorized" && !s.Pool.IsDisabled(t.UID) {
@@ -180,7 +219,7 @@ func (s *Service) run(ctx context.Context, t collection.Target, previous collect
 }
 func (s *Service) runOnce(ctx context.Context, t collection.Target, previous collection.Snapshot) (json.RawMessage, error) {
 	a := s.Pool.AuthByUID(t.UID)
-	if a == nil {
+	if a == nil || !s.workBuddyCurrent(ctx, a, a.Snapshot()) {
 		return nil, obsolete()
 	}
 	if t.Resource == "credential" {
@@ -190,7 +229,7 @@ func (s *Service) runOnce(ctx context.Context, t collection.Target, previous col
 			}
 		}
 		c := a.Snapshot()
-		if s.Pool.AuthByUID(t.UID) != a {
+		if !s.workBuddyCurrent(ctx, a, c) {
 			return nil, obsolete()
 		}
 		return marshal(map[string]any{"expires_at": c.ExpiresAt, "has_access_token": c.AccessToken != "", "has_refresh_token": c.RefreshToken != "", "expired": c.ExpiresAt > 0 && c.ExpiresAt <= time.Now().Unix(), "inspection_only": s.Pool.IsDisabled(t.UID)})
@@ -222,7 +261,7 @@ func (s *Service) runOnce(ctx context.Context, t collection.Target, previous col
 		if err == nil {
 			a.Lock()
 			s.AccountLock.Lock()
-			if !s.current(a, initial) {
+			if !s.workBuddyCurrent(ctx, a, initial) {
 				err = obsolete()
 			} else {
 				if !s.Pool.CommitBalance(read, pool.CreditDetail{Remaining: v.Remaining, CapacitySize: v.CapacitySize, CapacityRemain: v.CapacityRemain, CapacityUsed: v.CapacityUsed, CycleCapacitySize: v.CycleCapacitySize, CycleCapacityRemain: v.CycleCapacityRemain, CycleCapacityUsed: v.CycleCapacityUsed}) {
@@ -256,7 +295,7 @@ func (s *Service) runOnce(ctx context.Context, t collection.Target, previous col
 	if err != nil {
 		return nil, classify(err)
 	}
-	if !s.current(a, initial) {
+	if !s.workBuddyCurrent(ctx, a, initial) {
 		return nil, obsolete()
 	}
 	return marshal(value)
@@ -299,7 +338,7 @@ func (s *Service) usage(ctx context.Context, a, copy *auth.Auth, c auth.Credenti
 			return out, err
 		}
 		out.Pages = page
-		if !s.current(a, c) {
+		if !s.workBuddyCurrent(ctx, a, c) {
 			return out, obsolete()
 		}
 		newRows := 0
@@ -356,4 +395,132 @@ func classify(err error) error {
 	}
 	// Raw upstream bodies may contain sensitive fields. Persist only categories.
 	return &collection.Failure{Kind: "invalid_response", Message: "上游响应无效或读取失败"}
+}
+
+func raccoonGeneration(a *rr.Account) string { return fmt.Sprintf("%s/%d", a.Ref, a.Version) }
+func (s *Service) generation(uid string) string {
+	id, ok := strings.CutPrefix(uid, "raccoon/")
+	if !ok {
+		return s.workBuddyGeneration(uid)
+	}
+	if s.Raccoon == nil {
+		return ""
+	}
+	ctx, stop := context.WithTimeout(context.Background(), 3*time.Second)
+	defer stop()
+	a, err := s.Raccoon.Get(ctx, id)
+	if err != nil {
+		return "missing"
+	}
+	return raccoonGeneration(a)
+}
+
+type workBuddyLineageKey struct{}
+type workBuddyLineage struct {
+	account weak.Pointer[auth.Auth]
+	digest  [sha256.Size]byte
+	id      string
+}
+
+func workBuddyDigest(c auth.Credentials) [sha256.Size]byte {
+	// Match auth.credentialDigest: device/label persistence may normalize local
+	// metadata during an ordinary save without installing another grant.
+	raw, _ := json.Marshal([]any{c.UID, c.EnterpriseID, c.Domain, c.AccessToken, c.RefreshToken, c.ExpiresAt, c.Authority})
+	return sha256.Sum256(raw)
+}
+
+// wbMu is held only for short local observation/CAS sections. It is never
+// held around pacing, upstream I/O, account-file saves or AccountLock waits.
+func (s *Service) workBuddyLineageLocked(a *auth.Auth, c auth.Credentials) workBuddyLineage {
+	if s.wbLineages == nil {
+		s.wbLineages = map[string]workBuddyLineage{}
+	}
+	digest := workBuddyDigest(c)
+	entry := s.wbLineages[c.UID]
+	if entry.account.Value() != a || entry.digest != digest {
+		s.wbNext++
+		entry = workBuddyLineage{account: weak.Make(a), digest: digest, id: fmt.Sprintf("workbuddy/%d", s.wbNext)}
+		s.wbLineages[c.UID] = entry
+	}
+	return entry
+}
+
+func (s *Service) workBuddyGeneration(uid string) string {
+	if s.Pool == nil {
+		return ""
+	}
+	// A shared pool lookup is a PostgreSQL transaction. Sweep all weak
+	// identities from one list, never one transaction per remembered account.
+	s.wbMu.Lock()
+	s.wbObservations++
+	sweep, seen := s.wbObservations%128 == 0 && len(s.wbLineages) > 0, s.wbNext
+	s.wbMu.Unlock()
+	if sweep {
+		live := make(map[string]bool)
+		for _, st := range s.Pool.List() {
+			live[st.UID] = true
+		}
+		if s.Pool.SharedError() == nil {
+			s.wbMu.Lock()
+			if s.wbNext == seen {
+				for key, entry := range s.wbLineages {
+					if entry.account.Value() == nil || !live[key] {
+						delete(s.wbLineages, key)
+					}
+				}
+			}
+			s.wbMu.Unlock()
+		}
+	}
+	a := s.Pool.AuthByUID(uid)
+	s.wbMu.Lock()
+	defer s.wbMu.Unlock()
+	if a == nil {
+		delete(s.wbLineages, uid)
+		return "workbuddy/missing"
+	}
+	return s.workBuddyLineageLocked(a, a.Snapshot()).id
+}
+
+func workBuddyExpected(ctx context.Context) string {
+	if expected, _ := ctx.Value(workBuddyLineageKey{}).(string); expected != "" {
+		return expected
+	}
+	return collection.Generation(ctx)
+}
+
+func (s *Service) workBuddyCurrent(ctx context.Context, a *auth.Auth, before auth.Credentials) bool {
+	if s.Pool == nil {
+		return false
+	}
+	if s.Pool.AuthByUID(before.UID) != a {
+		return false
+	}
+	s.wbMu.Lock()
+	defer s.wbMu.Unlock()
+	current := a.Snapshot()
+	entry := s.workBuddyLineageLocked(a, current)
+	expected := workBuddyExpected(ctx)
+	return (expected == "" || expected == entry.id) && same(current, before)
+}
+
+func (s *Service) applyWorkBuddyRefresh(ctx context.Context, a *auth.Auth, before, after auth.Credentials) bool {
+	if s.Pool.AuthByUID(before.UID) != a {
+		return false
+	}
+	s.wbMu.Lock()
+	defer s.wbMu.Unlock()
+	current := a.Snapshot()
+	entry := s.workBuddyLineageLocked(a, current)
+	if expected := workBuddyExpected(ctx); expected != "" && expected != entry.id {
+		return false
+	}
+	if !same(current, before) || !a.ApplyRefreshIfCurrent(before, after) {
+		return false
+	}
+	// This operation owns this transition. Keep its lineage for the final
+	// receipt and for sibling resources already queued under the same grant.
+	entry.digest = workBuddyDigest(after)
+	s.wbLineages[before.UID] = entry
+	return true
 }

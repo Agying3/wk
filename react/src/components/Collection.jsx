@@ -1,7 +1,9 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useContext, useEffect, useRef, useState } from 'react';
 import { Alert, App, Button, Checkbox, Descriptions, Drawer, Empty, Modal, Progress, Select, Space, Switch, Table, Tag, Typography } from 'antd';
 import { CloudSyncOutlined } from '@ant-design/icons';
 import { freshness, isActive, pollCollection, progress, resourceLabels, stateLabels } from '../lib/collection';
+import { ConsoleResourcesContext } from '../lib/useConsoleResources';
+import { refreshCompletedAccountJob } from '../lib/consoleResources';
 
 const { Text } = Typography;
 const raccoonLabels = { ...resourceLabels, usage: '最近积分流水（最多 60 条）', tasks: '每日积分领取状态', credential: '检查凭据与有效期' };
@@ -11,6 +13,7 @@ export const JobProgress = ({ job }) => <div className="collection-progress"><Pr
 
 export function CollectionJob({ api, id, onClose, onComplete }) {
   const { message, modal } = App.useApp();
+  const resourceStore = useContext(ConsoleResourcesContext);
   const [body, setBody] = useState(null), [error, setError] = useState(''), [page, setPage] = useState(1), [status, setStatus] = useState('');
   const completed = useRef(new Set()), callback = useRef(onComplete); callback.current = onComplete;
   useEffect(() => { setPage(1); setStatus(''); setBody(null); }, [id]);
@@ -18,10 +21,16 @@ export function CollectionJob({ api, id, onClose, onComplete }) {
     if (!id) return;
     return pollCollection(signal => api(`/admin/collection/jobs/${encodeURIComponent(id)}?page=${page}&page_size=25&status=${status}`, { signal }), value => {
       setBody(value); setError('');
-      if (!isActive(value.job) && !completed.current.has(id)) { completed.current.add(id); callback.current?.(); }
+      if (!isActive(value.job) && !completed.current.has(id)) {
+        completed.current.add(id);
+        // Mark stale synchronously before page callbacks can hit an old cache.
+        // The store deduplicates the callback's read with this completion readback.
+        if (resourceStore) void refreshCompletedAccountJob(resourceStore);
+        callback.current?.();
+      }
       return isActive(value.job);
     }, e => setError(e.message));
-  }, [api, id, page, status]);
+  }, [api, id, page, status, resourceStore]);
   const cancel = async () => { try { const result = await api(`/admin/collection/jobs/${id}/cancel`, { method: 'POST' }); setBody(current => current ? { ...current, job: result.job } : current); } catch (e) { message.error(e.message); } };
   const retry = () => modal.confirm({ zIndex: 1400, title: '重试失败与中断项？', okText: '开始重试', cancelText: '取消', content: '将再次查询这些账号的对应资源，成功、跳过和取消项不会重放。', onOk: async () => { const result = await api(`/admin/collection/jobs/${id}/retry`, { method: 'POST' }); window.dispatchEvent(new CustomEvent('collection-started', { detail: result.job_id })); message.success('重试任务已创建，可在采集中心查看'); onClose(); } });
   return <Drawer title="采集任务详情" open={!!id} onClose={onClose} width={900} rootClassName="collection-drawer">

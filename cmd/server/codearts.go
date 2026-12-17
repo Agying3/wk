@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"workbuddy2api/internal/codeartsruntime"
+	"workbuddy2api/internal/collection"
 	"workbuddy2api/internal/coordination"
 	"workbuddy2api/internal/credentialstore"
 	"workbuddy2api/internal/lifecycle"
@@ -150,7 +151,18 @@ func (t *standardCodeArtsTransport) Close() {
 }
 
 func openCodeArts(cfg *Config, shared *coordination.Store, manager *reqproxy.Manager) (*codeartsruntime.Runtime, func(), error) {
-	noop := func() {}
+	return openCodeArtsWithCollection(cfg, shared, manager, nil)
+}
+
+func openCodeArtsWithCollection(cfg *Config, shared *coordination.Store, manager *reqproxy.Manager, jobs *collection.Manager) (*codeartsruntime.Runtime, func(), error) {
+	rt, closeChecked, err := openCodeArtsWithCollectionChecked(cfg, shared, manager, jobs)
+	return rt, func() { _ = closeChecked() }, err
+}
+
+// The checked owner is used by process shutdown. The legacy factory remains
+// source-compatible for callers that cannot consume close errors.
+func openCodeArtsWithCollectionChecked(cfg *Config, shared *coordination.Store, manager *reqproxy.Manager, jobs *collection.Manager) (*codeartsruntime.Runtime, func() error, error) {
+	noop := func() error { return nil }
 	if cfg.CodeArts == nil || !cfg.CodeArts.Enabled {
 		return nil, noop, nil
 	}
@@ -180,7 +192,7 @@ func openCodeArts(cfg *Config, shared *coordination.Store, manager *reqproxy.Man
 			return nil, noop, e
 		}
 		authority = local
-		closeAuthority = func() { _ = local.Close() }
+		closeAuthority = local.Close
 	}
 	network := &standardCodeArtsTransport{manager: manager}
 	opts := codeartsruntime.Options{Authority: authority, Secrets: secrets, Shared: shared != nil, MaxInFlight: c.MaxInFlight, Track: lifecycle.Default.Track,
@@ -190,8 +202,15 @@ func openCodeArts(cfg *Config, shared *coordination.Store, manager *reqproxy.Man
 			if e != nil {
 				return nil, e
 			}
-			return codearts.New(codearts.Config{HTTPClient: client})
+			protocol := codearts.Config{HTTPClient: client}
+			if jobs != nil && purpose == "models" {
+				protocol.BeforeModelRequest = jobs.WaitRequest
+			}
+			return codearts.New(protocol)
 		}}
+	if jobs != nil {
+		bindCodeArtsModelTasks(&opts, jobs)
+	}
 	if shared != nil {
 		opts.HandoffQuiesce = codeArtsHandoffQuiesce
 	}
@@ -215,12 +234,40 @@ func openCodeArts(cfg *Config, shared *coordination.Store, manager *reqproxy.Man
 	}
 	rt, err := codeartsruntime.New(opts)
 	if err != nil {
-		closeAuthority()
 		network.Close()
-		return nil, noop, err
+		return nil, noop, errors.Join(err, closeAuthority())
 	}
-	closeAll := func() { _ = rt.Shutdown(context.Background()); network.Close(); closeAuthority() }
+	var once sync.Once
+	var closeErr error
+	closeAll := func() error {
+		once.Do(func() {
+			closeErr = rt.Shutdown(context.Background())
+			network.Close()
+			closeErr = errors.Join(closeErr, closeAuthority())
+		})
+		return closeErr
+	}
 	return rt, closeAll, nil
+}
+
+// Model flights retain ownership of the result, the timeout and cancellation
+// of individual waiters. The queue owns only capacity and account exclusion.
+func bindCodeArtsModelTasks(opts *codeartsruntime.Options, jobs *collection.Manager) {
+	opts.ModelWorkers = func() int { return jobs.Settings().Concurrency }
+	opts.RunModelTask = func(ctx context.Context, id string, manual bool, run func(context.Context) error) error {
+		started := false
+		err := jobs.RunTask(ctx, collection.TaskRequest{
+			UID: "codearts/" + id, Kind: "models", Manual: manual, Admitted: true,
+			Run: func(task context.Context) error {
+				started = true
+				return run(task)
+			},
+		})
+		if err != nil && !started && ctx.Err() == nil {
+			return codeartsruntime.ErrUnavailable
+		}
+		return err
+	}
 }
 
 func codeArtsHandoffQuiesce(ctx context.Context) (func(), error) {

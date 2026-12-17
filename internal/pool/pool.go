@@ -356,11 +356,13 @@ type Pool struct {
 	//   - DB 模式（persister != nil）：dirtySet 按 uid 记增量操作 + 版本号，
 	//     flush 时只写变更过的账号行；dirty 仍同步置位（DB 崩溃回退文件模式
 	//     时全量兜底）。
-	dirty     atomic.Bool        // 内存有变更待落盘（文件模式主标记）
-	dirtySet  map[string]dirtyOp // uid → 待写操作（DB 模式；受 p.mu 保护）
-	versionC  uint64             // 全局版本计数器（受 p.mu 保护；dirtyOp.version 的来源）
-	persister StatePersister     // DB 后端；nil = 文件模式
-	shared    atomic.Pointer[sharedPool]
+	dirty                atomic.Bool        // 内存有变更待落盘（文件模式主标记）
+	dirtySet             map[string]dirtyOp // uid → 待写操作（DB 模式；受 p.mu 保护）
+	versionC             uint64             // 全局版本计数器（受 p.mu 保护；dirtyOp.version 的来源）
+	persister            StatePersister     // DB 后端；nil = 文件模式
+	shared               atomic.Pointer[sharedPool]
+	flushStop, flushDone chan struct{}
+	stopFlusher          sync.Once
 	// dbFreshAt DB 最后成功写入的时间（loadFromPersister 记录）。Redis
 	// 择新比较用：DB 模式下 state.json 不再更新，mtime 恒旧，比较基准
 	// 必须换成 DB 的新鲜度，否则旧的 Redis 快照会被误采用。零值 = 未记录
@@ -713,23 +715,29 @@ func (p *Pool) Acquire(uid string) bool {
 
 // Release 释放一个在途名额。幂等减到 0 为止（防重复释放扣成负数）。
 func (p *Pool) Release(uid string) {
+	_ = p.ReleaseChecked(uid)
+}
+
+// ReleaseChecked confirms one actual local decrement. A shared lease requires
+// its owner and fence and must go through ReleaseLease instead.
+func (p *Pool) ReleaseChecked(uid string) error {
 	if p.SharedEnabled() {
-		return
+		return errNoLocalLease
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
 	if !ok {
-		return
+		return errNoLocalLease
 	}
 	for {
 		cur := e.inFlight.Load()
 		if cur <= 0 {
-			return
+			return errNoLocalLease
 		}
 		if e.inFlight.CompareAndSwap(cur, cur-1) {
 			p.notifyWaiterLocked(uid)
-			return
+			return nil
 		}
 	}
 }
@@ -746,10 +754,17 @@ func (p *Pool) SetRandomSource(fn func(n int64) int64) {
 // DB 模式走增量（flushDirtySet），文件模式走全量（saveLocked）。
 func (p *Pool) startFlusher() {
 	interval := flushInterval // 在启动 goroutine 前同步读取，避免与测试对 flushInterval 的恢复写竞争
+	p.flushStop, p.flushDone = make(chan struct{}), make(chan struct{})
 	go func() {
+		defer close(p.flushDone)
 		t := time.NewTicker(interval)
 		defer t.Stop()
-		for range t.C {
+		for {
+			select {
+			case <-p.flushStop:
+				return
+			case <-t.C:
+			}
 			if p.SharedEnabled() {
 				continue
 			}
@@ -773,6 +788,17 @@ func (p *Pool) startFlusher() {
 			}
 		}
 	}()
+}
+
+// StopFlusher joins any in-progress periodic write. The owner must still
+// FlushChecked after previously admitted work has finished.
+func (p *Pool) StopFlusher() {
+	p.stopFlusher.Do(func() {
+		if p.flushStop != nil {
+			close(p.flushStop)
+			<-p.flushDone
+		}
+	})
 }
 
 // Flush 同步把内存状态落盘（幂等：无变更不写盘）。供进程退出前调用。
@@ -1759,7 +1785,10 @@ func (p *Pool) List() []Status {
 }
 
 func (p *Pool) statusOf(uid string, e *entry) Status {
-	now := time.Now()
+	return p.statusOfAt(uid, e, time.Now())
+}
+
+func (p *Pool) statusOfAt(uid string, e *entry, now time.Time) Status {
 	credential := e.a.Snapshot()
 	st := Status{
 		DisableCause: e.disableCause, Scheduling: e.policy.Clone(), Label: e.label, PolicyRevision: e.policyRevision(uid), UnknownCharges: e.unknownCharges, HasRefresh: credential.RefreshToken != "", PendingGroups: append([]string(nil), e.pendingGroups...), Deleting: e.deleting,
@@ -1795,7 +1824,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 	}
 	if st.Cooling {
 		// 冷却剩余秒数（向上取整，避免 0 显示为已到期）。
-		st.CoolRemaining = int64(time.Until(e.until).Seconds() + 0.999)
+		st.CoolRemaining = int64(e.until.Sub(now).Seconds() + 0.999)
 		if st.CoolRemaining < 0 {
 			st.CoolRemaining = 0
 		}
@@ -1807,7 +1836,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		if e.authUntil.After(st.Until) {
 			st.Until = e.authUntil
 		}
-		st.CoolRemaining = int64(time.Until(st.Until).Seconds() + 0.999)
+		st.CoolRemaining = int64(st.Until.Sub(now).Seconds() + 0.999)
 		if st.CoolRemaining < 0 {
 			st.CoolRemaining = 0
 		}
@@ -1889,10 +1918,13 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 // entries are discarded during load so a long-lived state file does not retain
 // obsolete model names forever.
 func loadModelCooldowns(saved map[string]modelCooldown) map[string]modelCooldown {
+	return loadModelCooldownsAt(saved, time.Now())
+}
+
+func loadModelCooldownsAt(saved map[string]modelCooldown, now time.Time) map[string]modelCooldown {
 	if len(saved) == 0 {
 		return nil
 	}
-	now := time.Now()
 	loaded := make(map[string]modelCooldown, len(saved))
 	for model, cooldown := range saved {
 		model = normalizeModel(model)

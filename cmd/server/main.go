@@ -6,13 +6,13 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
-	// 注册 pprof handler 到 http.DefaultServeMux（上面 ListenAndServe 用的是
-	// nil handler = DefaultServeMux）。主服务 handler 是显式传入的 h，不受影响。
+	// 注册到诊断服务使用的 DefaultServeMux。公众服务使用显式 handler。
 	_ "net/http/pprof"
 	"os"
 	"os/signal"
@@ -41,6 +41,7 @@ import (
 	"workbuddy2api/internal/scheduler"
 	"workbuddy2api/internal/server"
 	"workbuddy2api/internal/session"
+	"workbuddy2api/internal/settings/bodylimit"
 	"workbuddy2api/internal/smslogin"
 	"workbuddy2api/internal/statestore"
 	"workbuddy2api/internal/traffic"
@@ -225,6 +226,24 @@ func (m metricsAdapter) SnapshotMetrics() map[string]any {
 }
 
 func main() {
+	if err := run(); err != nil {
+		// The sole process exit is outside run: every registered cleanup has
+		// completed, and startup/Serve/cleanup failures retain a nonzero exit.
+		log.Print(err)
+		os.Exit(1)
+	}
+}
+
+func run() (resultErr error) {
+	var cleanup lifecycle.Cleanup
+	var stopWork, stopSignals context.CancelFunc
+	var serviceMode bool
+	defer func() {
+		resultErr = finishApplication(&cleanup, stopWork, stopSignals, resultErr)
+		if resultErr == nil && serviceMode {
+			log.Printf("bye")
+		}
+	}()
 	cfgPath := flag.String("config", "config.json", "path to config json")
 	preflight := flag.Bool("preflight", false, "validate configuration without starting services or writing state")
 	healthcheck := flag.Bool("healthcheck", false, "check this container's application process readiness without initializing services")
@@ -233,45 +252,54 @@ func main() {
 	stateLock := flag.String("state-lock", "", "shared local exclusive lock path")
 	upgradeMode := flag.String("upgrade-mode", "serial", "upgrade coordination mode: serial or overlap")
 	coordinationDir := flag.String("coordination-dir", "", "private host-local shared overlap membership directory")
+	reconcileFrom := flag.String("reconcile-config-from", "", "offline only: confirm an orphaned overlap reservation against an independently verified configuration copy, then exit")
 	flag.Parse()
+	if *reconcileFrom != "" && (*preflight || *healthcheck || *upgradeMode != "overlap") {
+		return errors.New("configuration reconciliation requires overlap mode without preflight or healthcheck")
+	}
 	if *healthcheck {
 		if err := containerHealthcheck(); err != nil {
-			log.Fatal(err)
+			return err
 		}
-		return
+		return nil
 	}
 
 	cfg, err := Load(*cfgPath)
 	if err != nil {
 		// 配置文件不存在时给一次机会用纯默认 + env
-		if !os.IsNotExist(err) {
-			log.Fatalf("load config: %v", err)
+		if !errors.Is(err, os.ErrNotExist) || *reconcileFrom != "" {
+			return fmt.Errorf("load config: %w", err)
 		}
 		log.Printf("config %s not found, using defaults+env", *cfgPath)
 		cfg, err = Load("")
 		if err != nil {
-			log.Fatalf("load config: %v", err)
+			return fmt.Errorf("load config: %w", err)
 		}
 	}
 	// 两条路径都检查：文件存在但仍是示例占位符，与文件缺失一样危险。
 	if err := requireRealCredential(cfg); err != nil {
-		log.Fatalf("%v", err)
+		return err
 	}
 
 	if *controlPath != "" && (*release == "" || *stateLock == "") {
-		log.Fatal("-control requires -release and -state-lock")
+		return errors.New("-control requires -release and -state-lock")
 	}
 	overlap := *upgradeMode == "overlap"
 	if *upgradeMode != "serial" && !overlap {
-		log.Fatal("unknown -upgrade-mode")
+		return errors.New("unknown -upgrade-mode")
 	}
 	if overlap && (*controlPath == "" || *coordinationDir == "" || cfg.Postgres.DSN == "") {
-		log.Fatal("overlap requires -control, -release, -state-lock, -coordination-dir and PostgreSQL")
+		return errors.New("overlap requires -control, -release, -state-lock, -coordination-dir and PostgreSQL")
 	}
 	if *preflight {
 		log.Print("preflight configuration valid; no storage, scheduler or upstream initialized")
-		return
+		return nil
 	}
+	signalCtx, unsubscribe := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	stopSignals = unsubscribe
+	ctx, stop := context.WithCancel(signalCtx)
+	stopWork = stop
+	cleanup.Add(lifecycle.StopProducers, "background cancellation", func() error { stop(); return nil })
 	var overlapState *overlapRuntime
 	var authority *coordination.Store
 	initialOwner := true
@@ -281,28 +309,35 @@ func main() {
 	if overlap {
 		member, err := lifecycle.JoinOverlap(*stateLock, *coordinationDir)
 		if err != nil {
-			log.Fatal(err)
+			return err
 		}
-		defer member.Close()
+		cleanup.Add(lifecycle.ReleaseMembership, "overlap member", member.Close)
 		authority, err = coordination.OpenPostgres(context.Background(), cfg.Postgres.DSN, member.Domain)
 		if err != nil {
-			log.Fatal("overlap coordination unavailable")
+			return errors.New("overlap coordination unavailable")
 		}
-		defer authority.Close()
+		cleanup.Add(lifecycle.CloseResources, "coordination store", authority.Close)
 		webAuthority = authority
 		sessionAuthority = authority
 		overlapState = &overlapRuntime{member: member, store: authority, configPath: *cfgPath}
+		if *reconcileFrom != "" {
+			if err := overlapState.reconcileOrphan(context.Background(), cfg, *reconcileFrom); err != nil {
+				return fmt.Errorf("offline configuration reconciliation failed: %w", err)
+			}
+			log.Print("offline configuration reconciliation completed; service was not started")
+			return nil
+		}
 		if err = overlapState.register(context.Background(), cfg); err != nil {
-			log.Fatal(err)
+			return err
 		}
 		initialOwner, err = member.ClaimOwner()
 		if err != nil {
-			log.Fatal(err)
+			return err
 		}
 		overlapState.owner.Store(initialOwner)
 		rawPool, e := authority.View(context.Background(), "pool/runtime")
 		if e != nil {
-			log.Fatal("overlap pool initialization unavailable")
+			return errors.New("overlap pool initialization unavailable")
 		}
 		bootstrapPool = initialOwner && string(rawPool) == "null"
 		// All constructors must see standby before they can dispatch new work.
@@ -310,33 +345,37 @@ func main() {
 			lifecycle.Default.Pause()
 		}
 		restore := auth.SetSharedAuthority(authority)
-		defer restore()
+		cleanup.Add(lifecycle.CloseResources, "shared auth binding", func() error { restore(); return nil })
 	} else if *stateLock != "" {
-		unlock, err := lifecycle.Lock(*stateLock)
+		unlock, err := lifecycle.LockChecked(*stateLock)
 		if err != nil {
-			log.Fatal(err)
+			return err
 		}
-		defer unlock()
+		cleanup.Add(lifecycle.ReleaseMembership, "state lock", unlock)
 	}
 	var foreground lifecycle.Gate
 	var serving atomic.Bool
+	registerAdmission(&cleanup, &foreground, &serving)
 	handoffPath := filepath.Join(filepath.Dir(cfg.StateFile), "upgrade-handoff.enc")
 	// 配置文件可写性探测：控制台保存（管理设置 → 保存）会回写 config.json，
 	// 挂载成 :ro 时每次保存都静默失败，直到有人点保存才暴露。启动时探一次，
 	// 把问题变成日志里的一行。只告警不阻断——只读部署（纯 env + 外部编排
 	// 工具改配置）是合法形态。
-	if err := probeConfigWritable(*cfgPath); err != nil {
-		log.Printf("[warning] %v", err)
+	if initialOwner {
+		if err := probeConfigWritable(*cfgPath); err != nil {
+			log.Printf("[warning] %v", err)
+		}
 	}
 
 	auths, err := auth.LoadDir(cfg.AuthDir, cfg.Region)
 	if err != nil {
-		log.Fatalf("load auths: %v", err)
+		return fmt.Errorf("load auths: %w", err)
 	}
 	log.Printf("loaded %d %s account(s) from %s", len(auths), cfg.Region, cfg.AuthDir)
 
 	// redisstore：未配置/连接失败 → Noop（纯内存模式，一切功能照常）。
 	store := redisstore.New(cfg.Upstash.URL, cfg.Upstash.Token)
+	cleanup.Add(lifecycle.CloseResources, "Redis mirror", func() error { return redisstore.Close(store) })
 	// 请求日志保留策略：天数与条数双条件（任一命中即删，详见 Retention）。
 	retention := metricsstore.Retention{
 		MaxRows: cfg.RequestLogRetentionRows,
@@ -354,14 +393,14 @@ func main() {
 		}
 		if err != nil && cfg.Postgres.FallbackToSQLite {
 			if overlap {
-				log.Fatal("overlap metrics PostgreSQL unavailable; fallback is disabled")
+				return errors.New("overlap metrics PostgreSQL unavailable; fallback is disabled")
 			}
 			log.Printf("metrics postgres unavailable: %v; falling back to sqlite", err)
 			metricsDB, err = metricsstore.Open(filepath.Join(filepath.Dir(cfg.StateFile), "metrics.db"), retention)
 		}
 		if err != nil {
 			if overlap {
-				log.Fatal("overlap metrics PostgreSQL unavailable")
+				return errors.New("overlap metrics PostgreSQL unavailable")
 			}
 			log.Printf("metrics postgres unavailable: %v; using in-memory metrics", err)
 		}
@@ -371,8 +410,13 @@ func main() {
 			log.Printf("metrics sqlite unavailable: %v; using in-memory metrics", err)
 		}
 	}
+	if err != nil {
+		// Both PostgreSQL and SQLite constructors may return a typed nil.
+		// Never register its Close or publish it as a usable backend.
+		metricsDB = nil
+	}
 	if metricsDB != nil {
-		defer metricsDB.Close()
+		cleanup.Add(lifecycle.CloseResources, "metrics database", metricsDB.Close)
 	}
 	var trafficStore traffic.Store
 	if db, ok := metricsDB.(interface{ OpenTrafficStore() (traffic.Store, error) }); ok {
@@ -383,13 +427,11 @@ func main() {
 		}
 	}
 	trafficTracker := traffic.New(trafficStore)
-	defer func() {
+	cleanup.Add(lifecycle.FlushState, "traffic", func() error {
 		flushCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		if err := trafficTracker.Flush(flushCtx); err != nil {
-			log.Printf("traffic final flush: %v", err)
-		}
-	}()
+		return trafficTracker.Flush(flushCtx)
+	})
 	var persistentMetrics server.MetricsStore
 	var requestLogs server.RequestLogStore
 	var completions server.CompletionStore
@@ -405,16 +447,17 @@ func main() {
 	}
 	responseStore, err := openResponseHistoryStoreForMode(cfg, metricsDB, legacyResponses, overlap)
 	if err != nil {
-		log.Fatalf("responses history storage unavailable: %v", err)
+		return fmt.Errorf("responses history storage unavailable: %w", err)
 	}
-	defer responseStore.Close()
+	cleanup.Add(lifecycle.CloseResources, "response history", responseStore.Close)
 
 	poolStatePath := cfg.StateFile
 	if overlap && !bootstrapPool {
 		poolStatePath = ""
 	}
 	p := pool.New(poolStatePath)
-	// Final flush is registered after the state database close defer.
+	cleanup.Add(lifecycle.StopProducers, "pool periodic flusher", func() error { p.StopFlusher(); return nil })
+	cleanup.Add(lifecycle.FlushState, "pool", p.FlushChecked)
 
 	// statestore：池状态 + 增长台账的数据库后端（PG → SQLite → nil 降级链，
 	// 见 openStateStore）。nil 时 pool/台账走 JSON 文件模式（零回归）。
@@ -423,16 +466,15 @@ func main() {
 	// "flush 时 DB 写失败但 Redis 镜像成功"的窗口不丢数据。
 	stateDB := openStateStoreForMode(cfg, overlap)
 	if overlap && stateDB == nil {
-		log.Fatal("overlap requires a durable PostgreSQL state store")
+		return errors.New("overlap requires a durable PostgreSQL state store")
 	}
 	if stateDB != nil {
-		defer stateDB.Close()
+		cleanup.Add(lifecycle.CloseResources, "state database", stateDB.Close)
 		if !overlap || bootstrapPool {
 			p.SetStatePersister(stateDB)
 		}
 	}
 
-	defer p.Flush()
 	if !overlap || bootstrapPool {
 		p.SetStore(store)
 		p.RestoreFromSnapshot()
@@ -445,10 +487,10 @@ func main() {
 	p.SetWeights(cfg.Pool.IdleWeightPerHour, cfg.Pool.IdleWeightMax)
 	if overlap {
 		if err := p.EnableShared(context.Background(), authority, overlapState.member.ID, overlapState.member.Alive, bootstrapPool); err != nil {
-			log.Fatal(err)
+			return err
 		}
 		if err := p.AttachSharedAuths(auths); err != nil {
-			log.Fatal(err)
+			return err
 		}
 	}
 
@@ -462,7 +504,7 @@ func main() {
 	if cfg.SessionSticky.Enabled {
 		salt, err := decodeSessionSalt(cfg.SessionSticky.Salt)
 		if err != nil {
-			log.Fatalf("%v", err)
+			return err
 		}
 		if len(salt) == 0 && (cfg.APIKey != "" || cfg.FrontendPassword != "") {
 			secret := cfg.APIKey
@@ -499,8 +541,8 @@ func main() {
 		if !overlap {
 			sessRouter.LoadFromStore()
 		}
+		cleanup.Add(lifecycle.StopProducers, "session GC", func() error { sessRouter.StopGCAndWait(); return nil })
 		sessRouter.StartGC()
-		defer sessRouter.StopGC()
 	}
 	sessCount := func() int {
 		if sessRouter != nil {
@@ -512,7 +554,7 @@ func main() {
 	up := upstream.New()
 	up.ClientSettings = cfg.Upstream.ClientSettings
 	if err := up.ConfigureEndpoints(cfg.Upstream.EndpointSettings); err != nil {
-		log.Fatalf("upstream endpoints: %v", err)
+		return fmt.Errorf("upstream endpoints: %w", err)
 	}
 	up.TLSFingerprint = cfg.Upstream.TLSFingerprint
 	up.ConfigureConnPool(cfg.Upstream.ConnPoolPerCredential, cfg.Upstream.ConnPoolMaxIdentities, cfg.Upstream.ConnPoolIdleSeconds)
@@ -542,30 +584,31 @@ func main() {
 	reqProxyMgr, reqProxyKernel, reqProxyErr := newReqProxyManagerWithOverlap(cfg, overlapState, initialOwner)
 	if reqProxyErr != nil {
 		if overlap {
-			log.Fatal("overlap request proxy unavailable; refusing direct fallback")
+			return errors.New("overlap request proxy unavailable; refusing direct fallback")
 		}
 		log.Printf("reqproxy: 启动失败，账号请求直连: %v", reqProxyErr)
 	}
 	if reqProxyMgr != nil {
 		reqProxyMgr.SetGrowthBudget(growthBudget)
-		defer reqProxyMgr.Close()
-		if reqProxyKernel != nil {
-			defer reqProxyKernel.Close()
-		}
+		// Manager owns kernel and store. Never independently close its kernel.
+		cleanup.Add(lifecycle.CloseResources, "request proxy", reqProxyMgr.CloseChecked)
+		cleanup.Add(lifecycle.FlushState, "request proxy", reqProxyMgr.FlushChecked)
 		// 账号清单注入（预热用）：启动后首轮测速完成即给全量账号建槽，
 		// 不等第一个请求才分配。
 		reqProxyMgr.SetAccounts(poolAccountSource{p})
 		up.DialProxy = reqProxyMgr.DialProxy
 		up.GrowthRouteLease = reqProxyMgr.GrowthRouteLease
 		up.GrowthRoutePlan = reqProxyMgr.GrowthRoutePlan
+	} else if reqProxyKernel != nil {
+		cleanup.Add(lifecycle.CloseResources, "request proxy kernel", reqProxyKernel.Close)
 	}
 
 	accountControl := &sync.Mutex{}
-	raccoonRuntime, closeRaccoon, raccoonErr := openRaccoon(cfg, authority, reqProxyMgr)
+	raccoonRuntime, closeRaccoon, raccoonErr := openRaccoonChecked(cfg, authority, reqProxyMgr)
 	if raccoonErr != nil {
 		log.Printf("Raccoon disabled: secure backend or account authority unavailable")
 	}
-	defer closeRaccoon()
+	cleanup.Add(lifecycle.CloseResources, "Raccoon", closeRaccoon)
 	var collectionManager *collection.Manager
 	if stateDB != nil {
 		service, e := collectionservice.NewWithOptions(stateDB, p, up, metricsDB, accountControl, overlap && !initialOwner, raccoonRuntime)
@@ -573,8 +616,21 @@ func main() {
 			log.Printf("collection unavailable: %v", e)
 		} else {
 			collectionManager = service.Manager
-			defer collectionManager.Close()
+			cleanup.Add(lifecycle.StopWorkers, "collection executor", func() error { collectionManager.Close(); return nil })
+			cleanup.Add(lifecycle.FlushState, "collection", collectionManager.FlushChecked)
 		}
+	}
+	// A host without the persistent WorkBuddy collector still shares one
+	// bounded executor for provider maintenance. Do not expose its transient
+	// receipts as the durable collection service.
+	accountJobs := collectionManager
+	if accountJobs == nil && (raccoonRuntime != nil || cfg.CodeArts != nil && cfg.CodeArts.Enabled) {
+		var setupErr error
+		accountJobs, setupErr = collectionservice.NewMaintenanceExecutor(raccoonRuntime, overlap && !initialOwner)
+		if setupErr != nil {
+			return fmt.Errorf("account maintenance unavailable: %w", setupErr)
+		}
+		cleanup.Add(lifecycle.StopWorkers, "maintenance executor", func() error { accountJobs.Close(); return nil })
 	}
 	sch := scheduler.New(scheduler.Config{
 		Collection:         collectionManager,
@@ -598,7 +654,10 @@ func main() {
 
 	// SMSLogin 与 AutoEnroll 必须共享同一个管理器：代理池冷却是全局状态，
 	// 各建一份会让手动发码和自动加号在 30 分钟内撞同一个出口 IP。
-	smsManager := newSMSLoginManager(cfg)
+	smsManager, err := newSMSLoginManagerChecked(cfg)
+	if err != nil {
+		return err
+	}
 
 	// 分组 + 多密钥存储：与 state.json 同目录（部署时已挂载为卷）。
 	// 初始化失败是致命的：密钥文件损坏时宁可不起服务，也不要退化成
@@ -610,7 +669,7 @@ func main() {
 		groupStore, err = groups.New(groupsStoreDir(cfg))
 	}
 	if err != nil {
-		log.Fatalf("groups store: %v", err)
+		return fmt.Errorf("groups store: %w", err)
 	}
 	// 存量账号显式迁移进 default：读取路径有"未登记=default"的兜底，
 	// 但选号过滤和分组计数只看归属表，不迁移的话 default 密钥会
@@ -634,29 +693,32 @@ func main() {
 			promptManager, err = promptguard.Open(promptPath, promptSecret)
 		}
 		if err != nil {
-			log.Fatalf("prompt guard: %v", err)
+			return fmt.Errorf("prompt guard: %w", err)
 		}
-		defer promptManager.Close()
+		cleanup.Add(lifecycle.StopWorkers, "prompt guard", func() error { promptManager.Close(); return nil })
+		cleanup.Add(lifecycle.FlushState, "prompt guard", promptManager.FlushChecked)
 		migrated := false
 		if initialOwner {
 			migrated, err = promptManager.MigrateLegacy(promptguard.LegacyConfig{Codex: cfg.Features.CodexCompat, DSH: cfg.Features.DSHCompat})
 		}
 		if err != nil {
-			log.Fatalf("prompt guard migration: %v", err)
+			return fmt.Errorf("prompt guard migration: %w", err)
 		}
 		if migrated {
 			log.Printf("prompt guard: Codex/DSH settings migrated to editable rules")
 		}
 	}
-	codeArtsRuntime, closeCodeArts, codeArtsErr := openCodeArts(cfg, authority, reqProxyMgr)
+	codeArtsRuntime, closeCodeArts, codeArtsErr := openCodeArtsWithCollectionChecked(cfg, authority, reqProxyMgr, accountJobs)
 	if codeArtsErr != nil {
 		log.Printf("CodeArts disabled: secure backend or account authority unavailable")
 	}
-	defer closeCodeArts()
+	cleanup.Add(lifecycle.StopWorkers, "CodeArts", closeCodeArts)
 
 	h := server.NewHandler(server.Config{
-		RestrictionHold: time.Duration(cfg.Upstream.RestrictionHoldSeconds) * time.Second,
-		Raccoon:         raccoonRuntime, RaccoonEnabled: cfg.Raccoon != nil && cfg.Raccoon.Enabled,
+		WithConfigWrite:              overlapState.withConfigWrite,
+		OnConfigPersistenceUncertain: overlapState.notePersistenceFailure,
+		RestrictionHold:              time.Duration(cfg.Upstream.RestrictionHoldSeconds) * time.Second,
+		Raccoon:                      raccoonRuntime, RaccoonEnabled: cfg.Raccoon != nil && cfg.Raccoon.Enabled,
 		CodeArts:           codeArtsRuntime,
 		CodeArtsEnabled:    cfg.CodeArts != nil && cfg.CodeArts.Enabled,
 		Authority:          webAuthority,
@@ -664,6 +726,7 @@ func main() {
 		Collection:         collectionManager,
 		CollectionRequired: true,
 		AccountAdminLock:   accountControl,
+		AccountJobs:        accountJobs,
 		PromptGuard:        promptManager,
 		Pool:               p,
 		Upstream:           up,
@@ -777,8 +840,15 @@ func main() {
 		},
 		// 请求体大小上限（字节）：WebUI「请求体大小限制」卡片保存后
 		// 即时生效；默认 8 MB（config normalize 已保证 1-128）。
-		MaxRequestBodyBytes: cfg.MaxRequestBodyMB * 1_000_000,
+		MaxRequestBodyBytes: bodylimit.Bytes(cfg.MaxRequestBodyMB),
 		SoftCooldown:        cfg.SoftRateDur,
+	})
+	cleanup.Add(lifecycle.StopProducers, "handler producers", func() error {
+		h.StopGrowthRunner()
+		if w := h.UIDWatcher(); w != nil {
+			w.StopAndWait()
+		}
+		return nil
 	})
 
 	h5Client, h5Err := loadHaozhumaWebClient(cfg, promptSecret)
@@ -804,23 +874,22 @@ func main() {
 	if *controlPath != "" && (!overlap || initialOwner) {
 		bindings, err := h.LoadHandoff(handoffPath)
 		if err != nil {
-			log.Fatalf("load upgrade handoff: %v", err)
+			return fmt.Errorf("load upgrade handoff: %w", err)
 		}
 		if sessRouter != nil && len(bindings) > 0 {
 			if err := sessRouter.Import(bindings); err != nil {
-				log.Fatalf("load route handoff: %v", err)
+				return fmt.Errorf("load route handoff: %w", err)
 			}
 		}
 	}
 	if overlap {
 		if err := h.InitializeSharedWeb(context.Background(), initialOwner); err != nil {
-			log.Fatal("overlap web authority initialization failed")
+			return errors.New("overlap web authority initialization failed")
 		}
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	trafficDone := make(chan struct{})
-	go func() { defer close(trafficDone); trafficTracker.Run(ctx) }()
-	defer stop()
+	var loops processLoops
+	cleanup.AddWithActive(lifecycle.WaitProducers, "started process loops", loops.Wait, loops.Active)
+	loops.Start(func() { trafficTracker.Run(ctx) })
 	// 补释放上次进程非正常结束时遗留的号码。放在开始服务之前：容器重启是
 	// SIGKILL，收尾代码不会执行，号会一直占着豪猪的取号额度，导致之后每次
 	// 取号都返回"余额不足,请释放拉黑后再取号"（看着像没钱，其实是号没还）。
@@ -842,12 +911,15 @@ func main() {
 			h.AutoEnroller().SetRetryDelay(time.Duration(*cfg.AutoEnroll.RetryDelaySeconds) * time.Second)
 		}
 	}
-	schedulerDone := make(chan struct{})
-	raccoonDone := make(chan struct{})
-	codeArtsModelsDone := make(chan struct{})
 	var backgroundStarted atomic.Bool
 	var startBackground sync.Once
 	activateManagement := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if h.ConfigPersistenceError() != nil || (overlap && overlapState.managementUncertain.Load()) {
+			return errConfigurationUnconfirmed
+		}
 		if !overlap {
 			return nil
 		}
@@ -880,8 +952,8 @@ func main() {
 		if err := h.ActivateSMSClient(ctx); err != nil {
 			return err
 		}
-		if collectionManager != nil {
-			if err := collectionManager.ActivateBackground(); err != nil {
+		if accountJobs != nil {
+			if err := accountJobs.ActivateBackground(); err != nil {
 				return err
 			}
 		}
@@ -902,24 +974,22 @@ func main() {
 				h.AutoEnroller().ReclaimOrphans()
 			}
 			backgroundStarted.Store(true)
-			go func() { defer close(schedulerDone); sch.Run(ctx) }()
-			go func() {
-				defer close(raccoonDone)
-				runRaccoonRefresh(ctx, raccoonRuntime, collectionManager)
-			}()
-			go func() {
-				defer close(codeArtsModelsDone)
+			loops.Start(func() { sch.Run(ctx) })
+			loops.Start(func() {
+				runRaccoonRefresh(ctx, raccoonRuntime, accountJobs)
+			})
+			loops.Start(func() {
 				if codeArtsRuntime == nil {
 					return
 				}
 				ticker := time.NewTicker(time.Minute)
 				defer ticker.Stop()
 				runCodeArtsModelRefresh(ctx, codeArtsRuntime, ticker.C)
-			}()
+			})
 			if w := h.UIDWatcher(); w != nil {
 				w.Start()
 			}
-			go func() {
+			loops.Start(func() {
 				done, err := lifecycle.Default.EnterContext(ctx)
 				if err != nil {
 					return
@@ -929,13 +999,13 @@ func main() {
 					collectionManager.Schedule("startup")
 				}
 				h.ResumeGrowthJobsAfterRestart()
-			}()
+			})
 		})
 		return nil
 	}
 	if initialOwner {
 		if err := activateBackground(); err != nil {
-			log.Fatal(err)
+			return err
 		}
 	}
 
@@ -943,17 +1013,23 @@ func main() {
 	// CPU profile 会带来 ~几% 开销，heap/goroutine 基本零成本——平时不开，
 	// 需要抓瓶颈时再 WB2A_PPROF_ENABLED=true。
 	if cfg.PprofAddr != "" {
-		go func() {
-			log.Printf("pprof listening on http://%s/debug/pprof/", cfg.PprofAddr)
-			if err := http.ListenAndServe(cfg.PprofAddr, nil); err != nil {
-				log.Printf("pprof: %v", err)
-			}
-		}()
+		if err := startDiagnostics(&cleanup, cfg.PprofAddr); err != nil {
+			log.Printf("pprof: %v", err)
+		}
 	}
 
+	var readiness readinessObserver
 	ready := func() bool {
-		paused, _ := foreground.Status()
-		return serving.Load() && !paused && groupStore.CheckShared() == nil && (!overlap || !overlapState.managementUncertain.Load() && p.SharedError() == nil && (promptManager == nil || promptManager.SharedError() == nil)) && (reqProxyMgr == nil || reqProxyMgr.Ready())
+		return readiness.check(
+			readinessCheck{"serving", serving.Load},
+			readinessCheck{"foreground", func() bool { paused, _ := foreground.Status(); return !paused }},
+			readinessCheck{"configuration", func() bool { return h.ConfigPersistenceError() == nil }},
+			readinessCheck{"groups", func() bool { return groupStore.CheckShared() == nil }},
+			readinessCheck{"management", func() bool { return !overlap || !overlapState.managementUncertain.Load() }},
+			readinessCheck{"pool", func() bool { return !overlap || p.SharedError() == nil }},
+			readinessCheck{"prompt", func() bool { return !overlap || promptManager == nil || promptManager.SharedError() == nil }},
+			readinessCheck{"proxy", func() bool { return reqProxyMgr == nil || reqProxyMgr.Ready() }},
+		)
 	}
 	var business http.Handler = h
 	if overlap {
@@ -984,8 +1060,13 @@ func main() {
 		// active streaming responses.
 		IdleTimeout: 120 * time.Second,
 	}
+	var controlDone <-chan error
 	if *controlPath != "" {
-		ctl, err := lifecycle.ListenControl(*controlPath, lifecycle.ControlWithOptions(*release, &foreground, ready, func() error {
+		transition := configTransition{settings: h, overlap: overlapState}
+		ctl, done, err := lifecycle.ListenControlWithErrors(*controlPath, lifecycle.ControlWithOptions(*release, &foreground, ready, func() error {
+			if err := transition.check(); err != nil {
+				return err
+			}
 			if err := p.FlushChecked(); err != nil {
 				return err
 			}
@@ -1022,76 +1103,41 @@ func main() {
 					return err
 				}
 			}
+			if err := transition.check(); err != nil {
+				return err
+			}
 			serving.Store(false)
 			return nil
 		}, stop, lifecycle.ControlOptions{
+			BeforeQuiesce: transition.prepare,
+			AfterResume:   transition.resume,
 			Status: func() map[string]any {
-				if !overlap {
-					return nil
+				status := map[string]any{"readiness": readiness.snapshot(), "config_write_pending": h.HasPendingConfig(),
+					"management_commit_uncertain": transition.uncertain()}
+				if overlap {
+					status["mode"], status["overlap_protocol"] = "overlap", 1
+					status["coordination_domain"] = overlapState.member.Domain
+					status["background_owner"] = backgroundStarted.Load()
 				}
-				return map[string]any{"mode": "overlap", "overlap_protocol": 1, "coordination_domain": overlapState.member.Domain, "background_owner": backgroundStarted.Load(), "management_commit_uncertain": overlapState.managementUncertain.Load()}
+				return status
 			},
 			ActivateBackground: activateBackground,
 			ActivateManagement: activateManagement,
 		}))
 		if err != nil {
-			log.Fatalf("lifecycle socket: %v", err)
+			return fmt.Errorf("lifecycle socket: %w", err)
 		}
-		defer ctl.Close()
+		controlDone = done
+		cleanup.Add(lifecycle.StopControl, "lifecycle control", func() error {
+			err := ctl.Shutdown(context.Background())
+			return errors.Join(err, <-done)
+		})
 	}
-	shutdownDone := make(chan struct{})
-	go func() {
-		<-ctx.Done()
-		defer close(shutdownDone)
-		serving.Store(false)
-		// Stop admission first; keep every request dependency alive until its final
-		// history/metrics write. No fixed five-second deadline truncates SSE.
-		foreground.Pause()
-		if err := srv.Shutdown(context.Background()); err != nil {
-			log.Printf("HTTP shutdown: %v", err)
-		}
-		lifecycle.Default.Pause()
-		h.StopGrowthRunner()
-		if w := h.UIDWatcher(); w != nil {
-			w.Stop()
-		}
-		if backgroundStarted.Load() {
-			<-schedulerDone
-			<-codeArtsModelsDone
-			<-raccoonDone
-		}
-		<-trafficDone
-		// Already admitted async work is allowed to finish. Complex long-running
-		// tasks may delay shutdown; planned upgrades abort earlier at the gateway.
-		_ = lifecycle.Default.Wait(context.Background())
-		if codeArtsRuntime != nil {
-			_ = codeArtsRuntime.Shutdown(context.Background())
-		}
-		if collectionManager != nil {
-			collectionManager.Close()
-		}
-		if promptManager != nil {
-			promptManager.Close()
-		}
-		if err := p.FlushChecked(); err != nil {
-			log.Printf("final pool flush: %v", err)
-		}
-	}()
 	log.Printf("workbuddy2api listening on %s (api_key=%v)", cfg.Listen, cfg.APIKey != "")
 	// 重启恢复：上次进程死在批跑半路（部署/崩溃）时自动续跑剩余账号。
 	// 动作幂等（已完成的秒级跳过），用户无需手动重新点「一键完成」。
-	listener, err := net.Listen("tcp", cfg.Listen)
-	if err != nil {
-		log.Fatal(err)
-	}
-	serving.Store(true)
-	if err := srv.Serve(listener); err != nil && err != http.ErrServerClosed {
-		log.Fatalf("http: %v", err)
-	}
-	if ctx.Err() != nil {
-		<-shutdownDone
-	}
-	log.Printf("bye")
+	serviceMode = true
+	return serveApplication(ctx, &cleanup, srv, &serving, controlDone, net.Listen, func() int { _, n := foreground.Status(); return n })
 }
 
 // poolAccountSource 账号清单适配器（reqproxy 预热用）。
@@ -1108,8 +1154,8 @@ func (s poolAccountSource) RegionOf(uid string) string {
 
 // newReqProxyManager 组装请求代理模块。
 //
-// 返回 (manager, kernel, err)：kernel 单独返回是因为 Manager.Close 会停后台任务，
-// 但 kernel 实例的 Close 需要在 manager 停止后仍可控（main defer 里按序关）。
+// 返回 (manager, kernel, err) 保留旧调用契约。manager 成功时独占 kernel，
+// 调用方只能关闭 manager；构造失败时由本工厂释放 kernel 并聚合错误。
 // 启动失败不致命——降级直连（零回归），控制台可见错误。
 func newReqProxyManager(cfg *Config) (*reqproxy.Manager, *reqproxy.Kernel, error) {
 	return newReqProxyManagerWithOverlap(cfg, nil, true)
@@ -1153,16 +1199,14 @@ func newReqProxyManagerWithOverlap(cfg *Config, overlap *overlapRuntime, owner b
 	if overlap != nil {
 		shared, ok := overlap.store.(*coordination.Store)
 		if !ok {
-			kernel.Close()
-			return nil, nil, fmt.Errorf("shared proxy requires PostgreSQL coordinator")
+			return nil, nil, errors.Join(fmt.Errorf("shared proxy requires PostgreSQL coordinator"), kernel.Close())
 		}
 		mgr, err = reqproxy.NewSharedManager(rc, kernel, shared, overlap.member.ListenIP, owner)
 	} else {
 		mgr, err = reqproxy.NewManager(rc, kernel)
 	}
 	if err != nil {
-		kernel.Close()
-		return nil, nil, err
+		return nil, nil, errors.Join(err, kernel.Close())
 	}
 	log.Printf("reqproxy: 已启动（端口段 %d-%d，状态文件 %s）", rc.PortMin, rc.PortMax, rc.StateFile)
 	return mgr, kernel, nil
@@ -1173,6 +1217,14 @@ func newReqProxyManagerWithOverlap(cfg *Config, overlap *overlapRuntime, owner b
 // 未配置 sms.two_captcha_key 时不装 solver：遇到 need_captcha 会保持原有行为
 // （提示改用浏览器授权），而不是因为缺密钥就整体不可用。
 func newSMSLoginManager(cfg *Config) *smslogin.Manager {
+	m, err := newSMSLoginManagerChecked(cfg)
+	if err != nil {
+		log.Printf("sms login unavailable: %v", err)
+	}
+	return m
+}
+
+func newSMSLoginManagerChecked(cfg *Config) (*smslogin.Manager, error) {
 	m := smslogin.NewManager(smslogin.DefaultEndpoints(), 10*time.Minute)
 	if solver := smslogin.NewTwoCaptchaSolver(cfg.SMS.TwoCaptchaKey); solver != nil {
 		m.SetSolver(solver)
@@ -1183,7 +1235,7 @@ func newSMSLoginManager(cfg *Config) *smslogin.Manager {
 	if file := strings.TrimSpace(cfg.SMS.Proxy.File); file != "" {
 		pool, err := smslogin.LoadPoolDialer(file, cfg.SMSProxyCooldownDur)
 		if err != nil {
-			log.Fatalf("sms login: 加载代理名单 %s: %v", file, err)
+			return nil, fmt.Errorf("sms login: 加载代理名单 %s: %w", file, err)
 		}
 		m.SetProxyDialer(pool)
 		log.Printf("sms login: proxy pool enabled (%d endpoints, cooldown=%s)", pool.Len(), cfg.SMSProxyCooldownDur)
@@ -1194,7 +1246,7 @@ func newSMSLoginManager(cfg *Config) *smslogin.Manager {
 		log.Printf("sms login: outbound proxy enabled (inject_sid=%v region=%s sticky=%dm)",
 			d.InjectSID, strings.ToUpper(strings.TrimSpace(cfg.SMS.Proxy.Region)), stickyMinutesOrDefault(cfg.SMS.Proxy.StickyMinutes))
 	}
-	return m
+	return m, nil
 }
 
 // autoEnrollLedgerPath 号码账本路径：与 state.json 同目录（部署时已挂载为卷，

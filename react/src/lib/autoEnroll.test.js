@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mergeSavedConfig, createTaskPoller, taskProgress, validTaskPlatform, compatibleGroups } from './autoEnroll.js';
+import { advancedSettingsBaseline, advancedSettingsPatch, advancedSettingsSaveError, advancedSettingsValues } from './autoEnroll.js';
 
 test('status poller continues through idle, start and transient errors', async () => {
   const timers = new Map(); let seq = 0, step = 0; const published = [], errors = [];
@@ -33,4 +34,44 @@ test('saved profile refresh preserves nested schedule values including false', (
   assert.equal(merged.autoenroll_growth_tasks, false);
   assert.deepEqual(merged.checkin_hours, [9]);
   assert.equal(merged.sms.provider, 'ecode');
+});
+
+test('advanced UID edits use the opening baseline even after a poll consumes an entry', () => {
+  const config = { sms: { haozhuma: { sid: '1', uids: ['1-A', '1-B'], token: 'private' } } };
+  const baseline = advancedSettingsBaseline(config), values = advancedSettingsValues(baseline);
+  config.sms.haozhuma.uids.splice(0, 1);
+  values.uids.push('1-C');
+  const body = advancedSettingsPatch(values, baseline);
+  assert.deepEqual(body, { sms: { haozhuma: { uids: ['1-A', '1-B', '1-C'], expected_uids: ['1-A', '1-B'] } } });
+  assert.doesNotMatch(JSON.stringify(baseline), /private/);
+  body.sms.haozhuma.expected_uids.pop(); assert.deepEqual(baseline.haozhuma.uids, ['1-A', '1-B']);
+});
+
+test('an unchanged UID draft never restores consumed entries during unrelated saves', () => {
+  const config = { sms: { haozhuma: { uids: ['1-A', '1-B'] } }, autoenroll: { min_balance: 2.2 } };
+  const baseline = advancedSettingsBaseline(config), values = advancedSettingsValues(baseline);
+  config.sms.haozhuma.uids = ['1-B'];
+  assert.deepEqual(advancedSettingsPatch({ ...values, min_balance: 3 }, baseline), { autoenroll: { min_balance: 3 } });
+  assert.deepEqual(advancedSettingsPatch({ ...values, author: 'new' }, baseline), { sms: { haozhuma: { author: 'new' } } });
+  const { uids, ...unmounted } = values;
+  assert.deepEqual(advancedSettingsPatch({ ...unmounted, min_balance: 3 }, baseline), { autoenroll: { min_balance: 3 } });
+});
+
+test('UID replacements preserve an explicit empty expected list and explicit clearing', () => {
+  const empty = advancedSettingsBaseline({});
+  assert.deepEqual(advancedSettingsPatch({ ...advancedSettingsValues(empty), uids: ['1-A'] }, empty), { sms: { haozhuma: { uids: ['1-A'], expected_uids: [] } } });
+  const existing = advancedSettingsBaseline({ sms: { haozhuma: { uids: ['1-A'] } } });
+  assert.deepEqual(advancedSettingsPatch({ ...advancedSettingsValues(existing), uids: [] }, existing), { sms: { haozhuma: { uids: [], expected_uids: ['1-A'] } } });
+  assert.deepEqual(advancedSettingsPatch({ ...advancedSettingsValues(existing), uids: [] }, existing, 'common'), {});
+});
+
+test('UID ordering alone is not a replacement and conflict feedback keeps the draft for review', () => {
+  const baseline = advancedSettingsBaseline({ sms: { haozhuma: { uids: ['1-A', '1-B'] } } });
+  const values = { ...advancedSettingsValues(baseline), uids: ['1-B', '1-A'] };
+  assert.deepEqual(advancedSettingsPatch(values, baseline), {});
+  const before = structuredClone(values);
+  assert.match(advancedSettingsSaveError({ status: 409 }), /重新打开/);
+  assert.match(advancedSettingsSaveError({ status: 409 }), /不会自动重试/);
+  assert.deepEqual(values, before);
+  assert.equal(advancedSettingsSaveError(new Error('offline')), 'offline');
 });

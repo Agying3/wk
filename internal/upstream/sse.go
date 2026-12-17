@@ -11,7 +11,6 @@ import (
 	"net"
 	"net/http"
 	"strings"
-	"time"
 )
 
 // maxSSELineBytes 单帧上限。真实帧远小于此（通常 < 64 KiB），
@@ -51,15 +50,6 @@ func readBoundedLine(br *bufio.Reader, max int) (string, error) {
 	}
 }
 
-// growBounded 向累加器追加内容，超过 max 返回错误。
-func growBounded(sb *strings.Builder, s string, max int) error {
-	if sb.Len()+len(s) > max {
-		return errAccumulatedTooLarge
-	}
-	sb.WriteString(s)
-	return nil
-}
-
 // Aggregate 读取完整 SSE 流，聚合 delta.content 为单个 OpenAI chat.completion 响应。
 // 分片/半行由 bufio.Reader.ReadString 处理；遇到 "data: [DONE]" 结束。
 // tool_calls 以流式 delta 到达（按 index 合并：首片带 id/type/name，后续只带 arguments 片段）。
@@ -70,281 +60,35 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 // AggregateWithID aggregates an upstream stream and uses fallbackID only when
 // WorkBuddy did not include an identifier in any SSE frame.
 func AggregateWithID(r io.Reader, fallbackID string) (map[string]any, error) {
-	br := bufio.NewReader(r)
-	var (
-		id, model     string
-		created       float64
-		content       strings.Builder
-		reasoning     strings.Builder
-		refusal       strings.Builder
-		role          = "assistant"
-		finishReason  = "stop"
-		finished      bool
-		gotDone       bool
-		usage         map[string]any
-		gotAnyContent bool
-		validEvents   int
-		// accumulated 是所有正文累加器的总字节数。单帧有界并不够：上游可以发
-		// 无数条"各自合法"的小帧，累加起来照样耗尽内存。
-		accumulated      int
-		toolCalls        = map[int]map[string]any{}
-		toolOrder        []int
-		identifierFields = map[string]any{}
-	)
-	// addContent 统一累加并守住总上限。
-	addContent := func(sb *strings.Builder, s string) error {
-		if accumulated+len(s) > maxAccumulatedBytes {
-			return errAccumulatedTooLarge
-		}
-		sb.WriteString(s)
-		accumulated += len(s)
-		return nil
-	}
-	mergeCall := func(merged, delta map[string]any) error {
-		fn, _ := delta["function"].(map[string]any)
-		args, _ := fn["arguments"].(string)
-		if accumulated+len(args) > maxAccumulatedBytes {
-			return errAccumulatedTooLarge
-		}
-		accumulated += len(args)
-		mergeToolCallDelta(merged, delta)
-		return nil
-	}
+	decoder := newChatDecoder(r)
+	state := newChatSemantic()
+	gotDone := false
 	for {
-		line, err := readBoundedLine(br, maxSSELineBytes)
-		if err != nil && err != io.EOF {
-			return nil, err
+		line := decoder.next()
+		if line.err != nil && line.err != io.EOF {
+			return nil, line.err
 		}
-		line = strings.TrimRight(line, "\r\n")
-		if strings.HasPrefix(line, "data:") {
-			payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-			if payload == "[DONE]" {
-				// 上游显式结束：停止读取，DONE 之后的任何数据一律忽略。
+		if line.valid {
+			switch line.event.Kind {
+			case ChatEnd:
 				gotDone = true
-				break
-			} else {
-				var chunk map[string]any
-				if json.Unmarshal([]byte(payload), &chunk) == nil {
-					if rawErr, failed := sseError(chunk, []byte(payload)); failed {
-						return nil, fmt.Errorf("upstream returned an error: %v", rawErr)
-					}
-					// 有效事件计数：仅 JSON 解析成功的数据帧计入（解析失败沿用静默 continue）。
-					validEvents++
-					// Aggregate handles complete message snapshots itself so a
-					// snapshot after deltas is not appended twice.
-					copyResponseIDFields(identifierFields, chunk)
-					if id == "" {
-						id = ResponseID(chunk)
-					}
-					if v, ok := chunk["model"].(string); ok && model == "" {
-						model = v
-					}
-					if v, ok := chunk["created"].(float64); ok && created == 0 {
-						created = v
-					}
-					if u, ok := chunk["usage"].(map[string]any); ok {
-						usage = MergeUsage(usage, u)
-					}
-					if ch, ok := chunk["choices"].([]any); ok {
-						for _, ci := range ch {
-							c, _ := ci.(map[string]any)
-							if c == nil {
-								continue
-							}
-							if fr, ok := c["finish_reason"].(string); ok && fr != "" {
-								finishReason = fr
-								finished = true
-							}
-							if delta, ok := c["delta"].(map[string]any); ok {
-								if r2, ok := delta["role"].(string); ok && r2 != "" {
-									role = r2
-								}
-								if txt := contentText(delta["content"]); txt != "" {
-									if err := addContent(&content, txt); err != nil {
-										return nil, err
-									}
-									gotAnyContent = true
-								}
-								if rc := contentText(delta["reasoning_content"]); rc != "" {
-									if err := addContent(&reasoning, rc); err != nil {
-										return nil, err
-									}
-								}
-								if text := contentText(delta["refusal"]); text != "" {
-									if err := addContent(&refusal, text); err != nil {
-										return nil, err
-									}
-								}
-								if tcs, ok := delta["tool_calls"].([]any); ok {
-									for _, tc := range tcs {
-										call, ok := tc.(map[string]any)
-										if !ok {
-											continue
-										}
-										idx := 0
-										if v, ok := call["index"].(float64); ok {
-											idx = int(v)
-										}
-										merged, seen := toolCalls[idx]
-										if !seen {
-											merged = map[string]any{"index": idx}
-											toolCalls[idx] = merged
-											toolOrder = append(toolOrder, idx)
-										}
-										if err := mergeCall(merged, call); err != nil {
-											return nil, err
-										}
-									}
-								}
-								if _, modern := delta["tool_calls"]; !modern {
-									for _, rawCall := range normalizedToolCalls(delta) {
-										call, ok := rawCall.(map[string]any)
-										if !ok {
-											continue
-										}
-										idx := 0
-										if n, ok := call["index"].(float64); ok {
-											idx = int(n)
-										}
-										merged := toolCalls[idx]
-										if merged == nil {
-											merged = map[string]any{"index": idx}
-											toolCalls[idx] = merged
-											toolOrder = append(toolOrder, idx)
-										}
-										if err := mergeCall(merged, call); err != nil {
-											return nil, err
-										}
-									}
-								}
-							}
-							// 有的上游把完整消息放在 message 里（非 delta）
-							if msg, ok := c["message"].(map[string]any); ok {
-								if txt := contentText(msg["content"]); txt != "" && !gotAnyContent {
-									if err := addContent(&content, txt); err != nil {
-										return nil, err
-									}
-									gotAnyContent = true
-								}
-								if rc := contentText(msg["reasoning_content"]); rc != "" {
-									if err := addContent(&reasoning, rc); err != nil {
-										return nil, err
-									}
-								}
-								if text := contentText(msg["refusal"]); text != "" {
-									if err := addContent(&refusal, text); err != nil {
-										return nil, err
-									}
-								}
-								if calls := normalizedToolCalls(msg); len(calls) > 0 {
-									for _, rawCall := range calls {
-										call, ok := rawCall.(map[string]any)
-										if !ok {
-											continue
-										}
-										idx := 0
-										if n, ok := call["index"].(float64); ok {
-											idx = int(n)
-										}
-										merged := toolCalls[idx]
-										if merged == nil {
-											merged = map[string]any{"index": idx}
-											toolCalls[idx] = merged
-											toolOrder = append(toolOrder, idx)
-										}
-										if err := mergeCall(merged, call); err != nil {
-											return nil, err
-										}
-									}
-								}
-							}
-						}
-					}
+			case ChatFailure:
+				return nil, fmt.Errorf("upstream returned an error: %v", line.event.Frame["error"])
+			case ChatFrame:
+				frame, err := state.normalize(line.event.Frame, fallbackID)
+				if err != nil {
+					return nil, err
+				}
+				if err := state.observe(frame); err != nil {
+					return nil, err
 				}
 			}
 		}
-		if err == io.EOF {
+		if gotDone || line.err == io.EOF {
 			break
 		}
 	}
-	if validEvents == 0 {
-		// 上游返回 200 但没有任何有效数据事件（空流/只有 [DONE]/只有注释行）：
-		// 不再合成空 content 的假成功响应，直接报错，由 handler 映射为 502 upstream_parse。
-		return nil, fmt.Errorf("upstream stream contained no valid data events")
-	}
-	if len(toolOrder) > 0 {
-		if !finished {
-			return nil, fmt.Errorf("upstream stream contained a truncated tool call")
-		}
-		for _, call := range toolCalls {
-			fn, _ := call["function"].(map[string]any)
-			args, _ := fn["arguments"].(string)
-			if !json.Valid([]byte(args)) {
-				return nil, fmt.Errorf("upstream stream contained a truncated tool call")
-			}
-		}
-	}
-	if !finished && !gotDone {
-		return nil, fmt.Errorf("upstream stream ended before completion")
-	}
-	// Some reasoning models occasionally finish without a normal content
-	// delta, while returning useful text only in refusal or reasoning_content.
-	// Surface that text instead of producing a successful empty completion.
-	if content.Len() == 0 && len(toolOrder) == 0 {
-		fallback := strings.TrimSpace(refusal.String())
-		if fallback == "" {
-			fallback = strings.TrimSpace(reasoning.String())
-		}
-		if fallback == "" {
-			return nil, fmt.Errorf("upstream completed response contained no content")
-		}
-		content.WriteString(fallback)
-	}
-	if id == "" {
-		id = fallbackID
-	}
-	if id == "" {
-		id = fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
-	}
-	if created == 0 {
-		created = float64(time.Now().Unix())
-	}
-	message := map[string]any{
-		"role":    role,
-		"content": content.String(),
-	}
-	if reasoning.Len() > 0 {
-		message["reasoning_content"] = reasoning.String()
-	}
-	if len(toolOrder) > 0 {
-		sortInts(toolOrder)
-		calls := make([]map[string]any, 0, len(toolOrder))
-		for _, idx := range toolOrder {
-			calls = append(calls, toolCalls[idx])
-		}
-		message["tool_calls"] = calls
-	}
-	resp := map[string]any{
-		"id":      id,
-		"object":  "chat.completion",
-		"created": int64(created),
-		"model":   model,
-		"choices": []any{
-			map[string]any{
-				"index":         0,
-				"message":       message,
-				"finish_reason": finishReason,
-			},
-		},
-	}
-	copyResponseIDFields(resp, identifierFields)
-	// id is the canonical OpenAI field and always carries the exact upstream
-	// request/record ID when WorkBuddy supplied one under an alternate name.
-	resp["id"] = id
-	if usage != nil {
-		resp["usage"] = usage
-	}
-	return resp, nil
+	return state.aggregate(fallbackID, gotDone)
 }
 
 // contentText accepts both the traditional string content and newer content
@@ -372,7 +116,7 @@ func contentText(value any) string {
 
 // mergeToolCallDelta 把流式 tool_call 片段合并到累计对象：
 // id/type/function.name 直覆盖（后续分片通常缺省），function.arguments 拼接。
-func mergeToolCallDelta(merged, delta map[string]any) {
+func mergeToolCallDelta(merged, delta map[string]any, arguments *strings.Builder) {
 	if v, ok := delta["id"].(string); ok && v != "" {
 		merged["id"] = v
 	}
@@ -392,11 +136,8 @@ func mergeToolCallDelta(merged, delta map[string]any) {
 		mf["name"] = v
 	}
 	if v, ok := df["arguments"].(string); ok && v != "" {
-		if prev, _ := mf["arguments"].(string); prev != "" {
-			mf["arguments"] = prev + v
-		} else {
-			mf["arguments"] = v
-		}
+		arguments.WriteString(v)
+		mf["arguments"] = arguments.String()
 	}
 }
 
@@ -594,289 +335,174 @@ func streamNormalizedWithID(w http.ResponseWriter, r io.Reader, fallbackID strin
 	h.Set("Connection", "keep-alive")
 	h.Set("X-Accel-Buffering", "no")
 	fl, _ := w.(http.Flusher)
-	var streamedContent, reasoning, refusal strings.Builder
-	var streamID, streamModel string
-	toolCallSeen := false
-	fallbackEmitted := false
-	emptyCompletion := false
-	protocolError := ""
-	var readErr error
-	toolArgs := make(map[int]*strings.Builder)
-	toolFinished := false
-	// streamedBytes 是所有流式累加器的总预算。这些累加器只用于收尾判断
-	// （是否已有内容/是否需要 fallback），却会随流长度一起增长，所以必须封顶。
-	streamedBytes := 0
-	// accumulatedOverflow 与 protocolError 分开记：protocolError 走的是
-	// "上游自己发了 error 帧、已经转发给客户端"的路径，而这里是**我们**发现的
-	// 超限，还没有任何 error 帧写出去，必须在收尾时补一帧。
-	accumulatedOverflow := false
-	addStreamed := func(sb *strings.Builder, s string) bool {
-		if streamedBytes+len(s) > maxAccumulatedBytes {
-			return false
+	sink, structured := w.(ChatEventSink)
+	deliver := func(event ChatEvent) error {
+		if structured {
+			return sink.WriteChatEvent(event)
 		}
-		sb.WriteString(s)
-		streamedBytes += len(s)
-		return true
-	}
-
-	writePayload := func(payload string) error {
-		if _, err := io.WriteString(w, "data: "+payload+"\n\n"); err != nil {
+		if event.Kind == ChatEnd {
+			return writeRawPayload(w, "[DONE]", fl)
+		}
+		raw, err := json.Marshal(event.Frame)
+		if err != nil {
 			return err
 		}
-		if fl != nil {
-			fl.Flush()
-		}
-		return nil
+		return writeRawPayload(w, string(raw), fl)
 	}
+	failure := func(code, message string) error {
+		e := map[string]any{"type": "upstream_error", "message": message}
+		if code != "" {
+			e["code"] = code
+		}
+		return deliver(ChatEvent{Kind: ChatFailure, Frame: map[string]any{"error": e}})
+	}
+	state := newChatSemantic()
+	// Successful stream frames carry usage directly to their encoder. Only the
+	// aggregate consumer retains a merged copy in the common semantic state.
+	state.collectUsage = false
+	fallbackEmitted := false
 	emitFallback := func() error {
-		if fallbackEmitted || streamedContent.Len() > 0 || toolCallSeen {
+		text := state.fallbackText()
+		if fallbackEmitted || text == "" {
 			return nil
 		}
-		text := strings.TrimSpace(refusal.String())
-		if text == "" {
-			text = strings.TrimSpace(reasoning.String())
-		}
-		if text == "" {
-			return nil
-		}
-		chunk := map[string]any{
-			"id": streamID, "object": "chat.completion.chunk", "model": streamModel,
+		fallbackEmitted = true
+		frame := map[string]any{
+			"id": state.streamID, "object": "chat.completion.chunk", "model": state.streamModel,
 			"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": text}, "finish_reason": nil}},
 			"usage":   nil,
 		}
-		raw, err := json.Marshal(chunk)
-		if err != nil {
-			return err
-		}
-		fallbackEmitted = true
-		streamedContent.WriteString(text)
-		return writePayload(string(raw))
+		return deliver(ChatEvent{Kind: ChatFrame, Frame: frame})
 	}
-
-	// writeFrame 把 payload 按规范白名单重建后以 data: 帧写出并 flush。
-	// 仅 JSON 解析成功时计数记为一次有效转发（JSON 解析失败照常降级原样写出，但不计数）。
-	writeFrame := func(payload string) (int, error) {
-		var obj map[string]any
-		valid := 0
-		if json.Unmarshal([]byte(payload), &obj) == nil {
-			if rawErr, failed := sseError(obj, []byte(payload)); failed {
-				protocolError = fmt.Sprint(rawErr)
-				if obj["error"] == nil {
-					raw, _ := json.Marshal(map[string]any{"error": rawErr})
-					payload = string(raw)
-				}
-				if err := writeRawPayload(w, payload, fl); err != nil {
-					return 0, err
-				}
-				return 1, nil
-			}
-			frameFallbackID := streamID
-			if frameFallbackID == "" {
-				frameFallbackID = fallbackID
-			}
-			normalized := normalizeFrameWithID(obj, frameFallbackID)
-			if id, _ := normalized["id"].(string); id != "" {
-				streamID = id
-				if h.Get("X-Request-Id") == "" {
-					h.Set("X-Request-Id", id)
-				}
-			}
-			if model, _ := normalized["model"].(string); model != "" {
-				streamModel = model
-			}
-			hasFinish := false
-			if choices, ok := normalized["choices"].([]any); ok {
-				for _, rawChoice := range choices {
-					choice, _ := rawChoice.(map[string]any)
-					if choice == nil {
-						continue
-					}
-					if finish, _ := choice["finish_reason"].(string); finish != "" {
-						hasFinish = true
-						// Some compatible providers use "stop" even when the
-						// final chunk contains tool calls. Any non-empty finish
-						// reason is therefore a terminal marker; the argument
-						// JSON is validated below independently.
-						toolFinished = true
-					}
-					delta, _ := choice["delta"].(map[string]any)
-					if text := contentText(delta["content"]); text != "" {
-						if !addStreamed(&streamedContent, text) {
-							accumulatedOverflow = true
-							break
-						}
-					}
-					if text := contentText(delta["reasoning_content"]); text != "" {
-						if !addStreamed(&reasoning, text) {
-							accumulatedOverflow = true
-							break
-						}
-					}
-					if text := contentText(delta["refusal"]); text != "" {
-						if !addStreamed(&refusal, text) {
-							accumulatedOverflow = true
-							break
-						}
-					}
-					if calls, ok := delta["tool_calls"].([]any); ok && len(calls) > 0 {
-						toolCallSeen = true
-						for _, rawCall := range calls {
-							call, ok := rawCall.(map[string]any)
-							if !ok {
-								continue
-							}
-							idx := 0
-							if n, ok := call["index"].(float64); ok {
-								idx = int(n)
-							}
-							fn, _ := call["function"].(map[string]any)
-							arg, _ := fn["arguments"].(string)
-							if toolArgs[idx] == nil {
-								toolArgs[idx] = &strings.Builder{}
-							}
-							// 工具参数同样计入总预算：它是客户端可控的，
-							// 且会在流结束后被整体解析。
-							if !addStreamed(toolArgs[idx], arg) {
-								accumulatedOverflow = true
-								break
-							}
-						}
-					}
-				}
-			}
-			if hasFinish {
-				if err := emitFallback(); err != nil {
-					return 0, err
-				}
-			}
-			if raw, err := json.Marshal(normalized); err == nil {
-				payload = string(raw)
-			}
-			valid = 1
-		}
-		if err := writePayload(payload); err != nil {
-			return 0, err
-		}
-		return valid, nil
-	}
-
-	// writeRaw 原样写出一帧（绕过 normalizeFrame）并 flush。空流错误帧需保留 error 字段，
-	// 不能被白名单剥掉，故不经 writeFrame 规范化。
-	writeRaw := func(payload string) error {
-		if _, werr := io.WriteString(w, "data: "+payload+"\n\n"); werr != nil {
-			return werr
-		}
-		if fl != nil {
-			fl.Flush()
-		}
-		return nil
-	}
-
-	br := bufio.NewReader(r)
-	validFrames := 0
+	decoder := newChatDecoder(r)
+	var readErr, protocolErr, semanticErr error
+	var overflow, gotDone bool
 readLoop:
 	for {
-		line, err := readBoundedLine(br, maxSSELineBytes)
-		// 只有"超长帧"才立刻返回。其它读取错误（超时/连接重置）必须走完下面的
-		// 分支：ReadString 在出错时会连同已读到的部分一起返回，之前那段数据是
-		// 要照常转发给客户端的，然后由循环末尾记 readErr 并补 error 帧。
-		if errors.Is(err, errSSELineTooLong) {
-			return err
-		}
-		trimmed := strings.TrimRight(line, "\r\n")
-		switch {
-		case strings.HasPrefix(trimmed, "data:") && strings.TrimSpace(strings.TrimPrefix(trimmed, "data:")) == "[DONE]":
-			// 上游显式结束：停止读取，DONE 之后的任何数据（含垃圾帧）一律不再透传。
-			// [DONE] 统一在循环结束后写出，保证恰好一个。
-			break readLoop
-		case strings.HasPrefix(trimmed, "data:"):
-			n, werr := writeFrame(strings.TrimSpace(strings.TrimPrefix(trimmed, "data:")))
-			validFrames += n
-			if werr != nil {
-				return werr
+		line := decoder.next()
+		if errors.Is(line.err, errSSELineTooLong) {
+			// Legacy Chat returned immediately on an overlong line. Structured
+			// consumers still need an explicit failure and transport close.
+			if structured {
+				if err := failure("response_too_large", line.err.Error()); err != nil {
+					return err
+				}
+				if err := deliver(ChatEvent{Kind: ChatEnd, Synthesized: true}); err != nil {
+					return err
+				}
 			}
-			// 超限后必须停止读取：继续读只会继续消耗内存。
-			if protocolError != "" || accumulatedOverflow {
+			return line.err
+		}
+		if line.valid {
+			switch line.event.Kind {
+			case ChatEnd:
+				gotDone = true
 				break readLoop
+			case ChatFailure:
+				protocolErr = fmt.Errorf("upstream returned an error: %v", line.event.Frame["error"])
+				if err := deliver(line.event); err != nil {
+					return err
+				}
+				break readLoop
+			case ChatFrame:
+				frame, err := state.normalize(line.event.Frame, fallbackID)
+				if err != nil {
+					semanticErr = err
+					break readLoop
+				}
+				overflow = state.observe(frame) != nil
+				if h.Get("X-Request-Id") == "" {
+					h.Set("X-Request-Id", state.streamID)
+				}
+				if state.frameFinished {
+					if err := emitFallback(); err != nil {
+						return err
+					}
+				}
+				if err := deliver(ChatEvent{Kind: ChatFrame, Frame: frame}); err != nil {
+					return err
+				}
+				if overflow {
+					break readLoop
+				}
 			}
-		case trimmed != "":
-			// 注释/其他行：原样透传
-			if _, werr := io.WriteString(w, line); werr != nil {
-				return werr
-			}
-			if fl != nil {
-				fl.Flush()
+		} else if !structured {
+			// Legacy Chat retains invalid JSON and non-data lines. Converters
+			// have always ignored these lines.
+			if line.data {
+				if err := writeRawPayload(w, line.payload, fl); err != nil {
+					return err
+				}
+			} else if line.other != "" {
+				if _, err := io.WriteString(w, line.other); err != nil {
+					return err
+				}
+				if fl != nil {
+					fl.Flush()
+				}
 			}
 		}
-		// 空行（帧分隔）吞掉：本函数自产 "\n\n"
-		if err != nil {
-			if err == io.EOF {
-				break
+		if line.err != nil {
+			if line.err != io.EOF {
+				readErr = line.err
 			}
-			readErr = err
 			break
 		}
 	}
-	// 空流（0 有效帧）：先写一帧 error（绕过 normalizeFrame 原样保留 error 字段），
-	// 再补 [DONE] 保证客户端能正常收尾，并返回非 nil error 供调用方记录。
-	if readErr != nil {
+	var result error
+	switch {
+	case readErr != nil:
 		code, message := "upstream_stream_error", "upstream stream interrupted before completion"
 		var timeout net.Error
 		if errors.Is(readErr, context.DeadlineExceeded) || (errors.As(readErr, &timeout) && timeout.Timeout()) {
 			code, message = "upstream_timeout", "upstream stream timed out before completion"
 		}
-		raw, _ := json.Marshal(map[string]any{"error": map[string]any{"type": "upstream_error", "code": code, "message": message}})
-		if err := writeRaw(string(raw)); err != nil {
+		if err := failure(code, message); err != nil {
 			return err
 		}
-	} else if validFrames == 0 {
-		_ = writeRaw(`{"error":{"message":"empty upstream stream","type":"upstream_error"}}`)
-	} else if protocolError != "" {
-		// The original error frame has already been forwarded. Only DONE remains.
-	} else if accumulatedOverflow {
-		// 我们自己发现超限，上游并没有发 error 帧，所以这里必须补一帧，
-		// 否则客户端只会看到内容戛然而止再收到 [DONE]，误以为响应完整。
-		raw, _ := json.Marshal(map[string]any{"error": map[string]any{
-			"type": "upstream_error", "code": "response_too_large", "message": errAccumulatedTooLarge.Error(),
-		}})
-		if err := writeRaw(string(raw)); err != nil {
+		result = fmt.Errorf("upstream stream read failed: %w", readErr)
+	case protocolErr != nil:
+		result = protocolErr
+	case semanticErr != nil:
+		code := "upstream_parse"
+		if errors.Is(semanticErr, errAccumulatedTooLarge) {
+			code = "response_too_large"
+		}
+		if err := failure(code, semanticErr.Error()); err != nil {
 			return err
 		}
-		emptyCompletion = true
-	} else if err := emitFallback(); err != nil {
-		return err
-	} else if toolCallSeen && (!toolFinished || !toolArgumentsValid(toolArgs)) {
-		_ = writeRaw(`{"error":{"message":"truncated tool call","type":"upstream_error"}}`)
-		emptyCompletion = true
-	} else if streamedContent.Len() == 0 && !toolCallSeen {
-		_ = writeRaw(`{"error":{"message":"upstream completed response contained no content","type":"upstream_error"}}`)
-		emptyCompletion = true
-	}
-	// 保证恰好写一个 [DONE]（上游漏发时兜底补上）。
-	if _, err := io.WriteString(w, "data: [DONE]\n\n"); err != nil {
-		return err
-	}
-	if fl != nil {
-		fl.Flush()
-	}
-	if readErr != nil {
-		return fmt.Errorf("upstream stream read failed: %w", readErr)
-	}
-	if validFrames == 0 {
-		return fmt.Errorf("upstream stream contained no valid data events")
-	}
-	if emptyCompletion {
-		if accumulatedOverflow {
-			// 超限时 emptyCompletion 只是为了走到这里；返回真正的原因，
-			// 别让调用方把"响应过大"记成"响应没有内容"。
-			return fmt.Errorf("upstream response exceeded the maximum size")
+		result = semanticErr
+	case state.validEvents == 0:
+		if err := failure("", "empty upstream stream"); err != nil {
+			return err
 		}
-		return fmt.Errorf("upstream completed response contained no content")
+		result = fmt.Errorf("upstream stream contained no valid data events")
+	case overflow:
+		if err := failure("response_too_large", errAccumulatedTooLarge.Error()); err != nil {
+			return err
+		}
+		result = fmt.Errorf("upstream response exceeded the maximum size")
+	default:
+		if err := emitFallback(); err != nil {
+			return err
+		}
+		if len(state.toolCalls) > 0 && (!state.finished || !state.toolsValid()) {
+			if err := failure("", "truncated tool call"); err != nil {
+				return err
+			}
+			result = fmt.Errorf("upstream completed response contained no content")
+		} else if state.content.Len() == 0 && !fallbackEmitted && len(state.toolCalls) == 0 {
+			if err := failure("", "upstream completed response contained no content"); err != nil {
+				return err
+			}
+			result = fmt.Errorf("upstream completed response contained no content")
+		}
 	}
-	if protocolError != "" {
-		return fmt.Errorf("upstream returned an error: %s", protocolError)
+	// End closes transport and cannot override a preceding business failure.
+	if err := deliver(ChatEvent{Kind: ChatEnd, Synthesized: !gotDone}); err != nil {
+		return err
 	}
-	return nil
+	return result
 }
 
 func writeRawPayload(w io.Writer, payload string, fl http.Flusher) error {
@@ -887,18 +513,6 @@ func writeRawPayload(w io.Writer, payload string, fl http.Flusher) error {
 		fl.Flush()
 	}
 	return nil
-}
-
-func toolArgumentsValid(args map[int]*strings.Builder) bool {
-	if len(args) == 0 {
-		return false
-	}
-	for _, value := range args {
-		if !json.Valid([]byte(value.String())) {
-			return false
-		}
-	}
-	return true
 }
 
 // normalizedToolCalls accepts modern calls and the legacy single-function shape.

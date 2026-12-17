@@ -1,9 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import vm from 'node:vm';
 import { buildRequestQuery, createLatestRequestLoader, creditCoverage, hasRequestSummary, requestFilterKey, statisticsFromSummary } from './requestStatistics.js';
-import { loadDashboardData } from './dashboardLoad.js';
+import { createDashboardLoader, dashboardView } from './dashboardState.js';
 
 const summary = (tokens = 100) => ({ requests: 1, successes: 1, failures: 0, input_tokens: tokens,
   output_tokens: 5, total_tokens: tokens + 5, cache_read_tokens: tokens / 2,
@@ -72,6 +70,31 @@ test('cancelled requests cannot publish after unmount', async () => {
   assert.equal(states.length, 1);
 });
 
+test('only the current log query may request authentication', async () => {
+  const old = deferred(), states = [], unauthorized = [];
+  const loader = createLatestRequestLoader(value => states.push(value), () => unauthorized.push(true));
+  const pending = loader.load(() => old.promise, { modelFilter: 'old' });
+  await loader.load(async () => ({ data: [], summary: summary() }), { modelFilter: 'new' });
+  old.reject(Object.assign(new Error('old unauthorized'), { status: 401 }));
+  await pending;
+  assert.deepEqual(unauthorized, []);
+  assert.equal(states.at(-1).filters.modelFilter, 'new');
+  await loader.load(async () => { throw Object.assign(new Error('unauthorized'), { status: 401 }); }, {});
+  assert.deepEqual(unauthorized, [true]);
+  assert.equal(states.at(-1).error, 'unauthorized');
+});
+
+test('cancel on lock or identity change suppresses a late 401 as well as late data', async () => {
+  const old = deferred(), states = [], unauthorized = [];
+  const loader = createLatestRequestLoader(value => states.push(value), () => unauthorized.push(true));
+  const pending = loader.load(() => old.promise, {});
+  loader.cancel();
+  old.reject(Object.assign(new Error('old identity'), { status: 401 }));
+  await pending;
+  assert.deepEqual(unauthorized, []);
+  assert.equal(states.length, 1);
+});
+
 test('query failure clears the previous aggregate instead of retaining unrelated numbers', async () => {
   const states = [];
   const loader = createLatestRequestLoader(value => states.push(value));
@@ -125,45 +148,21 @@ test('all query filters survive a refresh snapshot', () => {
   assert.equal(q.filters.ttfbMax,501);
 });
 
-// Exercise the component's actual refresh and metric selection, not a copy
-// of the algorithm, without a browser or real model endpoints.
+// Exercise the same module used by the React hook and dashboard view.
 async function dashboardScenario(requestList, errors = {}) {
-  const source=fs.readFileSync(new URL('../main.jsx',import.meta.url),'utf8').replace(/\r\n/g,'\n');
-  const start=source.indexOf('  const refresh = async');
-  const end=source.indexOf('\n  useEffect(() => {',start);
-  assert.ok(start>=0 && end>start);
-  const state={data:{accounts:[],metrics:{},total:0,healthy:0},metricSamples:[{cacheScope:'1h',cacheRate:99,avgTTFB:9999}],dashboardWindow:'24h'};
-  const callbacks=Object.fromEntries(['Data','Models','RequestLogs','DashboardSummary','DashboardScope','DashboardError',
-    'DashboardUntil','DashboardLoading','Locked'].map(key=>['set'+key,value=>{state[key[0].toLowerCase()+key.slice(1)]=value;}]));
-  const globals={...callbacks,AbortController,locked:false,dashboardWindow:'24h',
-    refreshSerial:{current:0},refreshController:{current:null},
-    buildRequestQuery,hasRequestSummary,statisticsFromSummary,loadDashboardData,
-    setMetricSamples:fn=>{state.metricSamples=fn(state.metricSamples);},setSelectedModel:()=>{},setConfig:()=>{},
-    api:async url=>{
-      if (url==='/status') {
-        if (errors.status) { await new Promise(resolve=>setImmediate(resolve)); throw errors.status; }
-        return {metrics:{requests:1000,input_tokens:10000,cache_read_tokens:9000,avg_ttfb_ms:9000},accounts:[]};
-      }
-      if (url==='/admin/models') {
-        if (errors.models) throw errors.models;
-        return {data:[]};
-      }
-      if (url==='/admin/config') return {};
-      if (url.startsWith('/requests?')) {
-        if (requestList instanceof Error) throw requestList;
-        return requestList;
-      }
-      throw new Error('unexpected mock endpoint');
-    },
+  const state = { data: { accounts: [], metrics: { requests: 1000, avg_ttfb_ms: 9000 } }, metricSamples: [{ cacheScope: '1h', cacheRate: 99, avgTTFB: 9999 }], dashboardWindow: '24h' };
+  const loader = createDashboardLoader(result => {
+    Object.assign(state, result);
+    if (result.sample) state.metricSamples.push(result.sample);
+  }, () => { state.locked = true; });
+  const api = async url => {
+    if (url === '/status') { if (errors.status) { await new Promise(resolve => setImmediate(resolve)); throw errors.status; } return state.data; }
+    if (url === '/admin/models') { if (errors.models) throw errors.models; return { data: [] }; }
+    if (url.startsWith('/requests?')) { if (requestList instanceof Error) throw requestList; return requestList; }
+    throw new Error('unexpected mock endpoint');
   };
-  const ctx=vm.createContext(globals);
-  new vm.Script(source.slice(start,end)+'\nglobalThis.runRefresh=refresh;').runInContext(ctx);
-  await ctx.runRefresh();
-  const metricsStart=source.indexOf('  const summaryForWindow =');
-  const metricsEnd=source.indexOf('  const activeTab =',metricsStart);
-  const view=vm.createContext({...state,statisticsFromSummary,fmtCredits:value=>Number(value||0).toFixed(4)});
-  new vm.Script(source.slice(metricsStart,metricsEnd)+'\nglobalThis.result={windowStats,windowSamples,statCards};').runInContext(view);
-  return {state,result:view.result};
+  await loader.load(api, '24h');
+  return { state, result: dashboardView(state) };
 }
 
 test('dashboard request failure does not display the valid cumulative metrics', async () => {

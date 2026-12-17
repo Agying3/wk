@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestProbeConfigWritableAtomicReplace(t *testing.T) {
@@ -12,18 +13,27 @@ func TestProbeConfigWritableAtomicReplace(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`{"api_key":"k"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	oldTime := time.Unix(1000000000, 0)
+	if err := os.Chtimes(path, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := probeConfigWritable(path); err != nil {
 		t.Fatalf("regular writable file must pass: %v", err)
+	}
+	after, err := os.Stat(path)
+	if err != nil || !os.SameFile(before, after) || before.ModTime() != after.ModTime() {
+		t.Fatal("startup probe rewrote or replaced the configuration")
 	}
 	// 内容必须原样保留（探测是非破坏性的）。
 	raw, _ := os.ReadFile(path)
 	if string(raw) != `{"api_key":"k"}` {
 		t.Fatalf("probe must not alter content, got %q", raw)
 	}
-	// 探测后目录里不能留下临时文件。mode 保真不做断言：探测刻意复刻
-	// 生产写入路径（writeFileAtomicWith 的 temp+rename），Go 的 Chmod 在
-	// Windows 上对非只读位是 no-op，跨平台断言 mode 会误报；Linux 生产
-	// 环境下行为与控制台保存完全一致。
+	// 探测只允许检查权限，不能替换文件或遗留旁路文件。
 	entries, _ := os.ReadDir(filepath.Dir(path))
 	if len(entries) != 1 {
 		t.Fatalf("probe left %d entries, want 1 (the config itself)", len(entries))
@@ -31,11 +41,7 @@ func TestProbeConfigWritableAtomicReplace(t *testing.T) {
 }
 
 func TestProbeConfigWritableBindMountFallback(t *testing.T) {
-	// 单文件 bind mount 形态：rename 被拒（device or resource busy），
-	// 但 in-place 写可行——控制台回落路径正是为这个形态设计的。
-	// Linux 上真正复现需要 mount --bind，CI 里不可行；该场景由
-	// TestProbeConfigWritableInPlaceOnly 等价模拟（temp 创建失败 + 文件可写）。
-	// 本用例验证正常文件的基础健康 + 探测非破坏性。
+	// 实际的单文件挂载由 scripts/test-overlap-containers.py 覆盖。
 	path := filepath.Join(t.TempDir(), "config.json")
 	if err := os.WriteFile(path, []byte("cfg"), 0o600); err != nil {
 		t.Fatal(err)
@@ -50,8 +56,7 @@ func TestProbeConfigWritableBindMountFallback(t *testing.T) {
 }
 
 func TestProbeConfigWritableInPlaceOnly(t *testing.T) {
-	// 目录不可写（temp 创建失败）但文件本身可写：探测必须回落到 in-place
-	// 并成功——这正是单文件 bind mount 的内核形态在用户态的等价模拟。
+	// 目录不可写时仍可用不带 O_TRUNC 的打开操作检查文件本身。
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")
 	if err := os.WriteFile(path, []byte("cfg"), 0o600); err != nil {

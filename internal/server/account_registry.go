@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -312,17 +311,10 @@ func (h *Handler) accountRegistryDetail(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if ref.Provider == provider.WorkBuddy {
-		request := r.Clone(r.Context())
-		request.SetPathValue("uid", ref.AccountID)
-		recorder := newRegistryRecorder()
-		h.accountDetails(recorder, request)
-		if recorder.status >= 400 {
-			recorder.relay(w)
-			return
-		}
-		var details map[string]any
-		if json.Unmarshal(recorder.body.Bytes(), &details) != nil {
-			codeArtsAdminError(w, codeartsruntime.ErrUnavailable)
+		details, err := h.workBuddyAccountDetails(r.Context(), ref.AccountID)
+		if err != nil {
+			e := registryError(err)
+			writeJSON(w, e.status, map[string]string{"error": e.code})
 			return
 		}
 		if row["groups_error"] == "ambiguous_account_id" {
@@ -394,104 +386,30 @@ func (h *Handler) accountRegistryPatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if ref.Provider == provider.Raccoon {
-		if p.Models != nil || p.Label != nil && len(*p.Label) > 200 || p.Label == nil && p.LabelRevision != "" {
-			raccoonError(w, rc.Fail(400, "invalid_account_patch"))
-			return
-		}
 		h.accountAdminMu.Lock()
 		defer h.accountAdminMu.Unlock()
-		if h.cfg.Raccoon == nil {
-			raccoonError(w, rc.Fail(503, "raccoon_unavailable"))
-			return
-		}
-		a, err := h.cfg.Raccoon.Get(r.Context(), ref.AccountID)
+		var failed string
+		var err error
+		completed, failed, err = h.patchRaccoonAccountLocked(r.Context(), ref.AccountID, p)
 		if err != nil {
-			raccoonError(w, err)
-			return
-		}
-		if a.Deleted {
-			raccoonError(w, rc.Fail(409, "deletion_pending"))
-			return
-		}
-		if p.LabelRevision != "" && p.LabelRevision != a.LabelRevision() {
-			raccoonError(w, rc.Fail(409, "raccoon_label_changed"))
-			return
-		}
-		if p.Groups != nil {
-			if h.cfg.Groups == nil || h.cfg.Groups.CheckShared() != nil {
-				raccoonError(w, rc.Fail(503, "group_store_unavailable"))
-				return
-			}
-			if err := h.raccoonGroups(*p.Groups); err != nil {
+			if failed == "" {
 				raccoonError(w, err)
-				return
+			} else {
+				raccoonPatchError(w, err, completed, failed)
 			}
-		}
-		if p.Enabled != nil && *p.Enabled {
-			if len(a.PendingGroups) > 0 {
-				raccoonError(w, rc.Fail(409, "group_required"))
-				return
-			}
-			if a.Version == 0 {
-				raccoonError(w, rc.Fail(409, "authorization_required"))
-				return
-			}
-			if h.cfg.Groups == nil || h.cfg.Groups.CheckShared() != nil {
-				raccoonError(w, rc.Fail(503, "group_store_unavailable"))
-				return
-			}
-			registered := h.cfg.Groups.RegisteredGroups(provider.GroupKey(provider.Raccoon, ref.AccountID))
-			if len(registered) == 0 {
-				raccoonError(w, rc.Fail(409, "group_required"))
-				return
-			}
-			if err := h.raccoonGroups(registered); err != nil {
-				raccoonError(w, err)
-				return
-			}
-		}
-		if p.Enabled != nil && !*p.Enabled {
-			if err := h.raccoonActionLocked(r, ref.AccountID, "disable", nil, ""); err != nil {
-				raccoonPatchError(w, err, completed, "disable")
-				return
-			}
-			completed = append(completed, "disable")
-		}
-		if p.Groups != nil {
-			if err := h.raccoonActionLocked(r, ref.AccountID, "groups", *p.Groups, "replace"); err != nil {
-				raccoonPatchError(w, err, completed, "groups")
-				return
-			}
-			completed = append(completed, "groups")
-		}
-		if p.Label != nil {
-			if err := h.cfg.Raccoon.SetLabel(r.Context(), ref.AccountID, *p.Label, p.LabelRevision); err != nil {
-				raccoonPatchError(w, err, completed, "label")
-				return
-			}
-			completed = append(completed, "label")
-		}
-		if p.Enabled != nil && *p.Enabled {
-			if err := h.raccoonActionLocked(r, ref.AccountID, "enable", nil, ""); err != nil {
-				raccoonPatchError(w, err, completed, "enable")
-				return
-			}
-			completed = append(completed, "enable")
+			return
 		}
 	} else if ref.Provider == provider.CodeArts {
 		if codeartsruntime.ValidatePatch(codeartsruntime.Patch{Enabled: p.Enabled, Label: p.Label, Models: p.Models}) != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_account_patch"})
 			return
 		}
-		raw, _ := json.Marshal(p)
-		request := r.Clone(r.Context())
-		request.Method = http.MethodPut
-		request.Body = io.NopCloser(bytes.NewReader(raw))
-		request.SetPathValue("id", ref.AccountID)
-		recorder := newRegistryRecorder()
-		h.codeArtsAccount(recorder, request)
-		if recorder.status >= 400 {
-			recorder.relay(w)
+		if !h.validAPIKey(r) && !h.playgroundSameOrigin(r) {
+			writeJSON(w, 403, map[string]string{"error": "origin_rejected"})
+			return
+		}
+		if _, err := h.updateCodeArtsAccount(r.Context(), ref.AccountID, p); err != nil {
+			writeCodeArtsMutationError(w, err)
 			return
 		}
 	} else {
@@ -509,7 +427,7 @@ func (h *Handler) accountRegistryPatch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if p.Groups != nil {
-			if err := h.validateRegistryGroups(ref, *p.Groups); err != nil {
+			if err := h.validateRegistryGroupsContext(r.Context(), ref, *p.Groups); err != nil {
 				writeJSON(w, 400, map[string]string{"error": "invalid_account_groups"})
 				return
 			}
@@ -535,6 +453,10 @@ func (h *Handler) accountRegistryPatch(w http.ResponseWriter, r *http.Request) {
 	}
 	row, err := h.registryAccount(r.Context(), ref)
 	if err != nil {
+		if ref.Provider == provider.Raccoon {
+			raccoonPatchError(w, err, completed, "readback")
+			return
+		}
 		codeArtsAdminError(w, err)
 		return
 	}
@@ -601,33 +523,10 @@ func writeRegistryActionError(w http.ResponseWriter, err error) {
 	writeJSON(w, e.status, map[string]any{"error": e.code, "retryable": e.retryable})
 }
 
-// A tiny response adapter permits the registry to reuse legacy lifecycle and
-// group safety rules, without exposing internal handler error text.
-type registryRecorder struct {
-	header http.Header
-	body   bytes.Buffer
-	status int
-}
-
-func newRegistryRecorder() *registryRecorder {
-	return &registryRecorder{header: make(http.Header), status: 200}
-}
-func (w *registryRecorder) Header() http.Header         { return w.header }
-func (w *registryRecorder) WriteHeader(s int)           { w.status = s }
-func (w *registryRecorder) Write(b []byte) (int, error) { return w.body.Write(b) }
-func (w *registryRecorder) relay(dst http.ResponseWriter) {
-	for k, vs := range w.header {
-		for _, v := range vs {
-			dst.Header().Add(k, v)
-		}
+func (h *Handler) validateRegistryGroupsContext(ctx context.Context, ref accountReference, names []string) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	dst.WriteHeader(w.status)
-	_, _ = dst.Write(w.body.Bytes())
-}
-
-func (h *Handler) validateRegistryGroups(ref accountReference, names []string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
 	if err := h.ensureUnambiguousAccountID(ctx, ref.AccountID); err != nil {
 		return err
 	}
@@ -658,125 +557,27 @@ func (h *Handler) validateRegistryGroups(ref accountReference, names []string) e
 }
 
 func (h *Handler) registryLocalAction(r *http.Request, ref accountReference, action string, names []string, mode string) error {
-	if ref.Provider == provider.Raccoon {
-		if action == "clear-local" {
-			action = "clear-cooldown"
-		}
-		return h.raccoonAction(r, ref.AccountID, action, names, mode)
+	plan, err := planAccountAction(ref, action, names, mode)
+	if err != nil {
+		return err
 	}
-	if action == "groups" || action == "delete" {
-		if err := h.ensureUnambiguousAccountID(r.Context(), ref.AccountID); err != nil {
-			return err
-		}
-	}
-	// Runtime.Delete also retries credential cleanup for an existing tombstone.
-	// A live-account projection deliberately hides tombstones, so it cannot be a
-	// prerequisite for this provider-specific recovery operation.
-	if action != "delete" || ref.Provider != provider.CodeArts {
-		if _, err := h.registryAccount(r.Context(), ref); err != nil {
-			return err
-		}
-	}
-	if action == "groups" {
-		if mode != "replace" && mode != "add" && mode != "remove" {
-			return &registryActionError{400, "invalid_group_mode", false}
-		}
-		return h.registryChangeGroups(r, ref, names, mode)
-	}
-	if ref.Provider == provider.CodeArts {
-		if action == "clear-cooldown" {
-			return h.cfg.CodeArts.ClearCooldown(r.Context(), ref.AccountID)
-		}
-		method := http.MethodPut
-		body := map[string]any{}
-		switch action {
-		case "enable":
-			body["enabled"] = true
-		case "disable":
-			body["enabled"] = false
-		case "delete":
-			method = http.MethodDelete
-		default:
-			return &registryActionError{400, "unsupported_account_action", false}
-		}
-		raw, _ := json.Marshal(body)
-		request := r.Clone(r.Context())
-		request.Method = method
-		request.Body = io.NopCloser(bytes.NewReader(raw))
-		request.SetPathValue("id", ref.AccountID)
-		recorder := newRegistryRecorder()
-		h.codeArtsAccount(recorder, request)
-		if recorder.status >= 400 {
-			if recorder.status == 409 || recorder.status == 429 {
-				return codeartsruntime.ErrBusy
-			}
-			return &registryActionError{recorder.status, "account_action_failed", recorder.status >= 500}
+	return h.executeAccountActionWithAdmission(r.Context(), plan, h.registryRequestAdmission(r))
+}
+
+// Keep provider HTTP policy at the adapter boundary after removing recorder
+// calls. Group and cooldown actions did not enter the legacy account handler.
+func (h *Handler) registryRequestAdmission(r *http.Request) func(accountActionPlan) error {
+	allowed := h.validAPIKey(r) || h.playgroundSameOrigin(r)
+	return func(plan accountActionPlan) error {
+		if plan.reference.Provider == provider.CodeArts && !allowed {
+			return &registryActionError{403, "account_action_failed", false}
 		}
 		return nil
 	}
-	if action == "delete" {
-		request := r.Clone(r.Context())
-		request.SetPathValue("uid", ref.AccountID)
-		recorder := newRegistryRecorder()
-		h.deleteAccount(recorder, request)
-		if recorder.status >= 400 {
-			if recorder.status == 409 {
-				return codeartsruntime.ErrBusy
-			}
-			var result struct {
-				Error string `json:"error"`
-			}
-			_ = json.Unmarshal(recorder.body.Bytes(), &result)
-			switch result.Error {
-			case "proxy_cleanup_pending", "collection_cleanup_pending", "membership_cleanup_pending", "credential_cleanup_pending", "account_delete_pending":
-				return &registryActionError{recorder.status, result.Error, true}
-			}
-			return &registryActionError{recorder.status, "account_delete_failed", recorder.status >= 500}
-		}
-		return nil
-	}
-	h.accountAdminMu.Lock()
-	defer h.accountAdminMu.Unlock()
-	ok := true
-	switch action {
-	case "enable":
-		if err := h.workBuddyEnableIssue(ref.AccountID); err != nil {
-			return err
-		}
-		ok = h.cfg.Pool.Enable(ref.AccountID)
-	case "disable":
-		h.cfg.Pool.Disable(ref.AccountID, "manual disabled")
-	case "clear-cooldown":
-		ok = h.cfg.Pool.ClearCooldown(ref.AccountID)
-	case "clear-local":
-		ok = h.cfg.Pool.ClearLocal(ref.AccountID)
-	default:
-		return &registryActionError{400, "unsupported_account_action", false}
-	}
-	if !ok {
-		return codeartsruntime.ErrNotFound
-	}
-	if h.cfg.Pool.FlushWithError() != nil {
-		return &registryActionError{503, "account_persistence_failed", true}
-	}
-	return nil
 }
 
 func (h *Handler) workBuddyEnableIssue(id string) error {
-	if h.cfg.Pool == nil {
-		return codeartsruntime.ErrNotFound
-	}
-	status, exists := h.cfg.Pool.Status(id)
-	if !exists {
-		return codeartsruntime.ErrNotFound
-	}
-	if status.Deleting {
-		return &registryActionError{409, "deletion_pending", false}
-	}
-	if len(status.PendingGroups) > 0 {
-		return &registryActionError{409, "group_required", false}
-	}
-	return nil
+	return h.workBuddyActionIssue(id, "enable")
 }
 
 func (h *Handler) registrySetGroups(r *http.Request, ref accountReference, targets []string) error {
@@ -784,7 +585,14 @@ func (h *Handler) registrySetGroups(r *http.Request, ref accountReference, targe
 }
 
 func (h *Handler) registryChangeGroups(r *http.Request, ref accountReference, targets []string, mode string) error {
-	if err := h.ensureUnambiguousAccountID(r.Context(), ref.AccountID); err != nil {
+	return h.changeRegistryGroups(r.Context(), ref, targets, mode)
+}
+
+func (h *Handler) changeRegistryGroups(ctx context.Context, ref accountReference, targets []string, mode string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := h.ensureUnambiguousAccountID(ctx, ref.AccountID); err != nil {
 		return err
 	}
 	// Validate new grants before the disable-first transition. Removal itself
@@ -793,7 +601,7 @@ func (h *Handler) registryChangeGroups(r *http.Request, ref accountReference, ta
 	if mode == "remove" {
 		validate = nil
 	}
-	if err := h.validateRegistryGroups(ref, validate); err != nil {
+	if err := h.validateRegistryGroupsContext(ctx, ref, validate); err != nil {
 		return err
 	}
 	region := groups.RegionCN
@@ -805,7 +613,7 @@ func (h *Handler) registryChangeGroups(r *http.Request, ref accountReference, ta
 		// The legacy UID route remains unchanged for compatibility.
 		h.accountAdminMu.Lock()
 		defer h.accountAdminMu.Unlock()
-		if err := h.cfg.CodeArts.SetEnabled(r.Context(), ref.AccountID, false); err != nil {
+		if err := h.cfg.CodeArts.SetEnabled(ctx, ref.AccountID, false); err != nil {
 			return err
 		}
 	} else {
@@ -818,9 +626,12 @@ func (h *Handler) registryChangeGroups(r *http.Request, ref accountReference, ta
 	if ref.Provider == provider.WorkBuddy {
 		h.accountAdminMu.Lock()
 		defer h.accountAdminMu.Unlock()
-		if st, ok := h.cfg.Pool.Status(ref.AccountID); !ok || st.Deleting {
-			return codeartsruntime.ErrNotFound
+		if err := h.workBuddyActionIssue(ref.AccountID, "groups"); err != nil {
+			return err
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if err := h.cfg.Groups.ChangeAccountGroups(ref.AccountID, ref.Provider, region, targets, mode); err != nil {
 		if errors.Is(err, groups.ErrInvalidMembership) {

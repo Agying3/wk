@@ -1,0 +1,3 @@
+# Hashed Vite assets are immutable. A Windows checkout must retain their exact bytes.
+frontend/assets/index-*.js -text
+frontend/assets/index-*.css -text

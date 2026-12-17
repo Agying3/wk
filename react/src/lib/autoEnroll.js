@@ -1,3 +1,5 @@
+import { savedOperatorValues } from './haozhumaFilters.js';
+
 export const platformNames = { haozhuma: '豪猪', ecode: 'E码云', auto: '自动选择', both: '双平台轮换' };
 export function readyPlatforms(hz = {}) {
   if (hz.configured_platforms) return hz.configured_platforms;
@@ -45,4 +47,48 @@ export function createTaskPoller(read, publish, onError, schedule = setTimeout, 
 // 控制台使用扁平 schedule 字段，配置接口返回嵌套对象。保留显式 false。
 export function mergeSavedConfig(current, saved) {
   return { ...current, ...saved, ...(saved.schedule || {}) };
+}
+export const advancedSettingsDefaults = { min_balance: 2.2, consecutive_fails: 15, retry_delay_seconds: 5 };
+
+// The drawer owns an opening snapshot, independent of later config polls or UID
+// consumption. Keep only editable fields; credential values never enter it.
+export function advancedSettingsBaseline(config = {}) {
+  const hz = config.sms?.haozhuma || {}, ae = config.autoenroll || {};
+  return {
+    haozhuma: { sid: hz.sid || '', uid: hz.uid || '', uids: [...(hz.uids || [])], isp: hz.isp || '', author: hz.author || '' },
+    autoenroll: Object.fromEntries(Object.entries(advancedSettingsDefaults).map(([key, fallback]) => [key, Number(ae[key] ?? fallback)])),
+  };
+}
+
+export function advancedSettingsValues(baseline) {
+  return { ...baseline.haozhuma, uids: [...baseline.haozhuma.uids], isp: savedOperatorValues(baseline.haozhuma.isp), ...baseline.autoenroll };
+}
+
+export function advancedSettingsPatch(values, baseline, provider = 'haozhuma') {
+  const hz = baseline.haozhuma, haozhuma = {}, autoenroll = {};
+  if (provider === 'haozhuma') {
+    for (const key of ['sid', 'uid', 'author']) {
+      if (Object.hasOwn(values, key) && (values[key] || '') !== hz[key]) haozhuma[key] = values[key] || '';
+    }
+    // Missing/unmounted controls are not an explicit request to clear the pool.
+    if (Object.hasOwn(values, 'uids')) {
+      const uids = (values.uids || []).map(value => value.trim()).filter(Boolean);
+      const same = uids.length === hz.uids.length && JSON.stringify([...uids].sort()) === JSON.stringify([...hz.uids].sort());
+      if (!same) { haozhuma.uids = uids; haozhuma.expected_uids = [...hz.uids]; }
+    }
+    if (Object.hasOwn(values, 'isp')) {
+      const isp = (values.isp || []).join(',');
+      if (isp !== hz.isp) haozhuma.isp = isp;
+    }
+  }
+  for (const key of Object.keys(advancedSettingsDefaults)) {
+    if (Object.hasOwn(values, key) && Number(values[key]) !== baseline.autoenroll[key]) autoenroll[key] = Number(values[key]);
+  }
+  return { ...(Object.keys(haozhuma).length ? { sms: { haozhuma } } : {}), ...(Object.keys(autoenroll).length ? { autoenroll } : {}) };
+}
+
+export function advancedSettingsSaveError(error) {
+  return error?.status === 409
+    ? '配置已变化，对接码可能已被消耗或修改。当前草稿仍保留，请先核对或复制草稿，再关闭并重新打开以读取最新配置；本次不会自动重试。'
+    : error?.message || '高级设置保存失败，请核对当前配置。';
 }

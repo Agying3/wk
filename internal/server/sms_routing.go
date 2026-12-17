@@ -3,7 +3,6 @@ package server
 import (
 	"encoding/json"
 	"errors"
-	"os"
 	"strings"
 	"workbuddy2api/internal/haozhuma"
 )
@@ -37,9 +36,15 @@ func (a *AutoEnroller) ProviderMode() string {
 
 // ApplySMSUpdate 在同一运行态锁下校验、写盘和发布客户端。
 func (a *AutoEnroller) ApplySMSUpdate(replacement *haozhuma.Client, mode *string, persist func() error) error {
+	return a.applySMSSettings(replacement, mode, nil, persist)
+}
+
+// A combined mode/fetch/client patch validates once, persists once and
+// publishes all supplied settings under one runtime lock.
+func (a *AutoEnroller) applySMSSettings(replacement *haozhuma.Client, mode *string, fetch *haozhuma.Settings, persist func() error) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if replacement != nil || a.clientPreparing {
+	if replacement != nil || fetch != nil || a.clientPreparing {
 		if err := a.smsBusyLocked(); err != nil {
 			return err
 		}
@@ -68,6 +73,16 @@ func (a *AutoEnroller) ApplySMSUpdate(replacement *haozhuma.Client, mode *string
 			a.sid = project
 		}
 	}
+	if fetch != nil {
+		if a.hzm == nil || a.hzm.Provider != "ecode" {
+			a.sid = fetch.Sid
+		}
+		if a.hzm != nil && a.hzm.Provider != "ecode" {
+			a.hzm.Author, a.hzm.ISP = fetch.Author, fetch.ISP
+			a.hzm.SetUID(fetch.UID)
+			a.hzm.SetUIDs(fetch.UIDs)
+		}
+	}
 	return nil
 }
 
@@ -82,12 +97,12 @@ func smsSettingsFromDoc(doc map[string]any) haozhuma.Settings {
 	return c.SMS.Haozhuma
 }
 func (h *Handler) currentSMSSettings() haozhuma.Settings {
-	raw, err := os.ReadFile(h.cfg.ConfigPath)
+	h.configMu.Lock()
+	defer h.configMu.Unlock()
+	_, doc, err := h.readConfigDocumentLocked()
 	if err != nil {
 		return haozhuma.Settings{}
 	}
-	var doc map[string]any
-	_ = json.Unmarshal(raw, &doc)
 	return smsSettingsFromDoc(doc)
 }
 func supplierPatchPresent(p *smsPatch) bool {

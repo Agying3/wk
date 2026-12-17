@@ -11,6 +11,7 @@ import (
 
 	"workbuddy2api/internal/auth"
 	"workbuddy2api/internal/cacheroute"
+	"workbuddy2api/internal/inference"
 	"workbuddy2api/internal/pool"
 	"workbuddy2api/internal/session"
 )
@@ -57,22 +58,23 @@ func (c *chatRoute) pickUID(uid string, related bool, tried, allow map[string]bo
 	}
 	return c.h.cfg.Pool.PickAndAcquireByUIDForModel(uid, c.model)
 }
-func (c *chatRoute) release(uid string) {
+func (c *chatRoute) release(uid string) error {
 	if p := c.h.cfg.Pool; p.SharedEnabled() {
 		if l, ok := c.poolLeases[uid]; ok {
 			delete(c.poolLeases, uid)
 			if err := p.ReleaseLease(l); err != nil {
 				c.authorityErr = err
 				log.Printf("[cache_route] shared lease release failed")
+				return err
 			}
+			return nil
 		}
-		return
+		return errors.New("request has no matching shared lease")
 	}
 	if c.admissionEnabled() {
-		c.h.cfg.Pool.ReleaseRoute(uid, c.request(false))
-	} else {
-		c.h.cfg.Pool.Release(uid)
+		return c.h.cfg.Pool.ReleaseRouteChecked(uid, c.request(false))
 	}
+	return c.h.cfg.Pool.ReleaseChecked(uid)
 }
 
 func routeNamespace(r *http.Request) string {
@@ -146,6 +148,9 @@ func (c *chatRoute) acquire(ctx context.Context, tried, allow map[string]bool) (
 			allow = latest
 		}
 		acct, err := c.acquireOnce(ctx, tried, allow)
+		if err != nil {
+			inference.FromContext(ctx).RecordAdmissionError(err)
+		}
 		if !errors.Is(err, pool.ErrRouteScopeChanged) {
 			return acct, err
 		}
@@ -208,12 +213,18 @@ func (c *chatRoute) acquireOnce(ctx context.Context, tried, allow map[string]boo
 						acct, waitErr = p.WaitAndAcquireByUIDForRoute(waitCtx, plan.UID, c.model, cfg.MaxPending, cfg.MaxPendingTotal, c.request(plan.CacheTokens >= 512), tried, allow, c.recheck)
 					}
 					if waitErr != nil {
+						// A wait timeout may continue with another candidate. Retain the
+						// previous lease's cleanup evidence even if that candidate succeeds.
+						inference.FromContext(ctx).RecordAdmissionError(waitErr)
 						c.queueReason = waitErr.Error()
 					} else {
 						c.queueReason = "slot_released"
 					}
 					cancel()
 					if err := p.SharedError(); err != nil {
+						if acct != nil {
+							c.releaseBeforeDispatch(ctx, acct.UID)
+						}
 						return nil, err
 					}
 					c.wait += time.Since(start)
@@ -222,7 +233,7 @@ func (c *chatRoute) acquireOnce(ctx context.Context, tried, allow map[string]boo
 					}
 					if err := ctx.Err(); err != nil {
 						if acct != nil {
-							c.release(acct.UID)
+							c.releaseBeforeDispatch(ctx, acct.UID)
 						}
 						return nil, err
 					}
@@ -279,19 +290,19 @@ func (c *chatRoute) acquireOnce(ctx context.Context, tried, allow map[string]boo
 		return nil, c.authorityErr
 	}
 	if err := ctx.Err(); err != nil {
-		c.release(acct.UID)
+		c.releaseBeforeDispatch(ctx, acct.UID)
 		return nil, err
 	}
 	if c.key != "" && c.lease.UID != "" && acct.UID != c.lease.UID {
 		healthy := p.HealthyForModel(c.lease.UID, c.model) && (allow == nil || allow[c.lease.UID])
 		if err := p.SharedError(); err != nil {
-			c.release(acct.UID)
+			c.releaseBeforeDispatch(ctx, acct.UID)
 			return nil, err
 		}
 		if !healthy {
 			lease, ok, err := c.h.cfg.Session.ReplaceIfCurrentChecked(c.key, c.lease, acct.UID)
 			if err != nil {
-				c.release(acct.UID)
+				c.releaseBeforeDispatch(ctx, acct.UID)
 				return nil, err
 			}
 			if ok {
@@ -303,10 +314,19 @@ func (c *chatRoute) acquireOnce(ctx context.Context, tried, allow map[string]boo
 		}
 	}
 	if err := p.SharedError(); err != nil {
-		c.release(acct.UID)
+		c.releaseBeforeDispatch(ctx, acct.UID)
 		return nil, err
 	}
 	return acct, nil
+}
+
+// This lease never reached the attempt owner. Report its cleanup here.
+func (c *chatRoute) releaseBeforeDispatch(ctx context.Context, uid string) {
+	result := inference.Confirmed
+	if err := c.release(uid); err != nil {
+		result = inference.Unknown
+	}
+	inference.FromContext(ctx).RecordAccounting(inference.NotApplicable, result)
 }
 
 func (c *chatRoute) success(st *chatStat, sent time.Time, cacheKnown bool) {

@@ -1,4 +1,5 @@
 import { AccountScheduling } from './AccountScheduling';
+import { MANAGEMENT_RECEIPT, requireCompleteBusiness } from '../lib/managementReceipt';
 import React, { useRef, useState } from 'react';
 import { Alert, App, Button, Checkbox, Input, InputNumber, Modal, Progress, Select, Space, Table, Typography } from 'antd';
 import { UploadOutlined } from '@ant-design/icons';
@@ -191,9 +192,29 @@ export default function RaccoonAccounts({ api, account, groups, onComplete, disa
     } finally { pending.current = null; setProgress(null); setBusy(false); }
   };
   const saveLabel = async () => {
+    if (busy || disabled || !labelRevision) return;
     setBusy(true);
-    try { const reply = await api(providerAccountPath(account), request('PATCH', { label: label.trim(), label_revision: labelRevision })); setLabelRevision(reply.account?.label_revision || ''); await onComplete(); message.success('备注已保存'); }
-    catch (e) { message.error(errors[e.message] || '备注保存失败'); if (e.message === 'raccoon_label_changed') { setOpen(false); clearInput(); try { await onComplete(); } catch { message.warning('请手动刷新列表。'); } } } finally { setBusy(false); }
+    try {
+      const reply = requireCompleteBusiness(await api(providerAccountPath(account), request('PATCH', { label: label.trim(), label_revision: labelRevision })));
+      setLabelRevision(reply.account?.label_revision || '');
+      message.success('备注已保存');
+    } catch (e) {
+      const receipt = e[MANAGEMENT_RECEIPT];
+      const conflict = e.code === 'raccoon_label_changed' || e.message === 'raccoon_label_changed';
+      if (conflict) { setOpen(false); clearInput(); }
+      if (receipt?.business.completed.includes('label')) {
+        setLabelRevision('');
+        message.warning('备注已写入，未能核对最新状态。请查看刷新后的账号详情。');
+      } else if (conflict || errors[e.code] || errors[e.message]) {
+        message.error(errors[e.code] || errors[e.message]);
+      } else {
+        setLabelRevision('');
+        message.warning('无法确认备注是否保存，请核对最新状态。');
+      }
+    } finally {
+      try { await onComplete(); } catch { message.warning('请手动刷新列表和详情。'); }
+      setBusy(false);
+    }
   };
   return <Space wrap>
     <Button icon={account ? undefined : <UploadOutlined />} disabled={disabled} onClick={() => { setOpen(true); setLabel(account?.label || ''); setLabelRevision(account?.label_revision || ''); }}>{account ? '更新小浣熊授权 / 备注' : '导入商汤小浣熊'}</Button>

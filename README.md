@@ -595,7 +595,7 @@ TLS 握手样本数据来自 [yreidev/workbuddy2api-panel 39049fc](https://githu
 
 - `upstream.conn_pool_per_credential` 默认 true：按区域、账号及实际代理路由拆分 TCP/TLS 连接池，token 刷新不改变账号池。`conn_pool_max_identities` 默认 512，`conn_pool_idle_seconds` 默认 300；淘汰只回收空闲连接。注入的自定义 RoundTripper 保留其网络实现，无法保证其内部按账号隔离。成长任务沿用已固定的出口，不重新选号或更换设备。
 - `11140` 配合 `request illegal` 或明确的中英文异常活动限制时，禁用当前账号并停止本请求换号；模型供应商限流与 `11128` 请求拒绝不计为账号受限。15 分钟内同一区域多个不同账号被限制时，按 `max(2, healthy/10)` 阈值暂停该区域；首次 30 秒、连续触发翻倍至 10 分钟，且不超过 `upstream.restriction_hold_seconds`（默认 1800，0 关闭区域暂停）。状态仅在当前进程内，重启或 overlap 交接不继承此短期窗口。
-- 无业务 JSON 信封的 WAF 403 单独计数，首次换号前等待 500ms ±25%；60 秒内两个不同账号命中后停止换号，并在接下来 60 秒对新的 WorkBuddy 对话返回 `503 upstream_waf_hold` 与 `Retry-After`，不会因持续请求延长窗口。不以 WAF 页面永久禁用账号；此信号不能证明上游实际按 IP 判定，也不等于精确按代理出口聚合。
+- 无业务 JSON 信封的 WAF 403 单独计数。仅在能识别为明确拦截页、没有费用证据且符合重试条件时才可换号，换号前等待 500ms ±25%。60 秒内两个不同账号命中后停止换号，接下来 60 秒对新的 WorkBuddy 对话返回 `503 upstream_waf_hold` 与 `Retry-After`，不会因持续请求延长窗口。WAF 页面不会触发永久禁用，也不能据此判定上游按 IP 限制。
 - 桌面默认版本为 CN 5.11.3、global 5.11.7、CLI 2.176.0；显式版本配置继续优先。`X-Client-Platform` 跟随已有 Mac/Windows 档案，已有硬件和设备身份不迁移。未核实的新版本 commit/releaseDate 不沿用旧值。请求头拼写按已知桌面样本归一化，不声称复刻标准库实际头部顺序。
 - 可选 `upstream.device_token_directory` / `WB2A_DEVICE_TOKEN_DIRECTORY` 只引用运维提供的绝对目录。每账号文件名为 `sha256(region + "\0" + UID)` 的小写 hex 加 `.token`，内容为该账号现有 SDK token 的一行文本（最多 8192 字节）；不要把实际值写入配置、源码或日志。缺失或非法文件不发送 `X-Device-Token`，不自动生成或跨账号共用设备 token。管理员须在工作区外安全管理该目录，并限制读取权限。
 
@@ -1015,8 +1015,9 @@ ZCode 等使用 OpenAI Compatible 提供商的客户端，Base URL 应填写
 
 ## 稳定性设计
 
-- **防雪崩**：上游 4xx/5xx 轮转重试（不直接返回），404 短冷却 60s 不累计失败
-- **错误分流**：网络层错误不计失败（避免抖动连坐）；HTTP 5xx 喂单一连续失败计数器，达 `breaker_threshold`（默认 3）触发指数退避熔断
+- **推理轮转**  只有确认未发送或明确拒绝、供应商允许、尚未输出、请求仍有效且上一租约已完成清理，才可在原预算内重试。发送后断连、WorkBuddy HTTP 5xx、明确账号限制、确定性输入错误和已有费用证据的失败请求不会换号重发。WorkBuddy 沿用 `MaxRotate`，小浣熊最多三次，CodeArts 由 runtime 统一管理两次尝试。
+- **错误分流**  网络层错误不计入账号熔断。普通 HTTP 5xx 仍累计连续失败，达到 `breaker_threshold`（默认 3）会触发指数退避熔断。带明确模型限制的业务码沿用模型冷却规则。
+- **终结结果**  统计快照的 `inference_process` 仅累计本进程的输出、历史、结算与释放结果。输出确认表示本地协议写入完成，无法证明客户端已接收。结算确认也可以是成功记入了一笔未知费用。存储回执不明时应核账，禁止直接重发或补扣。
 - **请求日志**：SQLite 持久化模型、token、积分、TTFB、总耗时和错误码，stdout 保留精简表格
 - **连接池**：`MaxIdleConnsPerHost=20` 减少 TLS 握手
 - **凭证续期**：token 临近过期自动 refresh，失败禁用账号
@@ -1024,6 +1025,8 @@ ZCode 等使用 OpenAI Compatible 提供商的客户端，Base URL 应填写
 - **防惊群**：100ms 窗口内不重复选中同一账号（高并发时打散热点）
 
 ## 开发
+
+[并行重构路线图](docs/refactoring/README.md) 汇总重构目标、各专题的推荐方案、依赖、验收条件和实施记录。规划中的接口与目录以专题状态为准，当前部署仍按 [DEPLOY.md](DEPLOY.md) 执行。
 
 ### 测试
 

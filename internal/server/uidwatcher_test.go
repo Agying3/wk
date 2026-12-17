@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -141,7 +142,7 @@ func newWatchEnv(t *testing.T, table map[string]string) *watchTestEnv {
 	en.pollCount = 3
 	tmp := t.TempDir()
 	w := NewUIDWatcher(WatchConfig{}, fh.client(), en, filepath.Join(tmp, "watcher-state.json"))
-	t.Cleanup(func() { w.Stop(); en.Stop("测试结束") })
+	t.Cleanup(func() { w.StopAndWait(); en.Stop("测试结束") })
 	return &watchTestEnv{fh: fh, fz: fz, en: en, w: w, tmp: tmp}
 }
 
@@ -149,6 +150,51 @@ func (e *watchTestEnv) proj(maxPrice float64, minStock int) WatchProject {
 	return WatchProject{
 		Sid: "52283", HexSID: "a1b2c3d4e5f60718", Name: "腾讯科技",
 		MaxPrice: maxPrice, MinStock: minStock, Enabled: true,
+	}
+}
+
+func TestWatcherCanceledDuringPersistenceChargesCompletedBatch(t *testing.T) {
+	e := newManualWatchEnv(t, nil)
+	if _, err := e.w.AddBudget(10, nil); err != nil {
+		t.Fatal(err)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	e.en.persist = func(accountCredential, string) (map[string]any, int, error) {
+		close(entered)
+		<-release
+		return nil, 200, nil
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan int, 1)
+	go func() {
+		done <- e.w.executeTrigger(ctx, WatchConfig{WantPerTrigger: 1, Workers: 1}, e.proj(1, 1), "52283-A", 0.88, "shutdown")
+	}()
+	select {
+	case <-entered:
+	case <-time.After(8 * time.Second):
+		t.Fatal("batch did not reach persistence")
+	}
+	cancel()
+	select {
+	case <-done:
+		t.Fatal("accounted before completion")
+	case <-time.After(30 * time.Millisecond):
+	}
+	unblock()
+	select {
+	case ok := <-done:
+		if ok != 1 {
+			t.Fatal("late success lost")
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatal("batch did not finish")
+	}
+	reloaded := NewUIDWatcher(WatchConfig{}, nil, nil, e.w.statePath).stateSnapshot()
+	if reloaded.EnrolledTotal != 1 || reloaded.SpentTotal != 0.88 || reloaded.BudgetRemaining != 9.12 || len(reloaded.Events) != 1 || reloaded.Events[0].OK != 1 || reloaded.Events[0].Cost != 0.88 {
+		t.Fatal("final batch must have exactly one durable charge and event")
 	}
 }
 
@@ -975,4 +1021,28 @@ func newManualWatchEnv(t *testing.T, table map[string]string) *watchTestEnv {
 	e := newWatchEnv(t, table)
 	e.w.reloadCh = make(chan struct{}, 1)
 	return e
+}
+
+func TestWatcherConcurrentBudgetAndChargePersistInOrder(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "watcher-state.json")
+	w := NewUIDWatcher(WatchConfig{}, nil, nil, path)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 12 {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			if _, err := w.AddBudget(2, nil); err != nil {
+				t.Error(err)
+			}
+		}()
+		go func() { defer wg.Done(); <-start; w.charge("synthetic", 0.5, 1, "") }()
+	}
+	close(start)
+	wg.Wait()
+	got := NewUIDWatcher(WatchConfig{}, nil, nil, path).stateSnapshot()
+	if got.BudgetRemaining != 18 || got.EnrolledTotal != 12 || got.SpentTotal != 6 {
+		t.Fatalf("stale persisted totals: remaining=%v enrolled=%v spent=%v", got.BudgetRemaining, got.EnrolledTotal, got.SpentTotal)
+	}
 }

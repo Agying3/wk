@@ -14,6 +14,8 @@ import (
 	"workbuddy2api/internal/growthlimit"
 	"workbuddy2api/internal/haozhuma"
 	"workbuddy2api/internal/responsehistory"
+	"workbuddy2api/internal/settings"
+	"workbuddy2api/internal/settings/bodylimit"
 	"workbuddy2api/internal/upstream"
 )
 
@@ -304,17 +306,12 @@ func Default() *Config {
 		FrontendDir: "frontend",
 	}
 	c.Cooldown.SoftRate = "60s"
-	c.Schedule.CheckinHours = []int{9, 21}
-	c.Schedule.TravelHours = []int{9, 21}
+	schedule := settings.DefaultSchedule()
+	c.Schedule.CheckinHours, c.Schedule.TravelHours = schedule.CheckinHours, schedule.TravelHours
+	c.Schedule.ActivityHours, c.Schedule.KeepaliveHours, c.Schedule.BlackcatHours = schedule.ActivityHours, schedule.KeepaliveHours, schedule.BlackcatHours
+	c.Schedule.CheckinEnabled, c.Schedule.TravelEnabled, c.Schedule.ActivityEnabled = schedule.CheckinEnabled, schedule.TravelEnabled, schedule.ActivityEnabled
+	c.Schedule.KeepaliveEnabled, c.Schedule.BlackcatEnabled = schedule.KeepaliveEnabled, schedule.BlackcatEnabled
 	c.GrowthConcurrency = growthlimit.Default
-	c.Schedule.ActivityHours = []int{10}
-	c.Schedule.KeepaliveHours = []int{22}
-	c.Schedule.BlackcatHours = []int{23}
-	c.Schedule.CheckinEnabled = true
-	c.Schedule.TravelEnabled = true
-	c.Schedule.ActivityEnabled = true
-	c.Schedule.KeepaliveEnabled = true
-	c.Schedule.BlackcatEnabled = true
 	c.Upstream.TimeoutSeconds = 120
 	c.Upstream.TLSFingerprint = true
 	c.Upstream.ClientSettings = upstream.DefaultClientSettings()
@@ -339,7 +336,7 @@ func Default() *Config {
 	c.Features.ResponsesAPI = true
 	c.Features.AnthropicStrictDowngrade = true
 	// 请求体上限默认 8 MB（与历史硬编码一致）。0 = 默认，见 normalize。
-	c.MaxRequestBodyMB = 8
+	c.MaxRequestBodyMB = bodylimit.DefaultMB
 	c.ResponseHistory = responsehistory.Default()
 	c.Pool.MaxInFlight = 3
 	c.Pool.BreakerThreshold = 3
@@ -402,8 +399,8 @@ func Load(path string) (*Config, error) {
 		if err := json.Unmarshal(raw, &bodyLimit); err != nil {
 			return nil, fmt.Errorf("parse body limit: %w", err)
 		}
-		if bodyLimit.MB == nil && bodyLimit.MiB != nil {
-			c.MaxRequestBodyMB = *bodyLimit.MiB
+		if value := bodylimit.Select(bodyLimit.MB, bodyLimit.MiB); value != nil {
+			c.MaxRequestBodyMB = *value
 		}
 		// 二次探测 schedule.*_enabled 是否显式出现：JSON bool 的零值歧义
 		// （false 既可能是"显式关闭"也可能是"没写"），Default 已把没写的
@@ -789,15 +786,12 @@ func (c *Config) normalize() error {
 	c.Billing.InputCreditsPer1KTokens = validCreditRate(c.Billing.InputCreditsPer1KTokens)
 	c.Billing.OutputCreditsPer1KTokens = validCreditRate(c.Billing.OutputCreditsPer1KTokens)
 	c.Billing.CachedInputCreditsPer1KTokens = validCreditRate(c.Billing.CachedInputCreditsPer1KTokens)
-	// 请求体上限：0/负数 = 未配置 → 默认 8 MB；显式配置时必须在 1-128。
-	// 上限不能开放到任意大：请求体会全量读进内存，无界上限等于自拒式
-	// 内存耗尽（32 位平台上 int 溢出也会在这里被范围检查拦下）。
-	if c.MaxRequestBodyMB == 0 {
-		c.MaxRequestBodyMB = 8
+	// 文件与环境中的零值使用默认上限，负数和超范围值必须拒绝。
+	limitMB, err := bodylimit.ConfigMB(c.MaxRequestBodyMB)
+	if err != nil {
+		return err
 	}
-	if c.MaxRequestBodyMB < 1 || c.MaxRequestBodyMB > 128 {
-		return fmt.Errorf("max_request_body_mb must be 1-128, got %d", c.MaxRequestBodyMB)
-	}
+	c.MaxRequestBodyMB = limitMB
 	if err := c.ResponseHistory.Validate(); err != nil {
 		return err
 	}
@@ -812,27 +806,15 @@ func (c *Config) normalize() error {
 	c.ScheduleEnabled.Keepalive = c.Schedule.KeepaliveEnabled
 	c.ScheduleEnabled.Blackcat = c.Schedule.BlackcatEnabled
 	c.ScheduleEnabled.AutoenrollGrowthTasks = c.Schedule.AutoenrollGrowthTasks
-	// 小时范围校验：仅对启用中的排程校验（禁用项允许保留非法占位值不报错，
-	// 改回 enabled 时再被校验拦下）。0-23 整点。
-	for _, pair := range []struct {
-		name    string
-		hours   []int
-		enabled bool
-	}{
-		{"schedule.checkin_hours", c.Schedule.CheckinHours, c.ScheduleEnabled.Checkin},
-		{"schedule.travel_hours", c.Schedule.TravelHours, c.ScheduleEnabled.Travel},
-		{"schedule.activity_hours", c.Schedule.ActivityHours, c.ScheduleEnabled.Activity},
-		{"schedule.keepalive_hours", c.Schedule.KeepaliveHours, c.ScheduleEnabled.Keepalive},
-		{"schedule.blackcat_hours", c.Schedule.BlackcatHours, c.ScheduleEnabled.Blackcat},
-	} {
-		if !pair.enabled {
-			continue
-		}
-		for _, h := range pair.hours {
-			if h < 0 || h > 23 {
-				return fmt.Errorf("%s: 小时必须在 0-23 之间（got %d）", pair.name, h)
-			}
-		}
+	// Shared schedule rules retain disabled-invalid placeholders and exact errors.
+	schedule := settings.Schedule{
+		CheckinHours: c.Schedule.CheckinHours, TravelHours: c.Schedule.TravelHours, ActivityHours: c.Schedule.ActivityHours,
+		KeepaliveHours: c.Schedule.KeepaliveHours, BlackcatHours: c.Schedule.BlackcatHours,
+		CheckinEnabled: c.ScheduleEnabled.Checkin, TravelEnabled: c.ScheduleEnabled.Travel, ActivityEnabled: c.ScheduleEnabled.Activity,
+		KeepaliveEnabled: c.ScheduleEnabled.Keepalive, BlackcatEnabled: c.ScheduleEnabled.Blackcat,
+	}
+	if err := schedule.Validate(); err != nil {
+		return err
 	}
 	if c.Region == "mixed" {
 		c.Region = "all"

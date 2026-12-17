@@ -7,13 +7,13 @@ import (
 	"math"
 	"net/http"
 	"path/filepath"
+	"sync"
 	"time"
 	"workbuddy2api/internal/codeartsruntime"
 	"workbuddy2api/internal/collection"
 	"workbuddy2api/internal/collectionservice"
 	"workbuddy2api/internal/coordination"
 	"workbuddy2api/internal/credentialstore"
-	"workbuddy2api/internal/lifecycle"
 	"workbuddy2api/internal/provider"
 	rr "workbuddy2api/internal/raccoonruntime"
 	"workbuddy2api/internal/reqproxy"
@@ -75,7 +75,12 @@ func (c *RaccoonConfig) validate() error {
 	return nil
 }
 func openRaccoon(cfg *Config, shared *coordination.Store, manager *reqproxy.Manager) (*rr.Runtime, func(), error) {
-	noop := func() {}
+	rt, closeChecked, err := openRaccoonChecked(cfg, shared, manager)
+	return rt, func() { _ = closeChecked() }, err
+}
+
+func openRaccoonChecked(cfg *Config, shared *coordination.Store, manager *reqproxy.Manager) (*rr.Runtime, func() error, error) {
+	noop := func() error { return nil }
 	c := cfg.Raccoon
 	if c == nil || !c.Enabled {
 		return nil, noop, nil
@@ -105,7 +110,7 @@ func openRaccoon(cfg *Config, shared *coordination.Store, manager *reqproxy.Mana
 			return nil, noop, e
 		}
 		store = file
-		closeStore = func() { _ = file.Close() }
+		closeStore = file.Close
 	}
 	network := &standardCodeArtsTransport{manager: manager}
 	interval, _ := time.ParseDuration(c.CollectionInterval)
@@ -125,11 +130,24 @@ func openRaccoon(cfg *Config, shared *coordination.Store, manager *reqproxy.Mana
 		IdlePerHour: cfg.Pool.IdleWeightPerHour, IdleMax: cfg.Pool.IdleWeightMax, Authority: store, Secrets: secrets, AutoInterval: interval, RenewBefore: renewBefore, RecoveryInterval: recovery, MaxInFlight: maxInFlight, Transport: func(ctx context.Context, id, purpose string) (*http.Client, error) {
 			return network.accountClient(ctx, id, purpose, true)
 		}}
-	return rt, func() { network.Close(); closeStore() }, nil
+	var once sync.Once
+	var closeErr error
+	return rt, func() error {
+		once.Do(func() { network.Close(); closeErr = closeStore() })
+		return closeErr
+	}, nil
 }
 func runRaccoonRefresh(ctx context.Context, rt *rr.Runtime, manager *collection.Manager) {
 	if rt == nil {
 		return
+	}
+	if manager == nil {
+		var err error
+		manager, err = collectionservice.NewMaintenanceExecutor(rt, false)
+		if err != nil {
+			return
+		}
+		defer manager.Close()
 	}
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
@@ -137,7 +155,7 @@ func runRaccoonRefresh(ctx context.Context, rt *rr.Runtime, manager *collection.
 		select {
 		case <-ctx.Done():
 			return
-		case now := <-t.C:
+		case <-t.C:
 			all, err := rt.List(ctx)
 			if err != nil {
 				continue
@@ -147,16 +165,13 @@ func runRaccoonRefresh(ctx context.Context, rt *rr.Runtime, manager *collection.
 				// Local credential maintenance is independent of online collection.
 				// Retry even for disabled accounts and interrupted deletions.
 				if len(a.PendingCleanup) != 0 {
-					done, e := lifecycle.Default.EnterContext(ctx)
-					if e != nil {
-						return
+					id := a.ID
+					_, err := manager.EnqueueTask(ctx, collection.TaskRequest{UID: "raccoon/" + id, Kind: "cleanup", Timeout: 10 * time.Second, Run: func(work context.Context) error { return rt.RetryCleanup(work, id) }})
+					if err != nil {
+						deferred++
 					}
-					cleanupCtx, stop := context.WithTimeout(ctx, 10*time.Second)
-					_ = rt.RetryCleanup(cleanupCtx, a.ID)
-					stop()
-					done()
 				}
-				if err := collectionservice.ScheduleRaccoon(ctx, rt, manager, a, now); err != nil {
+				if err := collectionservice.EnqueueRaccoon(ctx, rt, manager, a); err != nil {
 					if ctx.Err() != nil {
 						return
 					}

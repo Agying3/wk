@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"workbuddy2api/internal/accountpolicy"
 	"workbuddy2api/internal/providers/codearts"
 )
 
@@ -134,6 +135,9 @@ func (r *Runtime) pickLease(ctx context.Context, model string, allow map[string]
 		return nil
 	})
 	if e != nil {
+		if selected.ID != "" && e == ErrAuthority {
+			return nil, &accountpolicy.LeaseAdmissionError{Cause: e}
+		}
 		return nil, e
 	}
 	l := &Lease{Account: selected, ID: id, Model: model, ConversationID: affinity, runtime: r, stop: make(chan struct{}), done: make(chan struct{})}

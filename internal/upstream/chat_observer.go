@@ -101,6 +101,14 @@ func (r *observedChatStream) Close() error {
 	return r.ReadCloser.Close()
 }
 
+type chatAdmissionKey struct{}
+
+// WithChatAdmission installs the caller's last check after potentially blocking
+// route selection. It runs synchronously before the single inference POST.
+func WithChatAdmission(ctx context.Context, admit func() error) context.Context {
+	return context.WithValue(ctx, chatAdmissionKey{}, admit)
+}
+
 type chatObserverKey struct{}
 
 func WithChatObserver(ctx context.Context, observe func(ChatObservation)) context.Context {

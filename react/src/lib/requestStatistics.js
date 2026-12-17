@@ -45,7 +45,7 @@ export function hasRequestSummary(summary) {
 
 // An abort is best effort. The serial also rejects servers/mocks that return
 // an old response after cancellation, including late errors and loading flags.
-export function createLatestRequestLoader(onChange) {
+export function createLatestRequestLoader(onChange, onUnauthorized) {
   let serial = 0;
   let controller = null;
   return {
@@ -65,6 +65,8 @@ export function createLatestRequestLoader(onChange) {
       } catch (error) {
         if (current !== serial || active.signal.aborted) return;
         onChange({ ...empty, error: error.message || '请求日志加载失败，请刷新重试。' });
+        // A cancelled or superseded request must not lock a newer session.
+        if (error.status === 401) onUnauthorized?.(error, range);
       }
     },
     cancel() {

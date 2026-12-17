@@ -95,7 +95,11 @@ func (h *Handler) workBuddyHealth() map[string]any {
 	if h.cfg.Pool.SharedError() != nil {
 		return out
 	}
-	out["available"] = true
+	return workBuddyHealthFromCounts(total, healthy, cooling, disabled, busy)
+}
+
+func workBuddyHealthFromCounts(total, healthy, cooling, disabled, busy int) map[string]any {
+	out := map[string]any{"enabled": true, "available": true}
 	out["servable"] = healthy > busy
 	out["accounts"] = map[string]int{"total": total, "ready": healthy - busy, "cooldown": cooling, "disabled": disabled, "busy": busy}
 	return out

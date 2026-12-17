@@ -96,6 +96,11 @@ type Upstash struct {
 	writeMu    sync.Mutex
 	versionMu  sync.Mutex
 	versions   map[string]uint64
+	sequence   uint64
+	closed     bool
+	writes     sync.WaitGroup
+	closeOnce  sync.Once
+	closeErr   error
 	responseMu sync.Mutex
 }
 
@@ -131,13 +136,22 @@ func (u *Upstash) SaveState(data []byte) {
 // call order without adding network latency to request handlers.
 func (u *Upstash) scheduleWrite(key, label string, write func(context.Context) error) {
 	u.versionMu.Lock()
+	if u.closed {
+		u.versionMu.Unlock()
+		return
+	}
 	if u.versions == nil {
 		u.versions = make(map[string]uint64)
 	}
-	u.versions[key]++
-	version := u.versions[key]
+	// A completed key may be deleted while an older goroutine is queued.
+	// Never reuse its generation when the same key is scheduled again.
+	u.sequence++
+	version := u.sequence
+	u.versions[key] = version
+	u.writes.Add(1)
 	u.versionMu.Unlock()
 	go func() {
+		defer u.writes.Done()
 		u.writeMu.Lock()
 		defer u.writeMu.Unlock()
 		u.versionMu.Lock()
@@ -158,6 +172,28 @@ func (u *Upstash) scheduleWrite(key, label string, write func(context.Context) e
 			log.Printf("[redisstore] debug: %s: %v", label, err)
 		}
 	}()
+}
+
+// Close drains owned mirrors. Pure in-memory and external Store adapters
+// without a Close method need no cleanup.
+func Close(store Store) error {
+	if closer, ok := store.(interface{ Close() error }); ok {
+		return closer.Close()
+	}
+	return nil
+}
+
+func (u *Upstash) Close() error {
+	u.closeOnce.Do(func() {
+		u.versionMu.Lock()
+		u.closed = true
+		u.versionMu.Unlock()
+		u.writes.Wait()
+		if u.client != nil {
+			u.closeErr = u.client.Close()
+		}
+	})
+	return u.closeErr
 }
 
 // LoadState 同步读池状态快照。

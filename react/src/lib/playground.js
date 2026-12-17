@@ -44,6 +44,10 @@ export function playgroundAccounts(options, group = '') {
   return (options?.accounts || []).filter(account => !group || account.groups?.includes(group));
 }
 
+export function reconcileAvailableModel(models, selected) {
+  return models.some(model => model?.id === selected) ? selected : '';
+}
+
 export function reconcilePlaygroundSelection(options, selection) {
   const group = !selection.group || options.groups?.some(item => item.name === selection.group) ? selection.group || '' : '';
   if (selection.group && !group) return { group: '', account_uid: '' };

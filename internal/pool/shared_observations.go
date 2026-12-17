@@ -44,14 +44,31 @@ func restoreObservations(tx *coordination.Tx, s *sharedState) (observations, err
 	if err != nil || len(raw) == 0 {
 		return nil, err
 	}
+	return decodeObservations(raw, s)
+}
+
+func decodeObservations(raw []byte, s *sharedState) (observations, error) {
+	if s.Version != 1 || len(raw) == 0 {
+		return nil, nil
+	}
 	var saved observations
-	if err = json.Unmarshal(raw, &saved); err != nil || saved == nil {
+	if err := json.Unmarshal(raw, &saved); err != nil || saved == nil {
 		return nil, errors.New("invalid pool observation state")
 	}
-	for uid, obs := range saved {
+	for _, obs := range saved {
 		if obs.Unknown < 0 {
 			return nil, errors.New("invalid unknown charge count")
 		}
+	}
+	applyObservations(s, saved)
+	return saved, nil
+}
+
+func applyObservations(s *sharedState, saved observations) {
+	if s.Version != 1 {
+		return
+	}
+	for uid, obs := range saved {
 		a, ok := s.Accounts[uid]
 		if !ok || a.CredentialPath != obs.Path {
 			continue
@@ -65,7 +82,6 @@ func restoreObservations(tx *coordination.Tx, s *sharedState) (observations, err
 		}
 		s.Accounts[uid] = a
 	}
-	return saved, nil
 }
 
 func commitRuntime(tx *coordination.Tx, s sharedState, raw []byte, before observations) error {

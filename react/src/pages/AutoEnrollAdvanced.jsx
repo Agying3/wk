@@ -1,5 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { haozhumaOperators, savedOperatorValues } from '../lib/haozhumaFilters.js';
+import { haozhumaOperators } from '../lib/haozhumaFilters.js';
+import { advancedSettingsBaseline, advancedSettingsDefaults, advancedSettingsPatch, advancedSettingsSaveError, advancedSettingsValues } from '../lib/autoEnroll.js';
+import { settingsSaveMessage } from '../lib/settingsState.js';
+import { requireCompleteBusiness } from '../lib/managementReceipt.js';
 import {
   Alert, Button, Divider, Drawer, Form, Input, InputNumber, message, Modal, Popconfirm, Select, Space, Tag, Typography,
 } from 'antd';
@@ -11,7 +14,7 @@ import UIDPickerModal from './UIDPickerModal';
 const { Text, Paragraph } = Typography;
 
 // 高级设置抽屉的默认值（与后端 defaultMinBalance/defaultConsecutiveFails 一致）。
-const DEFAULTS = { min_balance: 2.2, consecutive_fails: 15, retry_delay_seconds: 5 };
+const DEFAULTS = advancedSettingsDefaults;
 
 /**
  * AutoEnrollAdvanced 自动加号「高级设置」抽屉。
@@ -28,15 +31,16 @@ const DEFAULTS = { min_balance: 2.2, consecutive_fails: 15, retry_delay_seconds:
  *
  * 保存时只提交差异字段，项目与任务保护使用同一个配置请求。
  */
-export default function AutoEnrollAdvanced({ open, onClose, api, config, running, onSaveSettings, provider = 'haozhuma', initialPicker = null }) {
+export default function AutoEnrollAdvanced({ open, onClose, api, config, configReady = false, configSaving = false, running, onSaveSettings, provider = 'haozhuma', initialPicker = null }) {
   const [form] = Form.useForm();
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState('');
+  const [needsReopen, setNeedsReopen] = useState(false);
+  const baseline = useRef(null), saveActive = useRef(false);
 
   const hz = config.sms?.haozhuma || {};
   const hao = provider === 'haozhuma';
-  const ae = config.autoenroll || {};
   const h5 = hz.h5 || {};
   const h5Ready = h5.has === true && h5.expired !== true;
 
@@ -85,16 +89,9 @@ export default function AutoEnrollAdvanced({ open, onClose, api, config, running
     setProjectPickerOpen(false);
     setUidPickerOpen(false);
     if (open) {
-      form.setFieldsValue({
-        sid: hz.sid || '',
-        uid: hz.uid || '',
-        uids: hz.uids || [],
-        isp: savedOperatorValues(hz.isp),
-        author: hz.author || '',
-        min_balance: Number(ae.min_balance ?? DEFAULTS.min_balance),
-        consecutive_fails: Number(ae.consecutive_fails ?? DEFAULTS.consecutive_fails),
-        retry_delay_seconds: Number(ae.retry_delay_seconds ?? DEFAULTS.retry_delay_seconds),
-      });
+      baseline.current = advancedSettingsBaseline(config);
+      form.setFieldsValue(advancedSettingsValues(baseline.current));
+      setNeedsReopen(false);
       setDirty(false);
       setSaveError('');
       setHexSidMap({});
@@ -110,7 +107,7 @@ export default function AutoEnrollAdvanced({ open, onClose, api, config, running
       // eslint-disable-next-line react-hooks/exhaustive-deps
     }
     return () => { uidRequest.current++; };
-  }, [open, provider, initialPicker]);
+  }, [open, provider]);
 
   // 浮窗选中项目：写表单（数字 ID）、记映射（hex sid）、拉对接码列表。
   const handlePickProject = (p) => {
@@ -128,6 +125,7 @@ export default function AutoEnrollAdvanced({ open, onClose, api, config, running
   };
 
   const handleClose = () => {
+    if (saveActive.current) return;
     if (dirty) {
       Modal.confirm({
         title: '有未保存的修改',
@@ -143,55 +141,30 @@ export default function AutoEnrollAdvanced({ open, onClose, api, config, running
   };
 
   // 保存：diff 出显式改动的字段分两组提交。未变的字段不发（指针语义，
-  // 后端增量合并）。uids（轮换池）数组 diff：排序后比较。
+  // 后端增量合并）。只对打开时基线做 diff；UID 变更携带同一基线做 CAS。
   const save = async () => {
+    if (saveActive.current || needsReopen || running || !configReady || configSaving) return;
+    saveActive.current = true;
     let values;
-    try { values = await form.validateFields(); } catch { return; }
+    try { values = await form.validateFields(); } catch { saveActive.current = false; return; }
     setSaving(true);
     setSaveError('');
     try {
-      const haozhumaPatch = {};
-      if (hao) {
-      if ((values.sid || '') !== (hz.sid || '')) haozhumaPatch.sid = values.sid || '';
-      if ((values.uid || '') !== (hz.uid || '')) haozhumaPatch.uid = values.uid || '';
-      const uidList = (values.uids || []).map(s => s.trim()).filter(Boolean);
-      const prevList = (hz.uids || []);
-      const sameSet = uidList.length === prevList.length
-        && [...uidList].sort().join('\n') === [...prevList].sort().join('\n');
-      if (!sameSet) haozhumaPatch.uids = uidList;
-      const ispJoined = (values.isp || []).join(',');
-      if (ispJoined !== (hz.isp || '')) haozhumaPatch.isp = ispJoined;
-      if ((values.author || '') !== (hz.author || '')) haozhumaPatch.author = values.author || '';
-
-      }
-      const aePatch = {};
-      const mb = Number(values.min_balance);
-      if (mb !== Number(ae.min_balance ?? DEFAULTS.min_balance)) aePatch.min_balance = mb;
-      const cf = Number(values.consecutive_fails);
-      if (cf !== Number(ae.consecutive_fails ?? DEFAULTS.consecutive_fails)) aePatch.consecutive_fails = cf;
-      const rd = Number(values.retry_delay_seconds);
-      if (rd !== Number(ae.retry_delay_seconds ?? DEFAULTS.retry_delay_seconds)) aePatch.retry_delay_seconds = rd;
-
-      if (!Object.keys(haozhumaPatch).length && !Object.keys(aePatch).length) {
-        setSaveError('没有改动需要保存');
-        setSaving(false);
-        return;
-      }
-      const body = {
-        ...(Object.keys(haozhumaPatch).length ? {sms:{haozhuma:haozhumaPatch}} : {}),
-        ...(Object.keys(aePatch).length ? {autoenroll:aePatch} : {}),
-      };
-      const result = await onSaveSettings(body);
+      const body = advancedSettingsPatch(values, baseline.current, provider);
+      if (!Object.keys(body).length) { setSaveError('没有改动需要保存'); return; }
+      const result = requireCompleteBusiness(await onSaveSettings(body));
       if (result.updated?.uid_sync_errors?.length) {
         setSaveError('配置已保存，但豪猪账户同步未完成：'+result.updated.uid_sync_errors.join('；'));
         return;
       }
-      message.success('高级设置已保存并即时生效');
+      message.success(settingsSaveMessage(result, '高级设置'));
       setDirty(false);
       onClose();
     } catch(e) {
-      setSaveError(e.message);
+      setSaveError(advancedSettingsSaveError(e));
+      if (e.status === 409) setNeedsReopen(true);
     } finally {
+      saveActive.current = false;
       setSaving(false);
     }
   };
@@ -203,6 +176,9 @@ export default function AutoEnrollAdvanced({ open, onClose, api, config, running
       open={open}
       onClose={handleClose}
       destroyOnClose
+      closable={!saving}
+      maskClosable={!saving}
+      keyboard={!saving}
       footer={(
         <div style={{ display: 'flex', justifyContent: 'space-between' }}>
           <Popconfirm
@@ -221,8 +197,8 @@ export default function AutoEnrollAdvanced({ open, onClose, api, config, running
             <Button type="text">恢复默认</Button>
           </Popconfirm>
           <div>
-            <Button onClick={handleClose} style={{ marginRight: 8 }}>取消</Button>
-            <Button type="primary" loading={saving} onClick={save} disabled={!dirty || running || saving}>
+            <Button disabled={saving} onClick={handleClose} style={{ marginRight: 8 }}>取消</Button>
+            <Button type="primary" loading={saving} onClick={save} disabled={!dirty || running || saving || needsReopen || !configReady || configSaving}>
               保存高级设置
             </Button>
           </div>
@@ -233,6 +209,7 @@ export default function AutoEnrollAdvanced({ open, onClose, api, config, running
         保护设置统一保存。豪猪项目和对接码仅在任务空闲时修改，避免影响正在进行的接码。
       </Paragraph>
       {saveError && <Alert type="warning" showIcon style={{ marginBottom: 12 }} message={saveError} />}
+      {!configReady && !saving && <Alert type="warning" showIcon style={{ marginBottom: 12 }} message="配置快照暂不可用，草稿已保留。请重新读取配置后再保存。" />}
       {hao && !h5Ready && (
         <Alert
           type="info"

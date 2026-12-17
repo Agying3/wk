@@ -365,3 +365,123 @@ func TestHealthConfigAbsoluteAndExplicitEmptyPaths(t *testing.T) {
 		t.Fatalf("explicit env-only config=%q %v", got, err)
 	}
 }
+
+func TestHealthInventoryUsesExecutableIdentityInsteadOfProcessName(t *testing.T) {
+	for _, denyExecutable := range []bool{false, true} {
+		t.Run(fmt.Sprint(denyExecutable), func(t *testing.T) {
+			f := newHealthProcFixture(t, nil, "WB2A_LISTEN=127.0.0.1:17863\x00", `{}`)
+			f.listener(t, "127.0.0.1:17863", "42", true)
+			other := filepath.Join(f.root, "333")
+			if err := os.MkdirAll(other, 0700); err != nil {
+				t.Fatal(err)
+			}
+			// A same basename/argv is not proof of being this executable.
+			helperExecutable := filepath.Join(f.cwd, "wb2api")
+			writeHealthFixture(t, helperExecutable, "different inode")
+			if err := os.Symlink(helperExecutable, filepath.Join(other, "exe")); err != nil {
+				t.Fatal(err)
+			}
+			writeHealthFixture(t, filepath.Join(other, "cmdline"), f.exe+"\x00")
+			writeHealthFixture(t, filepath.Join(other, "comm"), "gpg-agent\n")
+			var fs healthProcessFS = deniedHealthFS{path: filepath.Join(other, "environ")}
+			if denyExecutable {
+				fs = deniedHealthFS{path: filepath.Join(other, "exe")}
+			}
+			_, err := discoverHealthProcess(fs, f.root, 999)
+			if (err != nil) != denyExecutable {
+				t.Fatalf("executable denied=%v: %v", denyExecutable, err)
+			}
+		})
+	}
+}
+
+func TestHealthInventoryMissingExecutableWithLiveArgumentsFailsClosed(t *testing.T) {
+	f := newHealthProcFixture(t, nil, "WB2A_LISTEN=127.0.0.1:17863\x00", `{}`)
+	f.listener(t, "127.0.0.1:17863", "42", true)
+	other := filepath.Join(f.root, "333")
+	if err := os.Mkdir(other, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeHealthFixture(t, filepath.Join(other, "cmdline"), "unknown-executable\x00")
+	if _, err := discoverHealthProcess(osHealthProcessFS{}, f.root, 999); err == nil {
+		t.Fatal("live unidentified process omitted from inventory")
+	}
+	writeHealthFixture(t, filepath.Join(other, "cmdline"), "")
+	if _, err := discoverHealthProcess(osHealthProcessFS{}, f.root, 999); err != nil {
+		t.Fatalf("empty kernel/zombie command line rejected: %v", err)
+	}
+}
+
+func TestContainerHealthRechecksInventoryAndArgumentsAfterHTTP(t *testing.T) {
+	for _, mutation := range []string{"duplicate", "arguments", "config"} {
+		t.Run(mutation, func(t *testing.T) {
+			var f healthProcFixture
+			var calls atomic.Int32
+			s := fixtureHealthServer(t, "B", &calls, func(path string) {
+				if path != "/healthz" {
+					return
+				}
+				switch mutation {
+				case "duplicate":
+					other := filepath.Join(f.root, "333")
+					if err := os.Mkdir(other, 0700); err != nil {
+						t.Error(err)
+						return
+					}
+					if err := os.Symlink(f.exe, filepath.Join(other, "exe")); err != nil {
+						t.Error(err)
+						return
+					}
+					writeHealthFixture(t, filepath.Join(other, "cmdline"), f.exe+"\x00-release\x00B\x00")
+				case "arguments":
+					// Same PID, starttime and executable; exec/argument identity changed.
+					writeHealthFixture(t, filepath.Join(f.dir, "cmdline"), f.exe+"\x00-release\x00C\x00")
+				case "config":
+					writeHealthFixture(t, filepath.Join(f.cwd, "config.json"), `{"listen":"127.0.0.1:1"}`)
+				}
+			})
+			defer s.Close()
+			address := strings.TrimPrefix(s.URL, "http://")
+			environment := "WB2A_LISTEN=" + address + "\x00"
+			if mutation == "config" {
+				environment = ""
+			}
+			f = newHealthProcFixture(t, []string{"-release=B"}, environment, fmt.Sprintf(`{"listen":%q}`, address))
+			f.listener(t, address, "42", true)
+			if err := checkContainerProcessHealth(osHealthProcessFS{}, f.root, 999); err == nil {
+				t.Fatal("health accepted identity/inventory change during HTTP")
+			}
+		})
+	}
+}
+
+func TestContainerHealthRejectsCompetingListenerBeforeHTTP(t *testing.T) {
+	var calls atomic.Int32
+	s := fixtureHealthServer(t, "B", &calls, nil)
+	defer s.Close()
+	address := strings.TrimPrefix(s.URL, "http://")
+	_, portText, _ := net.SplitHostPort(address)
+	port, _ := strconv.ParseUint(portText, 10, 16)
+	for _, competingIP := range []string{"127.0.0.1", "0.0.0.0", "::"} {
+		t.Run(competingIP, func(t *testing.T) {
+			f := newHealthProcFixture(t, []string{"-release=B"}, "WB2A_LISTEN="+address+"\x00", `{}`)
+			f.listener(t, address, "42", true)
+			file := "tcp"
+			if net.ParseIP(competingIP).To4() == nil {
+				file = "tcp6"
+			}
+			path := filepath.Join(f.dir, "net", file)
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeHealthFixture(t, path, string(raw)+procTCPRow(competingIP, port, "77"))
+			if err := checkContainerProcessHealth(osHealthProcessFS{}, f.root, 999); err == nil {
+				t.Fatal("competing socket accepted")
+			}
+			if calls.Load() != 0 {
+				t.Fatal("probed an endpoint with uncertain listener ownership")
+			}
+		})
+	}
+}

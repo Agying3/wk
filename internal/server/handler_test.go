@@ -387,8 +387,8 @@ func TestChatClientErrorDoesNotRotate(t *testing.T) {
 	}
 }
 
-// TestChatNonClientErrorStillRotates 对照组：5xx 仍走轮换重试（防雪崩语义不变）。
-func TestChatNonClientErrorStillRotates(t *testing.T) {
+// A server error is not proof of non-delivery, even with spare accounts.
+func TestChatServerErrorDoesNotReplay(t *testing.T) {
 	calls := map[string]int{}
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
 		calls[authz]++
@@ -402,8 +402,8 @@ func TestChatNonClientErrorStillRotates(t *testing.T) {
 	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}]}`))
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if total := calls["Bearer at1"] + calls["Bearer at2"]; total < 2 {
-		t.Errorf("5xx should still rotate across accounts, upstream calls=%v", calls)
+	if total := calls["Bearer at1"] + calls["Bearer at2"]; total != 1 || rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("ambiguous 5xx should stop after one send, calls=%v status=%d", calls, rec.Code)
 	}
 }
 

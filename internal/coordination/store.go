@@ -9,13 +9,18 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
 type Store struct {
-	db     *sql.DB
-	domain string
+	db      *sql.DB
+	domain  string
+	watchMu sync.Mutex
+	watcher *changeListener
+	closed  bool
 }
 
 func OpenPostgres(ctx context.Context, dsn, domain string) (*Store, error) {
@@ -40,15 +45,29 @@ func OpenPostgres(ctx context.Context, dsn, domain string) (*Store, error) {
 }
 
 func (s *Store) Domain() string { return s.domain }
-func (s *Store) Close() error   { return s.db.Close() }
+func (s *Store) Close() error {
+	s.watchMu.Lock()
+	s.closed = true
+	w := s.watcher
+	if w != nil {
+		w.cancel()
+	}
+	s.watchMu.Unlock()
+	if w != nil {
+		<-w.done
+	}
+	return s.db.Close()
+}
 
 // Tx owns a row lock until Commit or Rollback. Never hold it across an upstream
 // generation; credential refresh has its own independent row and deadline.
 type Tx struct {
-	tx          *sql.Tx
-	domain, key string
-	value       json.RawMessage
-	ctx         context.Context
+	tx              *sql.Tx
+	db              *sql.DB
+	written, notify bool
+	domain, key     string
+	value           json.RawMessage
+	ctx             context.Context
 }
 
 func (s *Store) Begin(ctx context.Context, key string) (*Tx, error) {
@@ -73,7 +92,7 @@ func (s *Store) Begin(ctx context.Context, key string) (*Tx, error) {
 		return nil, err
 	}
 	ok = true
-	return &Tx{tx: tx, domain: s.domain, key: key, value: append(json.RawMessage(nil), raw...), ctx: ctx}, nil
+	return &Tx{tx: tx, db: s.db, domain: s.domain, key: key, value: append(json.RawMessage(nil), raw...), ctx: ctx}, nil
 }
 
 func (t *Tx) Value() json.RawMessage { return append(json.RawMessage(nil), t.value...) }
@@ -85,6 +104,7 @@ func (t *Tx) Write(value json.RawMessage) error {
 	if _, err := t.tx.ExecContext(t.ctx, `UPDATE wb2api_coordination_state SET value=$3::jsonb,revision=revision+1 WHERE domain=$1 AND key=$2`, t.domain, t.key, string(value)); err != nil {
 		return err
 	}
+	t.written = true
 	t.value = append(json.RawMessage(nil), value...)
 	return nil
 }
@@ -111,7 +131,25 @@ func (t *Tx) WriteRelated(key string, value json.RawMessage) error {
         ON CONFLICT(domain,key) DO UPDATE SET value=EXCLUDED.value,revision=s.revision+1 WHERE s.value IS DISTINCT FROM EXCLUDED.value`, t.domain, key, string(value))
 	return err
 }
-func (t *Tx) CommitCurrent() error { return t.tx.Commit() }
+
+// NotifyOnCommit requests a best-effort wakeup after a successful write.
+// Ordinary coordination records never need to publish their key or contents.
+func (t *Tx) NotifyOnCommit() { t.notify = true }
+
+func (t *Tx) CommitCurrent() error {
+	if err := t.tx.Commit(); err != nil {
+		return err
+	}
+	if t.written && t.notify {
+		// An unavailable NOTIFY permission or a full notification queue must
+		// never roll back a lease. Send an empty hint only AFTER a known commit.
+		// A missed hint is covered by the authoritative fallback read.
+		ctx, cancel := context.WithTimeout(t.ctx, 100*time.Millisecond)
+		defer cancel()
+		_, _ = t.db.ExecContext(ctx, "SELECT pg_notify($1,'')", changeChannel(t.domain))
+	}
+	return nil
+}
 func (t *Tx) Commit(value json.RawMessage) error {
 	if err := t.Write(value); err != nil {
 		_ = t.tx.Rollback()
@@ -146,4 +184,30 @@ func (s *Store) View(ctx context.Context, key string) (json.RawMessage, error) {
 		return nil, err
 	}
 	return append(json.RawMessage(nil), raw...), nil
+}
+
+// Snapshot is a single PostgreSQL statement snapshot, including a companion
+// written by the primary row's transaction. It never creates a missing row or
+// acquires the writer's row lock. Callers must reject missing/incompatible data.
+type Snapshot struct {
+	Value, Related json.RawMessage
+	Revision       int64
+	SampledAt      time.Time
+}
+
+func (s *Store) ReadSnapshot(ctx context.Context, key, related string) (Snapshot, error) {
+	if strings.TrimSpace(key) == "" || len(key) > 500 || related == "" || related == key || len(related) > 500 {
+		return Snapshot{}, errors.New("invalid coordination snapshot keys")
+	}
+	var result Snapshot
+	var raw, companion []byte
+	err := s.db.QueryRowContext(ctx, `SELECT p.value,p.revision,c.value,statement_timestamp()
+		FROM wb2api_coordination_state p
+		LEFT JOIN wb2api_coordination_state c ON c.domain=p.domain AND c.key=$3
+		WHERE p.domain=$1 AND p.key=$2`, s.domain, key, related).Scan(&raw, &result.Revision, &companion, &result.SampledAt)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	result.Value, result.Related = raw, companion
+	return result, nil
 }

@@ -7,11 +7,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"log"
 	"net/http"
 	"os"
 	"path/filepath"
-	"strconv"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -32,7 +32,12 @@ type overlapRuntime struct {
 	fingerprint           atomic.Value // string, published only after a confirmed commit
 	managementUncertain   atomic.Bool
 	managementMu          sync.Mutex
-	managementSequence    uint64
+	// The write gate is never held across a handler. A handler can hold
+	// configMu while saving, including when invoked by a background callback.
+	fileMu               sync.Mutex
+	managementSequence   uint64
+	activeReservation    string
+	persistenceUncertain atomic.Bool
 }
 
 type deploymentStore interface {
@@ -195,6 +200,11 @@ func (o *overlapRuntime) register(ctx context.Context, cfg *Config) error {
 		if err != nil {
 			return nil, err
 		}
+		// A process crash can leave a readable but incomplete bind-mounted
+		// document. Losing the last membership is not proof of a good write.
+		if strings.HasPrefix(s.Fingerprint, "pending/") {
+			return nil, errors.New("previous management commit requires reconciliation before registration")
+		}
 		if len(s.Members) > 0 && s.Fingerprint != fp {
 			return nil, errors.New("overlap configurations differ; reload the shared configuration before starting the candidate")
 		}
@@ -214,6 +224,9 @@ func (o *overlapRuntime) register(ctx context.Context, cfg *Config) error {
 }
 
 func (o *overlapRuntime) checkConfiguration() error {
+	if o.persistenceUncertain.Load() || o.managementUncertain.Load() {
+		return errConfigurationUnconfirmed
+	}
 	cfg, err := o.loadCurrentConfiguration()
 	if err != nil {
 		return err
@@ -230,7 +243,7 @@ func (o *overlapRuntime) checkConfiguration() error {
 
 func (o *overlapRuntime) loadCurrentConfiguration() (*Config, error) {
 	cfg, err := Load(o.configPath)
-	if o.configFromEnvironment && os.IsNotExist(err) {
+	if o.configFromEnvironment && errors.Is(err, os.ErrNotExist) {
 		return Load("")
 	}
 	return cfg, err
@@ -257,40 +270,17 @@ func (o *overlapRuntime) manage(next http.Handler) http.Handler {
 			http.Error(w, "management request canceled before admission", http.StatusRequestTimeout)
 			return
 		}
-		o.managementSequence++
-		marker := "pending/" + o.member.ID + "/" + strconv.FormatUint(o.managementSequence, 10)
-		// A committed non-fingerprint fences candidate registration, including
-		// older protocol-1 binaries. Unlike a row lock tied to a request context,
-		// this survives cancellation, database timeouts and process failure.
-		err := o.updateMembers(r.Context(), func(raw json.RawMessage) (json.RawMessage, error) {
-			s, err := o.members(raw)
-			if err != nil {
-				return nil, err
-			}
-			if len(s.Members) > 1 {
-				return nil, errors.New("management writes are paused during an overlapping upgrade")
-			}
-			if len(s.Members) != 1 || s.Members[0] != o.member.ID {
-				return nil, errors.New("management membership is not authoritative")
-			}
-			s.Fingerprint = marker
-			return json.Marshal(s)
-		})
+		marker, err := o.beginManagement(r.Context())
 		if err != nil {
-			// No business handler ran. A lost reservation reply can leave a fence;
-			// clear only our marker, never a subsequent owner's state.
-			if o.finishManagement(r.Context(), marker) != nil {
-				o.managementUncertain.Store(true)
-			}
 			w.Header().Set(managementCommitHeader, "not_started")
 			http.Error(w, "management writes unavailable during upgrade", http.StatusServiceUnavailable)
 			return
 		}
 		response := newManagementResponse(w)
-		resolved := false
+		completed := false
 		defer func() {
-			if !resolved {
-				o.managementUncertain.Store(true)
+			if !completed {
+				o.abandonReservation(marker)
 			}
 		}()
 		// The unique management reservation and mutex cover the entire handler.
@@ -299,18 +289,8 @@ func (o *overlapRuntime) manage(next http.Handler) http.Handler {
 		quiescent, releaseQuiescence := codeartsruntime.BeginHandoffQuiescence(r.Context())
 		defer releaseQuiescence()
 		next.ServeHTTP(response, r.WithContext(quiescent))
-		state := "committed"
-		if err = o.finishManagement(r.Context(), marker); err != nil {
-			// Commit errors may be ambiguous. Re-read and reconcile under a fresh,
-			// bounded transaction before reporting success; never replay a handler.
-			state = "reconciled"
-			if err = o.finishManagement(r.Context(), marker); err != nil {
-				state = "unknown"
-				o.managementUncertain.Store(true)
-				log.Print("management configuration commit unresolved; deployment remains fenced")
-			}
-		}
-		resolved = state != "unknown"
+		state := o.endManagement(r.Context(), marker)
+		completed = true
 		response.finish(state)
 	})
 }
@@ -324,6 +304,9 @@ func (o *overlapRuntime) updateMembers(parent context.Context, fn func(json.RawM
 }
 
 func (o *overlapRuntime) finishManagement(parent context.Context, marker string) error {
+	if o.persistenceUncertain.Load() {
+		return errConfigurationUnconfirmed
+	}
 	var fingerprint string
 	err := o.updateMembers(parent, func(raw json.RawMessage) (json.RawMessage, error) {
 		s, err := o.members(raw)
@@ -338,10 +321,14 @@ func (o *overlapRuntime) finishManagement(parent context.Context, marker string)
 		if err != nil {
 			return nil, err
 		}
+		if !o.owner.Load() || !strings.HasPrefix(marker, "pending/"+o.member.ID+"/") || !slices.Contains(s.Members, o.member.ID) {
+			return nil, errors.New("management commit owner no longer registered")
+		}
+		// A standby may join after a successful commit whose reply was lost.
 		if s.Fingerprint == fingerprint {
 			return raw, nil
-		} // prior commit succeeded
-		if s.Fingerprint != marker || len(s.Members) != 1 || s.Members[0] != o.member.ID {
+		}
+		if s.Fingerprint != marker || len(s.Members) != 1 {
 			return nil, errors.New("management commit ownership changed")
 		}
 		s.Fingerprint = fingerprint

@@ -24,7 +24,7 @@ func (l *ownedControlListener) Close() error {
 	l.once.Do(func() {
 		// UnixListener removes its own pathname before the ownership lock goes.
 		l.err = l.Listener.Close()
-		_ = l.guard.Close()
+		l.err = errors.Join(l.err, l.guard.Close())
 	})
 	return l.err
 }

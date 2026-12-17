@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -89,11 +90,10 @@ func (h *Handler) accountBatch(w http.ResponseWriter, r *http.Request) {
 		if account == nil {
 			row.Status, row.Detail = "failed", "账号不存在"
 			row.Code = "account_not_found"
-		} else if st, ok := h.cfg.Pool.Status(uid); !ok {
-			row.Status, row.Detail, row.Code = "failed", "账号不存在", "account_not_found"
-		} else if st.Deleting {
-			row.Status, row.Detail = "failed", "账号状态变化或正在删除"
-			row.Code = "deletion_pending"
+		} else if err := h.workBuddyActionIssue(uid, req.Action); err != nil {
+			e := registryError(err)
+			row.Status, row.Detail, row.Code = "failed", e.code, e.code
+			row.Retryable = e.retryable
 		} else if req.Action == "groups" {
 			if err := h.ensureUnambiguousAccountID(r.Context(), uid); err != nil {
 				row.Status = "failed"
@@ -140,24 +140,11 @@ func (h *Handler) accountBatch(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			uid := rows[i].UID
-			ok := true
-			switch req.Action {
-			case "enable":
-				if err := h.workBuddyEnableIssue(uid); err != nil {
-					e := registryError(err)
-					rows[i].Status, rows[i].Detail, rows[i].Code = "failed", e.code, e.code
-					continue
-				}
-				ok = h.cfg.Pool.Enable(uid)
-			case "disable":
-				h.cfg.Pool.Disable(uid, "manual disabled")
-			case "clear-local":
-				ok = h.cfg.Pool.ClearLocal(uid)
-			case "clear-cooldown":
-				ok = h.cfg.Pool.ClearCooldown(uid)
-			}
-			if !ok {
-				rows[i].Status, rows[i].Detail = "failed", "账号已不存在，请刷新核对"
+			if err := h.applyWorkBuddyActionLocked(r.Context(), uid, req.Action); err != nil {
+				e := registryError(err)
+				rows[i].Status, rows[i].Detail, rows[i].Code = "failed", e.code, e.code
+				rows[i].Retryable = e.retryable
+				stop = stop || e.status >= 500 || r.Context().Err() != nil
 			} else {
 				changed = true
 			}
@@ -179,26 +166,41 @@ func (h *Handler) accountBatch(w http.ResponseWriter, r *http.Request) {
 // Composite references are intentionally separate from the compatibility
 // branch above: a mixed batch has per-provider transactions and receipts.
 func (h *Handler) accountReferenceBatch(w http.ResponseWriter, r *http.Request, req accountBatchRequest) {
-	refs, err := normalizedRegistryRefs(*req.Accounts, maxAccountBatch)
+	rows, stop, err := h.runAccountReferenceBatchWithAdmission(r.Context(), req, h.registryRequestAdmission(r))
 	if err != nil {
 		writeRegistryActionError(w, err)
 		return
 	}
+	writeJSON(w, 200, map[string]any{"results": rows, "stop": stop})
+}
+
+// Independent of the HTTP transport. The response is complete even when a
+// cancelled caller cannot receive it, so no caller may replay the entire batch.
+func (h *Handler) runAccountReferenceBatch(ctx context.Context, req accountBatchRequest) ([]accountBatchRow, bool, error) {
+	return h.runAccountReferenceBatchWithAdmission(ctx, req, nil)
+}
+
+func (h *Handler) runAccountReferenceBatchWithAdmission(ctx context.Context, req accountBatchRequest, admission func(accountActionPlan) error) ([]accountBatchRow, bool, error) {
+	if req.Accounts == nil {
+		return nil, false, &registryActionError{400, "invalid_account_selection", false}
+	}
+	refs, err := normalizedRegistryRefs(*req.Accounts, maxAccountBatch)
+	if err != nil {
+		return nil, false, err
+	}
 	switch req.Action {
 	case "enable", "disable", "clear-cooldown", "clear-local", "groups", "delete":
 	default:
-		writeJSON(w, 400, map[string]string{"error": "unsupported_account_action"})
-		return
+		return nil, false, &registryActionError{400, "unsupported_account_action", false}
 	}
 	mode := registryGroupMode(req.Mode)
 	if req.Action == "groups" && mode != "replace" && mode != "add" && mode != "remove" {
-		writeJSON(w, 400, map[string]string{"error": "invalid_group_mode"})
-		return
+		return nil, false, &registryActionError{400, "invalid_group_mode", false}
 	}
 	rows := make([]accountBatchRow, 0, len(refs))
 	stop := false
 	for _, ref := range refs {
-		if r.Context().Err() != nil {
+		if ctx.Err() != nil {
 			stop = true
 			break
 		}
@@ -218,13 +220,17 @@ func (h *Handler) accountReferenceBatch(w http.ResponseWriter, r *http.Request, 
 		if ref.Provider == "workbuddy" {
 			row.UID = ref.AccountID
 		}
-		if err := h.registryLocalAction(r, ref, req.Action, req.Groups, mode); err != nil {
+		plan, err := planAccountAction(ref, req.Action, req.Groups, mode)
+		if err == nil {
+			err = h.executeAccountActionWithAdmission(ctx, plan, admission)
+		}
+		if err != nil {
 			e := registryError(err)
 			row.Status = "failed"
 			row.Detail = e.code
 			row.Code = e.code
 			row.Retryable = e.retryable
-			if e.status >= 500 {
+			if e.status >= 500 || ctx.Err() != nil {
 				stop = true
 			}
 		}
@@ -242,5 +248,5 @@ func (h *Handler) accountReferenceBatch(w http.ResponseWriter, r *http.Request, 
 		}
 		rows = append(rows, row)
 	}
-	writeJSON(w, 200, map[string]any{"results": rows, "stop": stop})
+	return rows, stop, nil
 }

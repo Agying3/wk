@@ -1,0 +1,75 @@
+# WT-02 · 统一推理执行引擎
+
+[返回总览](README.md) · 阶段 2 · 已验收
+
+## 目标与边界
+
+把推理尝试、取消和结算顺序收敛到执行层，减少三套入口重复编排，同时保留供应商差异。WT-02 不负责选账号算法、供应商签名或输出编码。公共契约与 `handler.go`、`cmd/server/main.go` 接线归 WT-00，能力适配归 WT-03，编码归 WT-04。
+
+## 现状与依据
+
+在基线 `6082c61` 中，[chatCompletions](../../internal/server/handler.go) 编排 WorkBuddy 的授权复查、刷新、轮转、流读取与影子扣费，明确要求结算先于释放占位。[logging.go](../../internal/server/logging.go) 承载统计结算。[raccoonChat](../../internal/server/raccoon_chat.go) 用 `SettleDispatched` 处理已接收的流以及发送时发生的网络错误，并在错误脱敏前观察费用。[codeArtsChat](../../internal/server/codearts_chat.go) 保持费用未知，不套用 WorkBuddy 费率。[CanRotate](../../internal/accountpolicy/policy.go) 只允许未发送或明确拒绝的请求轮转。
+
+## 推荐方案与取舍
+
+执行层跟踪准入、租约、发送、消费和终结。`AttemptResult` 为拟议结果类型，发送状态复用 `Delivery`。允许重试必须同时满足未输出、交付明确为未发送或明确拒绝、供应商允许、预算未耗尽且请求未取消。明确拒绝只说明交付状态，不代表可以换号。WorkBuddy 明确的账号限制和确定性请求错误须停止。刷新凭据、等待租约和实际推理发送分别计数，保留[各家重试预算](03-provider.md#推荐方案与取舍)，内部重试不能在外层再获得一份额度。每次实际发送前重新核对权限。
+
+### 终结责任
+
+公共层负责选定唯一终结路径并观察结果，不能要求所有提供方依次实现独立的扣费和释放操作。迁移期间原实现仍负责实际副作用。新旧逻辑只对合成样例做对照，禁止双发推理或双写账单。
+
+| 供应商 | 当前责任及迁移约束 | 关键验证 |
+|---|---|---|
+| WorkBuddy | [Chat 入口](../../internal/server/workbuddy_chat.go) 在交付不明时可直接记未知费用。对于可能计费的响应，[chatStat.done](../../internal/server/logging.go) 按已取得的证据结算后释放。两个分支不得再叠加引擎扣费 | [失败流结算测试](../../internal/server/account_policy_test.go) 覆盖断流前已收到费用和未收到费用两种情况。前者保留上游实值，后者记未知且不按成功费率估算。只结算一次，释放后再写慢日志 |
+| 小浣熊 | [租约实现](../../internal/raccoonruntime/lease.go) 的 `SettleDispatched` 在同一事务里记账并释放。取得响应流之后或 `client.Chat` 报 `raccoon_network_error` 时走此路径。其他打开流之前的失败按现有分支使用 `Finish` | 是否能轮转另查[错误分类](../../internal/providers/raccoon/client.go)，不能从 `Finish` 反推可重试。保留续租与凭据代际检查。断流核对已知费用，提交不明不再单独释放或盲目补扣 |
+| CodeArts | [流与租约](../../internal/codeartsruntime/lease.go) 可在读完或关闭时触发幂等释放，入口另有兜底。沿用同一个句柄，金额来源为 `unknown`，无本地扣账义务，结算为 `NotApplicable` | 早退、读完再 Close 和重复清理都只有一次有效释放。保留每次发送前的授权复核 |
+
+**结果分别记录。** 协议是否已输出终帧、历史是否保存、结算是否确认、名额是否释放是四个独立结果。沿用旧流式时序，已经发出的成功终帧无法撤回。随后结算异常须留下可核对的失败或未知记录，不能伪造结算成功、追加第二个终帧或重发推理。仅在明确证明前一操作未生效或具备可靠幂等条件时才可执行恢复写入。
+
+## 实施步骤
+
+1. 先用离线假上游固化成功、发送前失败、发送后断连、首帧拒绝、晚到错误、客户端取消及授权撤销的顺序记录。
+2. 与 WT-03 对齐租约和交付状态。WT-00 用现有输出路径提供消费完成、写失败及关闭通知，供阶段 2 使用。WT-04 于下一阶段替换编码器，复用相同的时序样例。
+3. 逐条迁移供应商路径，先通过适配器调用旧实现，再把重复步骤移入执行服务。先从 WorkBuddy 开始，每次只切一个入口。统计、历史落盘与完成标记各保留一个责任点。
+
+## 验收与回退
+
+分别注入发送前失败、明确拒绝、断流、历史保存失败、结算提交回执丢失和客户端取消。对照实际发送次数、费用证据、租约状态与终帧数。结果未知时禁止重放，清理未确认时报告待核对，禁止把未知当作已释放。对比流式空闲超时与非流式总超时。原始透传模式下的普通成功流按[透传边界](04-protocol.md#透传与终止条件)逐字节对照，账号限制仍须拦截。历史和终止行为按 WT-04 的分协议样例验收。按入口回退只影响后续请求，在途请求由原实现收尾，不迁移持久格式。
+
+## 决策与实施记录
+
+阶段 2 的执行层已合流。实际接线、行为变化与验证结果见末尾记录。方案与代码存在不一致时以明确记录的迁移决定为准。
+
+### 2026-12-16 · 方案复核 · 规划中
+
+原先的线性终结步骤可能拆开小浣熊的原子结算，或把协议完成误判为扣费成功。保留各家现有终结责任，分别验证输出、历史、结算和释放。
+
+### 2026-12-16 · 反例复核 · 规划中
+
+修正断流等于费用未知的误读。首帧拒绝、晚到限制、发送不明与已取得费用后的失败分别留样。
+
+### 2026-12-17 · 请求与尝试生命周期迁移 · 待集成验收
+
+- 基线与范围　`6082c61` 加 WT-00 核对分发的 106 项未提交增量，工作树 `C:/Users/10403/.codex/worktrees/wb-rf-inference/WorkBuddy2API`。本轮仅修改三家独立 Chat 文件、`internal/inference/execution*.go`、新建 `internal/server/execution_*.go` 与本专题。冻结的 `contract.go`、`observation.go`、runtime、注册表、`logging.go` 均未改动，不提交、不部署。
+- 决策与依据　采用共享 `Request.Begin`、`Attempt.Dispatch` 和 `Attempt.Finish`，由请求拥有取消和外层预算，尝试持有唯一终结句柄。备选方案为三家各保留旧轮转条件、只加结果观察。该做法不能消除 5xx 重放和终结回执丢失后的再次发送，故不采用。权限和取消在发送前再次检查，授权读取期间出现取消或开始输出时不再调用网络客户端。
+- 实际接线　每家 `chatStat` 调用 `bindExecution(r)`。WorkBuddy 的外层选号预算保留 `MaxRotate` 和 tried 集合。刷新失败记为本地未发送，不混入实际推理发送数。Raccoon 的预算为含首次的三次，复用同一租约的原子 `Finish` / `SettleDispatched`，未知终结回执阻断下一次尝试。CodeArts 外层只有一次，不叠加 runtime 内共两次的认证/准入重试，发送前回调仍每次复核权限，实际发送数取 `Lease.AttemptCount()`。
+- 终结责任　WorkBuddy 直接失败由尝试唯一 `Finalizer` 调 `RecordChargeChecked` 后再 `route.release`，无有效记账回执或释放回执即报 Unknown。正常读流仍由 WT-00 的 `st.done()` 唯一记账，`releaseChecked` 通过原尝试句柄释放。Raccoon 不拆开原子操作。`ErrSettlementSkipped` 表示释放已确认、结算未确认，不能补扣或重放。CodeArts 的原 `Release` 已返回持久释放回执，EOF、Close 与兜底复用同一句柄。本地结算为 `NotApplicable`，`creditSource=unknown` 表示金额未知，释放单独记录。
+- 有意修正的行为　旧 WorkBuddy 部分 HTTP 5xx、404 或泛 4xx 会继续换号，本轮不将错误分类当作交付证据。所有 5xx（包括正文转述 6004/14018）及无明确拒绝证据的 404/泛 403/429 均停止重放，可能计费的失败记未知费用。普通 5xx 对下游仍为 503，保留已有健康/breaker 策略。401/402 和 4xx 的明确业务拒绝才有重试资格。11128/11101/11148 和 structured invalid_request 为已拒绝但不可重试，不新增未知费用。明确账号限制仍停止，未说明原因的 11140 保留原策略。
+- WAF 与费用证据　识别为 HTML Forbidden / Access Denied 代拒绝页时保留已有等待及两 UID 节流。普通“看不懂”的 403 不据此重放。HTTP 拒绝或首帧限制携带有效 `usage.credit`（含 0）时保留实值、只结算一次并停止轮转。首帧拒绝缺少费用时保持旧语义。后续流费用仍由原统计/观察路径获取，晚到限制不重放。
+- 合成回归　新增执行层用例覆盖未知交付、输出期间撤权/取消、预算、授权复核、终结回执丢失、并发重复终结、四项结果互不覆盖及已接收流不可降级。服务器用例覆盖 500/502/503、包裹业务码的 503、泛 403/404 禁止重放、首帧与 HTTP 拒绝费用实值/0、Raccoon 原子回执分类。沿用已有三家晚到限制、授权及失败流费用样例。
+- 验证证据与限制　本子任务按移交禁止在本机测试、gofmt 或编译，仅完成源码核对。新增用例尚未运行，不能视为通过。跨线依赖由 WT-00 在合流提供 `RecordChargeChecked`、`route.release` 返回 error、`chargeChecked/releaseChecked`、raw terminal 观察与 `ErrSettlementSkipped`。主代理在 `tyy2` 运行格式化、定向回归、全量及竞态验收后更新本节。没有真实上游、真实账号数据或联网操作。
+- 风险与回退　保守交付分类会减少错误后的自动成功机会，避免重复计费/执行。未知回执保持未知，禁止重复释放、补扣或伪造成功。按入口回退只影响新请求，在途句柄继续原路终结，不覆盖持久业务状态。静态准备片段保留，供 WT-03 合流时迁移，不改协议编码和模型计价规则。
+
+### 2026-12-17 · 阶段 2 集成与独立复审
+
+采用 [Request 与 Attempt](../../internal/inference/execution.go) 和 [Observation](../../internal/inference/observation.go) 取代拟议的统一返回对象。发送次数以各原生客户端真正准入的次数为准。WorkBuddy 在代理选择后用 [WithChatAdmission](../../internal/upstream/chat_observer.go) 再查权限与取消。仅 Chat 禁止自动跟随重定向，避免 307/308 在客户端内部重发。小浣熊的原子操作在租约消失或凭据换代时报告结算未证实，CodeArts 沿用自己的释放回执。进程内的 `inference_process` 按输出、历史、结算和释放分别汇总。未改变混合版本数据库。
+
+独立审查首轮发现 5xx 重放、首帧费用丢失、租期届满后误报已记账、Anthropic 终帧写入失败仍报成功。四项已整改并复审。旧测试一项改为明确要求 5xx 不重放，另一项依旧验证两次发送、计量一次，改用允许轮转的 401 明确拒绝。确认 WAF 拒绝页才允许沿用等待后换号，其他 403 不由状态码推断拒绝。代理选择时撤权、无节点、成功、307 和 308 已增补回归。增量独立复审未发现新的必改项。
+
+阶段 2 第一次全量暴露普通 429 下游状态变成 429。仅将交付不明的该分支恢复为 503，保留模型级冷却、一次实际发送和一次未知费用。未调整原有限流断言。两种输出模式增加多账号回归。定向、全量及竞态结果见 [集成记录](00-integration.md#决策与实施记录)。
+
+### 2026-12-17 · 终审整改与释放证据
+
+独立审查发现，准入已预留容量但没有得到可用句柄时，终结器无法观测该租约。现在通过 [LeaseAdmissionError](../../internal/accountpolicy/lease_receipt.go) 保留原始错误链，在供应商入口交给 [RecordAdmissionError](../../internal/inference/observation.go)。提交结果不明时释放记为 `Unknown`。WorkBuddy 等候期间若在提交后取消，只尝试释放一次，取得成功回执才记 `Confirmed`。后续选到别的账号也不会覆盖此前的未知结果。普通拒绝无释放义务，未派发的请求不产生账单。
+
+反例覆盖 [WorkBuddy 取消及提交错误](../../internal/pool/lease_receipt_test.go)、[CodeArts 模型准入](../../internal/codeartsruntime/lease_receipt_test.go)、[小浣熊写成功后丢回执](../../internal/raccoonruntime/lease_receipt_test.go) 和 [跨候选汇总](../../internal/inference/admission_receipt_test.go)。回退时同步撤回错误封装和三家入口采集，不能对已有未知记录补扣、再发或推定已释放。

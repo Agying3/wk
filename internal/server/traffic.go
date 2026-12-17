@@ -3,7 +3,9 @@ package server
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"sort"
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"workbuddy2api/internal/codeartsruntime"
+	"workbuddy2api/internal/inference"
 	"workbuddy2api/internal/reqproxy"
 	"workbuddy2api/internal/traffic"
 	"workbuddy2api/internal/upstream"
@@ -22,7 +25,10 @@ type trafficResult struct{ counters *traffic.Counters }
 
 type trafficWriter struct {
 	http.ResponseWriter
-	status int
+	status      int
+	observation *inference.Observation
+	wroteBody   bool
+	writeErr    error
 }
 
 func (w *trafficWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
@@ -30,6 +36,7 @@ func (w *trafficWriter) WriteHeader(code int) {
 	if w.status != 0 {
 		return
 	}
+	w.observation.StartOutput()
 	w.status = code
 	w.ResponseWriter.WriteHeader(code)
 }
@@ -37,14 +44,32 @@ func (w *trafficWriter) Write(p []byte) (int, error) {
 	if w.status == 0 {
 		w.WriteHeader(http.StatusOK)
 	}
-	return w.ResponseWriter.Write(p)
+	if w.writeErr != nil {
+		return 0, w.writeErr
+	}
+	n, err := w.ResponseWriter.Write(p)
+	if err == nil && n != len(p) {
+		err = io.ErrShortWrite
+	}
+	if n > 0 {
+		w.wroteBody = true
+	}
+	if err != nil {
+		w.writeErr = err
+		w.observation.RecordOutput(inference.Failed)
+	}
+	return n, err
 }
 func (w *trafficWriter) Flush() {
 	if w.status == 0 {
 		w.WriteHeader(http.StatusOK)
 	}
-	if f, ok := w.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
+	if w.writeErr != nil {
+		return
+	}
+	if err := http.NewResponseController(w.ResponseWriter).Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		w.writeErr = err
+		w.observation.RecordOutput(inference.Failed)
 	}
 }
 
@@ -60,9 +85,16 @@ func (h *Handler) observeClientRequest(next http.HandlerFunc, w http.ResponseWri
 	lease := h.cfg.Traffic.Begin(traffic.Entity{Dimension: "total", ID: "all", Name: "全站"},
 		traffic.Entity{Dimension: "key", ID: id, Name: maskPhonesIn(name)})
 	result := &trafficResult{}
-	writer := &trafficWriter{ResponseWriter: w}
+	o := inference.FromContext(r.Context())
+	if o == nil {
+		o = new(inference.Observation)
+		r = r.WithContext(inference.WithObservation(r.Context(), o))
+	}
+	writer := &trafficWriter{ResponseWriter: w, observation: o}
 	started := time.Now()
+	returned := false
 	defer func() {
+		h.finishObservation(writer, returned, r.Context().Err())
 		c := traffic.Counters{Completed: 1, CreditUnknownRequests: 1, LatencyMillis: time.Since(started).Seconds() * 1000}
 		if result.counters != nil {
 			c = *result.counters
@@ -74,6 +106,7 @@ func (h *Handler) observeClientRequest(next http.HandlerFunc, w http.ResponseWri
 		lease.End(c)
 	}()
 	h.observeCapturedRequest(next, writer, r.WithContext(context.WithValue(r.Context(), trafficResultKey{}, result)))
+	returned = true
 }
 
 func (h *Handler) beginTrafficAttempt(ctx context.Context, st *chatStat, uid, name string, started time.Time) context.Context {

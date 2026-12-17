@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -359,12 +360,14 @@ func (s *State) Normalize() {
 
 // Store 状态持久化：内存态 + 周期落盘（沿用项目 state.json 的模式）。
 type Store struct {
-	mu    *stateMutex
-	fp    string
-	st    *State
-	dirty bool
-	stop  chan struct{}
-	done  chan struct{}
+	mu        *stateMutex
+	fp        string
+	st        *State
+	dirty     bool
+	stop      chan struct{}
+	done      chan struct{}
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // NewStore 加载（或初始化）状态文件并启动周期 flusher。
@@ -436,10 +439,12 @@ func (s *Store) flushChecked() error {
 
 // Close 停止 flusher 并做最后落盘。
 func (s *Store) Close() error {
-	close(s.stop)
-	<-s.done
-	s.Flush()
-	return nil
+	s.closeOnce.Do(func() {
+		close(s.stop)
+		<-s.done
+		s.closeErr = s.flushChecked()
+	})
+	return s.closeErr
 }
 
 // Update 在锁内读取/修改状态；回调返回后标记 dirty 并（可选）立即落盘。

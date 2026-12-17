@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"log"
 	"sort"
+	"sync"
 	"time"
 
 	"workbuddy2api/internal/redisstore"
@@ -51,8 +52,11 @@ type Config struct {
 // Router 会话粘性路由器。
 type Router struct {
 	*BindingStore[string]
-	cfg  Config
-	stop chan struct{}
+	cfg      Config
+	gcMu     sync.Mutex
+	gcClosed bool
+	stop     chan struct{}
+	gcDone   chan struct{}
 }
 
 // New 构建路由器。若 cfg.Store 为 nil 则用 Noop（纯内存）；cfg.Available 为 nil 视为空池。
@@ -103,38 +107,44 @@ func (r *Router) evictLocked(key string, now time.Time) {
 	_ = r.BindingStore.roomLocked(key, now)
 }
 
-// StartGC 启动后台 GC goroutine（幂等）。进程退出时调 StopGC。
+// StartGC starts one collector. Its completion never requires gcMu.
 func (r *Router) StartGC() {
-	r.mu.Lock()
-	if r.stop != nil {
-		r.mu.Unlock()
+	r.gcMu.Lock()
+	defer r.gcMu.Unlock()
+	if r.gcClosed || r.stop != nil {
 		return
 	}
-	stop := make(chan struct{})
-	r.stop = stop
-	r.mu.Unlock()
-
-	go func(stop <-chan struct{}) {
+	stop, done := make(chan struct{}), make(chan struct{})
+	r.stop, r.gcDone = stop, done
+	go func() {
+		defer close(done)
 		t := time.NewTicker(r.cfg.GCInterval)
 		defer t.Stop()
 		for {
 			select {
 			case <-stop:
 				return
-			case <-t.C:
-				r.gcOnce(time.Now())
+			case now := <-t.C:
+				r.gcOnce(now)
 			}
 		}
-	}(stop)
+	}()
 }
 
-// StopGC 停止后台 GC（幂等）。
-func (r *Router) StopGC() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+// StopGC waits for the current cycle and permits a later restart.
+func (r *Router) StopGC() { r.stopGC(false) }
+
+// StopGCAndWait permanently closes GC admission before the store is closed.
+func (r *Router) StopGCAndWait() { r.stopGC(true) }
+
+func (r *Router) stopGC(permanent bool) {
+	r.gcMu.Lock()
+	defer r.gcMu.Unlock()
+	r.gcClosed = r.gcClosed || permanent
 	if r.stop != nil {
 		close(r.stop)
-		r.stop = nil
+		<-r.gcDone
+		r.stop, r.gcDone = nil, nil
 	}
 }
 

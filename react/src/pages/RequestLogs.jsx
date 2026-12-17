@@ -1,11 +1,12 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Alert, Button, Card, Empty, Input, InputNumber, Select, Space, Statistic, Table, Tag, Typography,
 } from 'antd';
 import { ReloadOutlined, SearchOutlined } from '@ant-design/icons';
 import RequestSummaryNotice from '../components/RequestSummaryNotice';
 import ErrorRequestCapture from '../components/ErrorRequestCapture';
-import { createLatestRequestLoader, requestFilterKey, statisticsFromSummary } from '../lib/requestStatistics';
+import { statisticsFromSummary } from '../lib/requestStatistics';
+import { useRequestLogs } from '../lib/useRequestLogs';
 
 const { Text } = Typography;
 const fmt = value => Number(value || 0).toLocaleString();
@@ -36,7 +37,7 @@ const WINDOW_PRESETS = [
  * 后端缺少 summary 时明确显示统计不可用，保留明细兜底过滤，
  * 不把当前页的合计当成窗口汇总。
  */
-export default function RequestLogs({ api, models, accounts }) {
+export default function RequestLogs({ api, models, accounts, enabled = true, onUnauthorized }) {
   // —— 筛选状态（全部是受控组件，URL 不回写，避免筛选词泄进历史记录）——
   const [windowKey, setWindowKey] = useState('24h');
   const [modelFilter, setModelFilter] = useState('all');
@@ -47,22 +48,10 @@ export default function RequestLogs({ api, models, accounts }) {
   const [ttfbMin, setTtfbMin] = useState(null); // 毫秒
   const [ttfbMax, setTtfbMax] = useState(null);
   const [idSearch, setIdSearch] = useState('');
-  const [result, setResult] = useState(null);
-  const loaderRef = useRef(null);
-  if (!loaderRef.current) loaderRef.current = createLatestRequestLoader(setResult);
   const filters = useMemo(() => ({ windowKey, modelFilter, statusFilter, routeFilter,
     accountFilter, regionFilter, ttfbMin, ttfbMax, idSearch }),
   [windowKey, modelFilter, statusFilter, routeFilter, accountFilter, regionFilter, ttfbMin, ttfbMax, idSearch]);
-  const load = useCallback(() => loaderRef.current.load(api, filters), [api, filters]);
-  useEffect(() => {
-    load();
-    return () => loaderRef.current.cancel();
-  }, [load]);
-  const current = result?.filterKey === requestFilterKey(filters);
-  const logs = current ? result.logs : [];
-  const summary = current ? result.summary : null;
-  const loading = !current || result.loading;
-  const error = current ? result.error : null;
+  const { result, load, logs, summary, loading, error } = useRequestLogs(api, filters, { enabled, onUnauthorized });
   const knownRoutes = useMemo(() => [...new Set(logs.map(r => r.route).filter(Boolean))].sort(), [logs]);
 
   // 浏览器端只做兜底过滤：老后端不认识筛选参数时（全部记录返回），
@@ -157,7 +146,7 @@ export default function RequestLogs({ api, models, accounts }) {
       </div>
       <RequestSummaryNotice summary={summary} />
 
-      <ErrorRequestCapture api={api} />
+      {enabled && <ErrorRequestCapture api={api} />}
       <Card title="筛选" extra={<Text type="secondary">汇总基于窗口内已保留记录；表格最多展示 500 条</Text>}>
         <Space wrap style={{ width: '100%' }}>
           <Select value={windowKey} onChange={setWindowKey} style={{ width: 130 }} options={WINDOW_PRESETS.map(w => ({ value: w.key, label: w.label }))} />

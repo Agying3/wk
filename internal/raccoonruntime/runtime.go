@@ -730,10 +730,31 @@ func (r *Runtime) Refresh(ctx context.Context, id, resource string, includeDisab
 // RefreshPaced charges the collection manager for every upstream call,
 // including a credential exchange and the single permitted read retry.
 func (r *Runtime) RefreshPaced(ctx context.Context, id, resource string, includeDisabled bool, wait func(context.Context) error) error {
-	if !slices.Contains([]string{"models", "balance", "credential", "tasks", "usage", "session"}, resource) {
-		return rc.Fail(400, "unsupported_resource")
-	}
+	_, err := r.refreshPaced(ctx, id, nil, resource, includeDisabled, wait, nil)
+	return err
+}
 
+// ReadReceipt identifies only the successor committed by this operation.
+// It is an in-memory fence. It must not be serialized into a job or snapshot.
+type ReadReceipt struct {
+	Ordinary         bool
+	SuccessorRef     string `json:"-"`
+	SuccessorVersion uint64 `json:"-"`
+}
+
+// RefreshQueued binds delayed work to its admitted credential. Only an
+// ordinary first read permits outer retries, never an exchange or a 401 retry.
+func (r *Runtime) RefreshQueued(ctx context.Context, expected *Account, resource string, includeDisabled bool, wait func(context.Context) error) (ReadReceipt, error) {
+	var receipt ReadReceipt
+	var err error
+	receipt.Ordinary, err = r.refreshPaced(ctx, expected.ID, expected, resource, includeDisabled, wait, &receipt)
+	return receipt, err
+}
+
+func (r *Runtime) refreshPaced(ctx context.Context, id string, expected *Account, resource string, includeDisabled bool, wait func(context.Context) error, receipt *ReadReceipt) (bool, error) {
+	if !slices.Contains([]string{"models", "balance", "credential", "tasks", "usage", "session"}, resource) {
+		return false, rc.Fail(400, "unsupported_resource")
+	}
 	gate := func() error {
 		if wait != nil {
 			return wait(ctx)
@@ -742,58 +763,63 @@ func (r *Runtime) RefreshPaced(ctx context.Context, id, resource string, include
 	}
 	a, err := r.Get(ctx, id)
 	if err != nil {
-		return err
+		return false, err
+	}
+	if expected != nil && (a.Ref != expected.Ref || a.Version != expected.Version) {
+		return false, rc.Fail(409, "account_changed")
 	}
 	attempted := a.RenewDue(time.Now())
+	ordinary := !attempted && a.RenewAttempt == ""
 	if attempted {
-		if err = gate(); err != nil {
-			return err
-		}
-		if err = r.renewFor(ctx, id, false, a.Ref); err != nil {
-			return err
+		if err = r.renewForRead(ctx, a, wait, receipt); err != nil {
+			return false, err
 		}
 	}
 	if err = gate(); err != nil {
-		return err
+		return false, err
 	}
-	if attempted {
-		a, err = r.Get(ctx, id)
-		if err != nil {
-			return err
-		}
-	}
-	err = r.refreshOnce(ctx, id, resource, includeDisabled, a.Ref)
-	if err == nil || attempted || !Failure(err).Renewable401 || ctx.Err() != nil {
-		return err
+	err = r.refreshOnce(ctx, id, resource, includeDisabled, a)
+	if err == nil || !ordinary || !Failure(err).Renewable401 || ctx.Err() != nil {
+		return ordinary && err != nil && ctx.Err() == nil, err
 	}
 	rejected, e := r.Get(ctx, id)
-	if e != nil || rejected.Ref != a.Ref || !rejected.RenewRequested || !rejected.RenewDue(time.Now()) {
-		return err
+	if e != nil || rejected.Ref != a.Ref || rejected.Version != a.Version || !rejected.RenewRequested || !rejected.RenewDue(time.Now()) {
+		return false, err
+	}
+	if e = r.renewForRead(ctx, rejected, wait, receipt); e != nil {
+		return false, e
+	}
+	if rejected.Ref == a.Ref {
+		return false, err
 	}
 	if e = gate(); e != nil {
-		return e
+		return false, e
 	}
-	if e = r.renewFor(ctx, id, false, rejected.Ref); e != nil {
-		return e
-	}
-	latest, e := r.Get(ctx, id)
-	if e != nil {
-		return e
-	}
-	if latest.Ref == rejected.Ref || latest.AuthFailed || !latest.Enabled {
-		return err
-	}
-	if e = gate(); e != nil {
-		return e
-	}
-	return r.refreshOnce(ctx, id, resource, false, latest.Ref)
+	return false, r.refreshOnce(ctx, id, resource, false, rejected)
 }
 
-func (r *Runtime) refreshOnce(ctx context.Context, id, resource string, includeDisabled bool, expectedRef string) error {
+// Follow only this exchange's successor. A concurrent manual import must
+// never be adopted by a queued read, including during the pacing wait.
+func (r *Runtime) renewForRead(ctx context.Context, a *Account, wait func(context.Context) error, receipt *ReadReceipt) error {
+	var successor string
+	if err := r.renewAttempt(ctx, a.ID, false, a.Ref, wait, &successor); err != nil {
+		return err
+	}
+	if successor != "" {
+		a.Ref = successor
+		a.Version++
+		if receipt != nil {
+			receipt.SuccessorRef, receipt.SuccessorVersion = a.Ref, a.Version
+		}
+	}
+	return nil
+}
+
+func (r *Runtime) refreshOnce(ctx context.Context, id, resource string, includeDisabled bool, expected *Account) error {
 	var account Account
 	refreshKey := "refresh/" + resource
 	err := r.edit(ctx, id, func(a *Account) error {
-		if a.Ref != expectedRef {
+		if a.Ref != expected.Ref || a.Version != expected.Version {
 			return rc.Fail(409, "account_changed")
 		}
 		if a.Version == 0 {

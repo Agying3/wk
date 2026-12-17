@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"time"
 	"workbuddy2api/internal/accountpolicy"
+	"workbuddy2api/internal/collection"
+	"workbuddy2api/internal/inference"
 	"workbuddy2api/internal/lifecycle"
 	"workbuddy2api/internal/provider"
 	rc "workbuddy2api/internal/providers/raccoon"
@@ -17,9 +19,39 @@ import (
 	"workbuddy2api/internal/upstream"
 )
 
+func (h *Handler) accountJobs() *collection.Manager {
+	if h.cfg.AccountJobs != nil {
+		return h.cfg.AccountJobs
+	}
+	return h.cfg.Collection
+}
+
+// A rejected credential already has a durable RenewRequested marker. If the
+// owner cannot accept this optional wakeup, the next scan will reconcile it.
+func (h *Handler) scheduleRaccoonRecovery(rt *rr.Runtime, rejected rr.Account) {
+	done, admitted := lifecycle.Default.Enter()
+	if !admitted {
+		return
+	}
+	go func() {
+		defer done()
+		ctx, cancel := context.WithTimeout(context.Background(), authRecoveryTimeout)
+		defer cancel()
+		jobs := h.accountJobs()
+		if jobs == nil {
+			_ = rt.RecoverUnauthorized(ctx, rejected)
+			return
+		}
+		_ = jobs.RunTask(ctx, collection.TaskRequest{UID: "raccoon/" + rejected.ID, Kind: "authorization", Admitted: true, Run: func(task context.Context) error {
+			return rt.RecoverUnauthorizedPaced(task, rejected, jobs.WaitRequest)
+		}})
+	}()
+}
+
 func (h *Handler) raccoonChat(w http.ResponseWriter, r *http.Request, doc map[string]any, ref provider.Model) {
 	stream, _ := doc["stream"].(bool)
 	st := newChatStatWithOptions(time.Now(), doc, stream, h.cfg.MetricsStore, h.cfg.RequestLogStore, CreditPolicy{}, false, r.URL.Path)
+	st.bindExecution(r)
 	st.completionStore = h.cfg.CompletionStore
 	st.creditSource = "unknown"
 	st.trafficResult, _ = r.Context().Value(trafficResultKey{}).(*trafficResult)
@@ -31,55 +63,46 @@ func (h *Handler) raccoonChat(w http.ResponseWriter, r *http.Request, doc map[st
 		failure = rr.Failure(err)
 		st.status = failure.Status
 		setRequestError(st, failure.Code, failure.Code)
-		writeOpenAIError(w, st.status, failure.Code, failure.Code)
+		if !st.execution.OutputStarted() {
+			writeOpenAIError(w, st.status, failure.Code, failure.Code)
+		}
 	}
 	rt := h.cfg.Raccoon
 	if rt == nil {
 		fail(rc.Fail(503, "raccoon_unavailable"))
 		return
 	}
-	if msgs, ok := doc["messages"].([]any); !ok || len(msgs) == 0 {
-		fail(rc.Fail(400, "invalid_messages"))
+	if err := h.normalizeProviderTranscript(provider.Raccoon, doc); err != nil {
+		fail(err)
 		return
 	}
-	normalized, err := upstream.NormalizeChatTools(doc["messages"].([]any))
-	if err != nil {
-		fail(rc.Fail(400, "invalid_tool_history"))
-		return
-	}
-	doc["messages"] = normalized
 	resolved, err := h.resolveSession(doc, r)
 	if err != nil {
 		fail(rc.Fail(400, "invalid_session"))
 		return
 	}
 	r = withRequestSession(r, resolved)
-	if h.cfg.PromptGuard != nil {
-		if e := h.cfg.PromptGuard.ApplyIdentity(doc, resolved.Identity, resolved.LegacyPrompt); e != nil {
-			fail(rc.Fail(400, "invalid_request"))
-			return
-		}
+	prepared, err := h.prepareProviderRequest(provider.Raccoon, doc, r, resolved)
+	if err != nil {
+		fail(err)
+		return
 	}
-	raw, _ := json.Marshal(doc)
-	captureNormalized(r.Context(), raw)
+	doc = prepared.Document
+	captureNormalized(r.Context(), prepared.Body)
 	policy := upstream.StreamPolicy{Idle: 120 * time.Second}
 	if h.cfg.Upstream != nil {
 		policy = h.cfg.Upstream.RequestPolicy(stream)
 	}
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
-	if policy.Total > 0 {
-		var deadline context.CancelFunc
-		ctx, deadline = context.WithTimeout(ctx, policy.Total)
-		defer deadline()
-	}
+	execution := inference.NewRequest(r.Context(), 3, st.execution, policy.Total)
+	defer execution.Close()
+	ctx := execution.Context()
 	// Both vendors recheck the same authenticated principal and latest grants.
 	current := func() (map[string]bool, error) {
-		scope, e := h.currentProviderScope(r)
-		if e != nil || !providerAllowed(scope, provider.Raccoon) {
+		allow, e := h.providerCurrentAllow(r, provider.Raccoon)
+		if e != nil {
 			return nil, rc.Fail(403, "provider_not_allowed")
 		}
-		return h.raccoonAllow(scope), nil
+		return allow, nil
 	}
 	key := resolved.Identity.AccountKey(ref.Public)
 	route := rr.Route{Router: h.cacheRouter, Tried: map[string]bool{}, Recheck: current}
@@ -94,7 +117,14 @@ func (h *Handler) raccoonChat(w http.ResponseWriter, r *http.Request, doc map[st
 	var sent time.Time
 	var last error
 	var aborted bool
+	var executionAttempt *inference.Attempt
 	for {
+		var beginErr error
+		executionAttempt, beginErr = execution.Begin()
+		if beginErr != nil {
+			fail(beginErr)
+			return
+		}
 		allowed, e := current()
 		if e != nil {
 			fail(e)
@@ -106,6 +136,7 @@ func (h *Handler) raccoonChat(w http.ResponseWriter, r *http.Request, doc map[st
 		st.queueWait += waited
 		route.Wait -= waited
 		if e != nil {
+			st.execution.RecordAdmissionError(e)
 			if errors.Is(e, context.Canceled) || errors.Is(e, context.DeadlineExceeded) {
 				fail(rc.Fail(503, "queue_canceled"))
 				return
@@ -117,6 +148,24 @@ func (h *Handler) raccoonChat(w http.ResponseWriter, r *http.Request, doc map[st
 			return
 		}
 		a := lease.Account
+		attemptLease, currentAttempt := lease, executionAttempt
+		var terminalErr error
+		// Each acquired lease has one terminal operation. Keep the successful
+		// handle separate from the next iteration's variables.
+		finish := func(dispatched bool, f *rc.Failure, canceled bool, points float64, known bool) error {
+			currentAttempt.Finish(func() (inference.Outcome, inference.Outcome) {
+				if dispatched {
+					terminalErr = attemptLease.SettleDispatched(f, canceled, points, known)
+				} else {
+					terminalErr = attemptLease.Finish(f, canceled)
+				}
+				return raccoonAccounting(dispatched, terminalErr)
+			})
+			return terminalErr
+		}
+		// Covers a panic or a newly added early return without repeating the
+		// terminal operation already selected below.
+		defer func() { _ = finish(currentAttempt.Sends() > 0, nil, true, 0, false) }()
 		attempt, stop := context.WithCancel(ctx)
 		go lease.Keep(attempt, stop)
 		st.uid, st.region = provider.GroupKey(provider.Raccoon, a.ID), "cn"
@@ -129,50 +178,65 @@ func (h *Handler) raccoonChat(w http.ResponseWriter, r *http.Request, doc map[st
 			allowed, e = current()
 			if e != nil || allowed != nil && !allowed[a.ID] {
 				stop()
-				_ = lease.Finish(nil, true)
+				_ = finish(false, nil, true, 0, false)
 				fail(rc.Fail(403, "provider_not_allowed"))
 				return
 			}
 			latest, check := rt.Get(attempt, a.ID)
 			if check != nil || latest.Ref != a.Ref || latest.Reason(ref.Native) != "" {
 				stop()
-				_ = lease.Finish(nil, true)
+				_ = finish(false, nil, true, 0, false)
 				fail(rc.Fail(503, "account_unavailable"))
 				return
 			}
-			st.upstreamAttempts++
-			sent = time.Now()
-			body, e = client.Chat(attempt, doc, ref.Native)
+			e = executionAttempt.Dispatch(func() error {
+				allowed, err := current()
+				if err != nil {
+					return err
+				}
+				if allowed != nil && !allowed[a.ID] {
+					return rc.Fail(403, "provider_not_allowed")
+				}
+				if err := attempt.Err(); err != nil {
+					return err
+				}
+				return nil
+			}, func() error {
+				st.upstreamAttempts++
+				sent = time.Now()
+				var err error
+				body, err = client.Chat(attempt, doc, ref.Native)
+				return err
+			})
+			localFailure = executionAttempt.Sends() == 0
 		}
 		if e == nil {
+			executionAttempt.Complete(accountpolicy.Started, false)
 			defer stop()
+			defer func() {
+				// Closing a consumed body cancels the transport too. It must not
+				// turn an upstream failure into a client cancellation.
+				canceled := aborted || (st.status != 200 && r.Context().Err() != nil)
+				execution.Close()
+				if e := finish(true, failure, canceled, st.creditsConsumed, st.creditSource != "unknown"); e != nil {
+					log.Print("[raccoon] could not commit lease settlement")
+				}
+			}()
 			break
 		}
 		f := rr.Failure(e)
 		canceled := attempt.Err() != nil
 		stop()
 		var finishErr error
-		if !localFailure && f.Code == "raccoon_network_error" {
-			finishErr = lease.SettleDispatched(f, canceled, 0, false)
-		} else {
-			finishErr = lease.Finish(f, canceled)
-		}
+		finishErr = finish(!localFailure && f.Code == "raccoon_network_error", f, canceled, 0, false)
 		if finishErr == nil && !canceled && f.Renewable401 && a.Renewable {
-			lifecycle.Go(func() {
-				recovery, cancel := context.WithTimeout(context.Background(), authRecoveryTimeout)
-				defer cancel()
-				_ = rt.RecoverUnauthorized(recovery, a)
-			})
+			h.scheduleRaccoonRecovery(rt, a)
 		}
 		// A transport error after dispatch is ambiguous. Never replay a
 		// request once the server accepted it, including first-frame errors.
-		delivery := accountpolicy.Uncertain
-		if f.Rejected {
-			delivery = accountpolicy.Refused
-		} else if localFailure && (f.Code == "credential_unavailable" || f.Code == "proxy_unavailable" || f.Code == "authorization_required") {
-			delivery = accountpolicy.NotSent
-		}
-		if canceled || finishErr != nil || !accountpolicy.CanRotate(delivery, len(route.Tried)+1, 3) {
+		delivery, retry := raccoonReplayEvidence(f, localFailure)
+		executionAttempt.Complete(delivery, retry && !canceled && finishErr == nil)
+		if !executionAttempt.CanRetry() {
 			fail(e)
 			return
 		}
@@ -180,13 +244,7 @@ func (h *Handler) raccoonChat(w http.ResponseWriter, r *http.Request, doc map[st
 		route.Tried[a.ID] = true
 		last = e
 	}
-	defer func() {
-		cancel()
-		if e := lease.SettleDispatched(failure, aborted || (st.status != 200 && r.Context().Err() != nil), st.creditsConsumed, st.creditSource != "unknown"); e != nil {
-			log.Print("[raccoon] could not commit lease settlement")
-		}
-	}()
-	body = upstream.WrapStreamBody(body, 0, policy.Idle, cancel)
+	body = upstream.WrapStreamBody(body, 0, policy.Idle, execution.Close)
 	defer body.Close()
 	reader, e := newRaccoonBillingStream(body, ref.Native, st)
 	if e != nil {
@@ -202,7 +260,7 @@ func (h *Handler) raccoonChat(w http.ResponseWriter, r *http.Request, doc map[st
 		response, err = upstream.AggregateWithID(stats, "")
 		if err == nil && reader.Failure == nil {
 			response["model"] = ref.Public
-			writeJSON(w, 200, response)
+			writeChatAggregate(w, response)
 		}
 	}
 	st.ttfb = stats.TTFB()
@@ -234,7 +292,7 @@ func (h *Handler) raccoonChat(w http.ResponseWriter, r *http.Request, doc map[st
 		if failure == nil {
 			failure = rc.Fail(502, "raccoon_stream_error")
 		}
-		if errors.Is(err, context.Canceled) {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			aborted = true
 		}
 		st.status = failure.Status

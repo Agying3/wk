@@ -2,11 +2,13 @@ package raccoonruntime
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"math"
 	"workbuddy2api/internal/accountpolicy"
 
 	"slices"
+	"sync"
 
 	"strings"
 	"time"
@@ -15,7 +17,13 @@ import (
 	rc "workbuddy2api/internal/providers/raccoon"
 )
 
+// ErrSettlementSkipped means capacity was already reclaimed or the account
+// was replaced. No charge for the old call can be acknowledged or replayed.
+var ErrSettlementSkipped = errors.New("raccoon settlement cannot be verified")
+
 type Lease struct {
+	settleOnce sync.Once
+	settleErr  error
 	Account    Account
 	key, model string
 	r          *Runtime
@@ -340,6 +348,9 @@ func (r *Runtime) AcquireRoute(ctx context.Context, model, key string, allow map
 			return nil
 		})
 		if err != nil {
+			if l.Account.ID != "" {
+				return nil, &accountpolicy.LeaseAdmissionError{Cause: err}
+			}
 			return nil, err
 		}
 		if renew != nil {
@@ -501,14 +512,26 @@ func (l *Lease) SettleDispatched(failure *rc.Failure, aborted bool, points float
 }
 
 func (l *Lease) settle(failure *rc.Failure, aborted bool, points float64, known, charge bool) error {
+	// A lost commit acknowledgement is stable for this handle. Retrying the
+	// transaction could turn a vanished lease into a false acknowledgement.
+	l.settleOnce.Do(func() {
+		l.settleErr = ErrSettlementSkipped
+		l.settleErr = l.commitSettlement(failure, aborted, points, known, charge)
+	})
+	return l.settleErr
+}
+
+func (l *Lease) commitSettlement(failure *rc.Failure, aborted bool, points float64, known, charge bool) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	return l.r.change(ctx, func(s *state) error {
+	var skipped bool
+	err := l.r.change(ctx, func(s *state) error {
 		a := s.Accounts[l.Account.ID]
 		if a == nil || a.Deleted {
 			return rc.Fail(404, "account_not_found")
 		}
 		if a.Leases[l.key] == 0 {
+			skipped = charge
 			return nil
 		}
 		if active, ok := s.Active[l.key]; ok && !aborted && failure == nil && l.Account.Ref == a.Ref {
@@ -517,6 +540,7 @@ func (l *Lease) settle(failure *rc.Failure, aborted bool, points float64, known,
 		delete(s.Active, l.key)
 		delete(a.Leases, l.key)
 		if l.Account.Ref != a.Ref {
+			skipped = charge
 			return nil
 		}
 		if charge {
@@ -573,4 +597,8 @@ func (l *Lease) settle(failure *rc.Failure, aborted bool, points float64, known,
 		a.Failures++
 		return nil
 	})
+	if err == nil && skipped {
+		return ErrSettlementSkipped
+	}
+	return err
 }

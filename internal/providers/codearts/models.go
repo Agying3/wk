@@ -17,6 +17,15 @@ import (
 const modelDiscoveryTimeout = 30 * time.Second
 const maxDiscoveredModels = 2000
 
+type modelRequestCheckKey struct{}
+
+// WithModelRequestCheck binds a discovery attempt to its runtime authority.
+// The check runs after pacing and immediately before signing each request.
+// It must be safe for concurrent sources and release any locks before returning.
+func WithModelRequestCheck(ctx context.Context, check func(context.Context) error) context.Context {
+	return context.WithValue(ctx, modelRequestCheckKey{}, check)
+}
+
 // DiscoverModels reads the three independent account-specific sources. It
 // never claims benefits, probes a model, retries authentication or caches data.
 // Partial success returns nil error; every result still reports its own status.
@@ -90,6 +99,25 @@ func (c *Client) getModelSource(ctx context.Context, endpoint, agentType string,
 	req.Header.Set("X-Language", "zh-cn")
 	if agentType != "" {
 		req.Header.Set("Agent-Type", agentType)
+	}
+	if c.beforeModelRequest != nil {
+		if err := c.beforeModelRequest(ctx); err != nil {
+			if ctx.Err() != nil {
+				return nil, discoveryContextError(ctx)
+			}
+			return nil, err
+		}
+		if ctx.Err() != nil {
+			return nil, discoveryContextError(ctx)
+		}
+	}
+	if check, _ := ctx.Value(modelRequestCheckKey{}).(func(context.Context) error); check != nil {
+		if err := check(ctx); err != nil {
+			return nil, err
+		}
+	}
+	if ctx.Err() != nil {
+		return nil, discoveryContextError(ctx)
 	}
 	if err := signRequest(req, nil, cred, c.now()); err != nil {
 		return nil, err

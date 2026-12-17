@@ -4,6 +4,7 @@ package reqproxy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -65,6 +66,7 @@ type Manager struct {
 	subDone chan struct{}
 
 	// 账号清单（预热用；main 注入，nil = 关闭预热）
+	acctMu  sync.RWMutex
 	acctSrc AccountSource
 
 	// 真实首字测速（用指定分组的账号打最小对话）。
@@ -79,6 +81,10 @@ type Manager struct {
 	kernMu       sync.Mutex
 	bgMu         sync.Mutex
 	background   bool
+	closed       bool
+	warmDone     chan struct{}
+	closeOnce    sync.Once
+	closeErr     error
 	initOnce     sync.Once
 	listenIP     string
 	localTargets map[string]string
@@ -108,8 +114,7 @@ func newManager(cfg Config, kernel *Kernel, shared *coordination.Store, listenIP
 	}
 	if shared != nil {
 		if err = store.enableShared(shared, owner); err != nil {
-			store.Close()
-			return nil, err
+			return nil, errors.Join(err, store.Close())
 		}
 	}
 	m := &Manager{
@@ -167,13 +172,13 @@ func newManager(cfg Config, kernel *Kernel, shared *coordination.Store, listenIP
 	})
 	if owner {
 		if err := m.ActivateBackground(); err != nil {
-			m.Close()
-			return nil, err
+			m.kernel = nil // The caller retains ownership until construction succeeds.
+			return nil, errors.Join(err, m.CloseChecked())
 		}
 	} else {
 		if err := m.restoreSlots(); err != nil {
-			m.Close()
-			return nil, err
+			m.kernel = nil // The caller retains ownership until construction succeeds.
+			return nil, errors.Join(err, m.CloseChecked())
 		}
 		m.initOnce.Do(func() { close(m.initialized) })
 	}
@@ -183,6 +188,9 @@ func newManager(cfg Config, kernel *Kernel, shared *coordination.Store, listenIP
 func (m *Manager) ActivateBackground() error {
 	m.bgMu.Lock()
 	defer m.bgMu.Unlock()
+	if m.closed {
+		return errors.New("proxy manager closed")
+	}
 	if m.background {
 		return nil
 	}
@@ -190,6 +198,7 @@ func (m *Manager) ActivateBackground() error {
 		return err
 	}
 	m.background = true
+	m.warmDone = make(chan struct{})
 	m.health.Start()
 	go m.subscriptionLoop()
 	go m.autoTTFBScanLoop()
@@ -199,6 +208,7 @@ func (m *Manager) ActivateBackground() error {
 	// 注意：先拷出订阅 ID 再刷新——RefreshSubscription 内部要拿 Store.mu，
 	// 不能在 View 回调（已持锁）里调用（自死锁，线上抓过）。
 	lifecycle.Go(func() {
+		defer close(m.warmDone)
 		defer m.initOnce.Do(func() { close(m.initialized) })
 		var subIDs []string
 		m.store.View(func(st *State) {
@@ -219,29 +229,41 @@ func (m *Manager) ActivateBackground() error {
 			m.restoreSlots()
 		}
 		// 等 main 注入 acctSrc（SetAccounts 在 NewManager 之后调用）
-		time.Sleep(2 * time.Second)
-		m.PrewarmIfDue()
+		select {
+		case <-time.After(2 * time.Second):
+			m.PrewarmIfDue()
+		case <-m.subStop:
+		}
 	})
 	return nil
 }
 
-// Close 停止全部后台任务。
-func (m *Manager) Close() {
-	m.closeGrowthRoutes()
-	m.bgMu.Lock()
-	background := m.background
-	m.bgMu.Unlock()
-	if background {
-		close(m.subStop)
-		<-m.subDone
-		close(m.scanStop)
-		<-m.scanDone
-		m.health.Stop()
-	}
-	if m.kernel != nil {
-		m.kernel.Close()
-	}
-	m.store.Close()
+// Close preserves the legacy API. Shutdown paths use CloseChecked.
+func (m *Manager) Close() { _ = m.CloseChecked() }
+
+func (m *Manager) CloseChecked() error {
+	m.closeOnce.Do(func() {
+		m.bgMu.Lock()
+		m.closed = true
+		background := m.background
+		m.bgMu.Unlock()
+		m.closeGrowthRoutes()
+		if background {
+			close(m.subStop)
+			close(m.scanStop)
+			m.health.Stop()
+			<-m.subDone
+			<-m.scanDone
+			// Standby restore may already have signaled initialized.
+			<-m.warmDone
+		}
+		var kernelErr error
+		if m.kernel != nil {
+			kernelErr = m.kernel.Close()
+		}
+		m.closeErr = errors.Join(kernelErr, m.store.Close())
+	})
+	return m.closeErr
 }
 
 // autoTTFBScanLoop 自动真实首字扫描：ttfb_group 非空时，按规则里的节奏
@@ -634,6 +656,8 @@ func (m *Manager) applyNodeDiff(diff NodeDiff) {
 // subscriptionLoop 定时刷新所有 auto_refresh 订阅。
 func (m *Manager) subscriptionLoop() {
 	defer close(m.subDone)
+	var refreshes sync.WaitGroup
+	defer refreshes.Wait()
 	t := time.NewTicker(1 * time.Minute)
 	defer t.Stop()
 	for {
@@ -658,7 +682,9 @@ func (m *Manager) subscriptionLoop() {
 			})
 			for _, id := range due {
 				id := id
+				refreshes.Add(1)
 				go func() {
+					defer refreshes.Done()
 					done, admitted := lifecycle.Default.Enter()
 					if !admitted {
 						return

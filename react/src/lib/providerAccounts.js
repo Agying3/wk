@@ -1,7 +1,7 @@
 import { accountReason, accountState, ACCOUNT_BATCH_SIZE } from './accountManagement.js';
 import { codeArtsModelMetadata } from './codearts.js';
 
-export const providerNames = { workbuddy: '腾讯 WorkBuddy', codearts: '华为云码道', raccoon: '商汤小浣熊' };
+export const providerNames = Object.freeze({ __proto__: null, workbuddy: '腾讯 WorkBuddy', codearts: '华为云码道', raccoon: '商汤小浣熊' });
 export const providerStateNames = { healthy: '可用', cooling: '冷却 / 熔断', model_cooling: '模型限流', disabled: '已停用', unavailable: '暂不可用', unknown: '待确认' };
 export const providerStateColors = { healthy: 'green', cooling: 'orange', model_cooling: 'gold', disabled: 'red', unavailable: 'orange' };
 const text = value => typeof value === 'string' ? value : '';
@@ -27,6 +27,15 @@ export function providerTime(value) {
   return Number.isFinite(millis) && millis > 0 && new Date(millis).getUTCFullYear() > 1 ? millis : null;
 }
 export function providerAccountView(value) {
+  // Display parsing is deliberately broader than the write-reference validator.
+  // Unknown providers never inherit legacy grants or issue provider API calls.
+  if (value && typeof value.provider === 'string' && !Object.hasOwn(providerNames, value.provider)) {
+    const provider = value.provider.slice(0, 80), account_id = text(value.account_id).slice(0, 256);
+    return { provider, account_id, key: JSON.stringify(['unsupported', provider, account_id]),
+      name: text(value.name || value.label || value.nickname).slice(0, 200) || '未知供应商账号',
+      readOnly: true, actions: [], enabled: false, disabled: true, groups: [], groups_known: false,
+      in_flight: null, expires_at_ms: null, region: 'unknown', availability: 'unknown' };
+  }
   const ref = providerAccountRef(value);
   const isCodeArts = ref.provider === 'codearts';
   const memberships = Array.isArray(value.groups) ? [...new Set(value.groups.filter(g => typeof g === 'string' && g && (!isCodeArts || g !== 'default')))] : [];
@@ -43,7 +52,10 @@ export function providerAccountView(value) {
 }
 export function providerAccountsSnapshot(body) {
   if (!Array.isArray(body?.accounts) || !body?.providers || typeof body.providers !== 'object') throw new Error('账号清单格式不完整');
-  const accounts = body.accounts.map(providerAccountView);
+  const accounts = body.accounts.map((value, index) => {
+    const account = providerAccountView(value);
+    return account.readOnly ? { ...account, key: JSON.stringify(['unsupported', account.provider, account.account_id, index]) } : account;
+  });
   if (new Set(accounts.map(a => a.key)).size !== accounts.length) throw new Error('账号清单包含重复标识');
   const providers = Object.fromEntries(Object.keys(providerNames).filter(provider => provider !== 'raccoon' || body.providers.raccoon).map(provider => {
     const entry = body.providers[provider];
@@ -52,6 +64,7 @@ export function providerAccountsSnapshot(body) {
   return { accounts, providers, partial: body.partial === true || Object.values(providers).some(p => p.failed) };
 }
 export function providerAccountState(account, now = Date.now()) {
+  if (account.readOnly) return 'unknown';
   if (!account.enabled) return 'disabled';
   if (account.provider === 'workbuddy') {
     if (account.availability_reason === 'reserve_credits') return 'unavailable';
@@ -66,6 +79,7 @@ export function providerAccountState(account, now = Date.now()) {
   return account.availability === 'unknown' || !account.availability ? 'unknown' : 'unavailable';
 }
 export function providerAccountReason(account) {
+  if (account.readOnly) return '当前控制台不支持此供应商，仅显示兼容摘要，请升级控制台后管理';
   if (account.availability_reason === 'deletion_pending') return reasons.deletion_pending;
   if (account.provider === 'workbuddy') {
     const code = account.disabled_reason || account.availability_reason || account.reason;
@@ -90,7 +104,7 @@ export function providerAccountReason(account) {
   const code = account.availability_reason || account.credential_status || account.refresh_status || account.state;
   return reasons[code] || (code && !['ready', 'available', 'healthy'].includes(code) ? '请在详情中核对账号状态' : '');
 }
-export const supportsAccountAction = (account, action) => account?.provider === 'workbuddy' && !account.capabilities?.online_actions && ['checkin', 'keepalive'].includes(action) || action === 'models' && account?.capabilities?.manual_models === true || action === 'label' && account?.capabilities?.label === true || account?.actions?.includes(action) === true;
+export const supportsAccountAction = (account, action) => !account?.readOnly && Object.hasOwn(providerNames, account?.provider || '') && (account?.provider === 'workbuddy' && !account.capabilities?.online_actions && ['checkin', 'keepalive'].includes(action) || action === 'models' && account?.capabilities?.manual_models === true || action === 'label' && account?.capabilities?.label === true || account?.actions?.includes(action) === true);
 export const workBuddyOnly = accounts => accounts.length > 0 && accounts.every(a => a.provider === 'workbuddy');
 
 // Older servers may only send the admission flag and the previous snapshot.
@@ -296,7 +310,7 @@ export async function runProviderAccountBatch(accounts, send, { cancelled = () =
 
 export function providerAccountCSV(accounts) {
   const cell = value => { let content = String(value ?? ''); if (/^[=+\-@\t\r]/.test(content)) content = `'${content}`; return `"${content.replaceAll('"', '""')}"`; };
-  return '\ufeff' + [['供应商', '账号 ID', '昵称', '区域', '状态', '分组', '在途'], ...accounts.map(a => [providerNames[a.provider], a.account_id, a.name, a.region, providerStateNames[providerAccountState(a)], a.groups.join(';'), a.in_flight ?? '未知'])].map(row => row.map(cell).join(',')).join('\r\n');
+  return '\ufeff' + [['供应商', '账号 ID', '昵称', '区域', '状态', '分组', '在途'], ...accounts.map(a => [providerNames[a.provider] || a.provider + '（只读）', a.account_id, a.name, a.region, providerStateNames[providerAccountState(a)], a.groups.join(';'), a.in_flight ?? '未知'])].map(row => row.map(cell).join(',')).join('\r\n');
 }
 
 export function accountPolicyDraft(account) {

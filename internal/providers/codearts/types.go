@@ -5,6 +5,7 @@
 package codearts
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"sync"
@@ -150,6 +151,9 @@ type ModelCatalog struct {
 type Config struct {
 	HTTPClient *http.Client
 	Endpoints  Endpoints
+	// BeforeModelRequest runs once before signing each individual catalog
+	// request, including pagination and agent detail reads.
+	BeforeModelRequest func(context.Context) error
 	// PreflightLimit caps all buffered SSE bytes, including role-only events.
 	PreflightLimit   int
 	PreflightTimeout time.Duration
@@ -158,11 +162,12 @@ type Config struct {
 }
 
 type Client struct {
-	http             *http.Client
-	endpoints        Endpoints
-	now              func() time.Time
-	preflightLimit   int
-	preflightTimeout time.Duration
+	http               *http.Client
+	endpoints          Endpoints
+	now                func() time.Time
+	preflightLimit     int
+	preflightTimeout   time.Duration
+	beforeModelRequest func(context.Context) error
 }
 
 // ChatRequest contains a complete OpenAI-style history and native tools. Model

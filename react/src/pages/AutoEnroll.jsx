@@ -10,7 +10,7 @@ import './autoEnroll.css';
 const { Text } = Typography;
 const Field = ({ label, children, wide }) => <div className={`enroll-field ${wide ? 'enroll-field-wide' : ''}`}><label>{label}</label>{children}</div>;
 
-export default function AutoEnroll({ api, config, refreshConfig, onSaveHaozhuma, onToggleGrowthTasks }) {
+export default function AutoEnroll({ api, config, configReady = false, configSaving = false, refreshConfig, onSaveHaozhuma, onSaveAdvancedSettings, onToggleGrowthTasks }) {
   const hz = config.sms?.haozhuma || {};
   const ready = readyPlatforms(hz);
   const [tab, setTab] = useState('manual');
@@ -75,8 +75,13 @@ export default function AutoEnroll({ api, config, refreshConfig, onSaveHaozhuma,
     finally { if (alive.current) { setStopping(false); poller.current?.refresh(); } }
   };
   const saveAdvanced = async body => {
-    const result = await api('/admin/config', { method: 'POST', body: JSON.stringify(body) });
+    if (!configReady) throw new Error('请先读取当前配置后再保存。');
+    const result = await onSaveAdvancedSettings(body);
     await refresh(); return result;
+  };
+  const openAdvanced = provider => {
+    if (!configReady || configSaving) return;
+    setAdvanced(provider);
   };
   const stateLabel = status?.stopping && status?.running ? '正在停止' : status?.running ? (status.source === 'monitor' ? '监控正在加号' : '手动任务运行中') : status?.config_busy ? '正在收尾' : loaded ? '空闲' : '读取状态中';
   const taskCard = <>
@@ -103,20 +108,20 @@ export default function AutoEnroll({ api, config, refreshConfig, onSaveHaozhuma,
           <Space wrap size={[12, 8]}>
             <Text strong>豪猪对接码</Text>
             <Text type="secondary">{hz.sid ? `项目 ${hz.sid}` : '尚未选择项目'} · {(hz.uids || []).length ? `轮换池 ${(hz.uids || []).length} 个码` : hz.uid ? '已指定单码' : '平台自动分配'}</Text>
-            <Button aria-label="搜索对接码" icon={<SearchOutlined />} disabled={!!busy || !loaded || !h5Ready} onClick={() => { setInitialPicker('uids'); setAdvanced('haozhuma'); }}>搜索对接码</Button>
-            <Button type="link" disabled={!!busy || !loaded} onClick={() => setAdvanced('haozhuma')}>项目与取号设置</Button>
+            <Button aria-label="搜索对接码" icon={<SearchOutlined />} disabled={!!busy || !loaded || !h5Ready || !configReady || configSaving} onClick={() => { setInitialPicker('uids'); openAdvanced('haozhuma'); }}>搜索对接码</Button>
+            <Button type="link" disabled={!!busy || !loaded || !configReady || configSaving} onClick={() => openAdvanced('haozhuma')}>项目与取号设置</Button>
           </Space>
           <div className="enroll-muted" style={{ marginTop: 8 }}>{!h5Ready ? '搜索需要有效的豪猪 H5 会话，请在右侧「豪猪 · 配置 → 豪猪增强功能」中保存会话；也可进入项目与取号设置手动填码。' : '按码、运营商或省份筛选，查看价格与库存。选择只回填草稿，保存后才生效；仅作用于豪猪。'}</div>
         </div>
         <div className="enroll-actions">
           <Button aria-label="开始加号" type="primary" icon={<PlayCircleOutlined />} loading={starting} disabled={!!busy || !loaded || !!statusError || (!ready.haozhuma && !ready.ecode)} onClick={start}>开始加号</Button>
           <Button aria-label={status?.source === 'monitor' ? '暂停监控并停止本批' : '停止本批'} danger icon={<PauseCircleOutlined />} loading={stopping} disabled={!status?.running || status?.stopping} onClick={stop}>{status?.source === 'monitor' ? '暂停监控并停止本批' : '停止本批'}</Button>
-          <Button type="text" icon={<SettingOutlined />} disabled={!!busy} onClick={() => setAdvanced(provider === 'ecode' ? 'ecode' : 'common')}>任务保护设置</Button>
+          <Button type="text" icon={<SettingOutlined />} disabled={!!busy || !configReady || configSaving} onClick={() => openAdvanced(provider === 'ecode' ? 'ecode' : 'common')}>任务保护设置</Button>
         </div>
         <div className="enroll-muted" style={{ marginTop: 14 }}>平台和参数在启动时确定。需要更换平台时，请先停止当前批次；在途号码会按原平台收尾。</div>
         {!busy && <Checkbox style={{ marginTop: 18 }} checked={config.autoenroll_growth_tasks !== false} onChange={e => onToggleGrowthTasks?.(e.target.checked)}>成功后执行 3 项可自动成长任务 <Text type="secondary">（会发起真实上游事件上报、领养及领奖请求，不发送模型对话）</Text></Checkbox>}
       </Card>
-      <SMSPlatforms settings={hz} running={!!busy} api={api} onSave={onSaveHaozhuma} onSaved={refresh} onAdvanced={setAdvanced} />
+      <SMSPlatforms settings={hz} running={!!busy} api={api} onSave={onSaveHaozhuma} onSaved={refresh} onAdvanced={openAdvanced} />
     </div>
     <Card title="当前 / 最近一批任务" extra={<Button type="text" icon={<ReloadOutlined />} onClick={() => poller.current?.refresh()}>刷新状态</Button>}>
       {status?.monitor_enabled && <Alert type="info" showIcon message="豪猪监控已开启，会按监控设置自动创建批次" action={<Button size="small" onClick={() => setTab('monitor')}>管理监控</Button>} />}
@@ -145,6 +150,6 @@ export default function AutoEnroll({ api, config, refreshConfig, onSaveHaozhuma,
       { key: 'manual', label: '加号工作台', children: <Space direction="vertical" size={20} style={{ width: '100%' }}>{taskCard}</Space> },
       { key: 'monitor', label: '豪猪自动监控', children: <><Alert className="enroll-monitor-note" showIcon type="info" message="监控按计划自动加号，与手动任务共用执行队列" description="这里的预算是本地预估支出上限，不是给豪猪充值。费用以供应商账单为准。" /><WatchCard api={api} h5Ready={!!hz.h5?.has && !hz.h5?.expired} onConfigure={() => setTab('manual')} /></> },
     ]} />
-    <AutoEnrollAdvanced open={!!advanced} provider={advanced} initialPicker={initialPicker} onClose={() => { setAdvanced(null); setInitialPicker(null); }} api={api} config={config} running={!!busy} onSaveSettings={saveAdvanced} />
+    <AutoEnrollAdvanced open={!!advanced} provider={advanced} initialPicker={initialPicker} onClose={() => { setAdvanced(null); setInitialPicker(null); }} api={api} config={config} configReady={configReady} configSaving={configSaving} running={!!busy} onSaveSettings={saveAdvanced} />
   </div>;
 }

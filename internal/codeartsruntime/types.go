@@ -69,6 +69,12 @@ type Options struct {
 	ModelRefreshTimeout  time.Duration
 	// ModelRefreshAdmission is checked separately before each periodic account.
 	ModelRefreshAdmission func() (func(), bool)
+	// RunModelTask is synchronous: on return the closure is no longer using
+	// runtime state. Its caller already owns lifecycle admission.
+	RunModelTask func(context.Context, string, bool, func(context.Context) error) error
+	// ModelWorkers caps outstanding periodic submissions. The shared executor
+	// enforces the live global concurrency limit across providers.
+	ModelWorkers func() int
 	// Track joins the host lifecycle's pending work before detaching a worker.
 	Track func() func()
 	// HandoffQuiesce proves exclusive management ownership and that older
@@ -220,7 +226,7 @@ type Runtime struct {
 	wg           sync.WaitGroup
 	logins       map[string]*loginSession
 	flights      map[string]*flight
-	modelFlights map[string]*modelFlight
+	modelFlights map[modelFlightKey]*modelFlight
 	handoffIO    chan struct{}
 }
 
@@ -336,7 +342,7 @@ func New(opts Options) (*Runtime, error) {
 	if opts.Track == nil {
 		opts.Track = func() func() { return func() {} }
 	}
-	r := &Runtime{opts: opts, logins: map[string]*loginSession{}, flights: map[string]*flight{}, modelFlights: map[string]*modelFlight{}, handoffIO: make(chan struct{}, 1)}
+	r := &Runtime{opts: opts, logins: map[string]*loginSession{}, flights: map[string]*flight{}, modelFlights: map[modelFlightKey]*modelFlight{}, handoffIO: make(chan struct{}, 1)}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := r.update(ctx, func(*runtimeState) error { return nil }); err != nil {

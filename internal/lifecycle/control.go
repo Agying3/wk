@@ -2,7 +2,9 @@ package lifecycle
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"sync"
@@ -13,17 +15,36 @@ import (
 // live owners fail closed. The parent directory must belong to the service user
 // and must not be writable by group/others (0700 is recommended).
 func ListenControl(path string, handler http.Handler) (*http.Server, error) {
+	s, _, err := ListenControlWithErrors(path, handler)
+	return s, err
+}
+
+// ListenControlWithErrors adds process supervision without changing the wire
+// protocol. The buffered result is sent once, then closed. Shutdown reports nil.
+func ListenControlWithErrors(path string, handler http.Handler) (*http.Server, <-chan error, error) {
 	l, err := listenControlSocket(path)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err = os.Chmod(path, 0600); err != nil {
-		l.Close()
-		return nil, err
+		return nil, nil, errors.Join(err, l.Close())
 	}
+	s, done := serveControl(l, handler)
+	return s, done, nil
+}
+
+func serveControl(l net.Listener, handler http.Handler) (*http.Server, <-chan error) {
 	s := &http.Server{Handler: handler, ReadHeaderTimeout: 5e9, MaxHeaderBytes: 8192}
-	go func() { _ = s.Serve(l) }()
-	return s, nil
+	done := make(chan error, 1)
+	go func() {
+		err := s.Serve(l)
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
+		}
+		done <- err
+		close(done)
+	}()
+	return s, done
 }
 
 // Control is available only on the private Unix socket, not public HTTP routes.
@@ -37,6 +58,12 @@ type ControlOptions struct {
 	Status             func() map[string]any
 	ActivateBackground func() error
 	ActivateManagement func() error
+	// BeforeQuiesce runs with foreground drained and new background work
+	// paused. Failure is reversible via resume. Finalize still rechecks state.
+	BeforeQuiesce func() error
+	// A second resume after standby exits can flush owner-only work that was
+	// deferred while both were registered. Never block admission on its success.
+	AfterResume func()
 }
 
 func ControlWithOptions(release string, foreground *Gate, ready func() bool, finalize func() error, stop func(), options ControlOptions) http.Handler {
@@ -46,6 +73,7 @@ func ControlWithOptions(release string, foreground *Gate, ready func() bool, fin
 	m.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
 		p, n := foreground.Status()
 		b, tasks := Default.Status()
+		currentReady := ready()
 		status := map[string]any{}
 		if options.Status != nil {
 			for key, value := range options.Status() {
@@ -53,7 +81,7 @@ func ControlWithOptions(release string, foreground *Gate, ready func() bool, fin
 			}
 		}
 		status["release"], status["paused"], status["active"] = release, p, n
-		status["background_paused"], status["background"], status["ready"] = b, tasks, ready()
+		status["background_paused"], status["background"], status["ready"] = b, tasks, currentReady
 		_ = json.NewEncoder(w).Encode(status)
 	})
 	m.HandleFunc("POST /{action}", func(w http.ResponseWriter, r *http.Request) {
@@ -109,6 +137,10 @@ func ControlWithOptions(release string, foreground *Gate, ready func() bool, fin
 				return
 			}
 			Default.Pause()
+			if options.BeforeQuiesce != nil && options.BeforeQuiesce() != nil {
+				http.Error(w, "handoff preparation failed; release remains paused", http.StatusConflict)
+				return
+			}
 		case "resume":
 			var status map[string]any
 			if options.Status != nil {
@@ -118,6 +150,9 @@ func ControlWithOptions(release string, foreground *Gate, ready func() bool, fin
 				Default.Resume()
 			}
 			foreground.Resume()
+			if options.AfterResume != nil {
+				options.AfterResume()
+			}
 		case "stop":
 			p, n := foreground.Status()
 			b, tasks := Default.Status()

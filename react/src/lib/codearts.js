@@ -128,7 +128,8 @@ export function codeArtsModelMetadata(value) {
 export function codeArtsAccountDraft(account) {
   const metadata = codeArtsModelMetadata(account);
   return { account_id: account.account_id, label: text(account.label), groups: [...(account.groups || [])],
-    originalGroups: [...(account.groups || [])], manual_models: metadata.manual_models.join('\n') };
+    originalGroups: [...(account.groups || [])], originalLabel: text(account.label).trim(), originalModels: [...metadata.manual_models],
+    manual_models: metadata.manual_models.join('\n') };
 }
 
 export function codeArtsAccountView(value) {
@@ -159,6 +160,18 @@ export function codeArtsAccountUpdate(values) {
   if (Array.isArray(values.groups) && values.groups.includes('default')) invalid('码道账号不能加入旧 default 分组，请选择独立分组。');
   const manual = Object.hasOwn(values, 'manual_models') ? values.manual_models : values.models;
   return { label, models: parseCodeArtsModels(manual), groups };
+}
+
+// Preserve the full legacy update helper while sending only fields actually
+// changed by the combined editor. A label-only edit must not replace catalogs.
+export function codeArtsAccountChanges(values) {
+  const patch = codeArtsAccountUpdate(values);
+  const same = (left, right) => JSON.stringify([...left].sort()) === JSON.stringify([...right].sort());
+  const changedGroups = !same(patch.groups, values.originalGroups || []);
+  if (!changedGroups) delete patch.groups;
+  if (Array.isArray(values.originalModels) && same(patch.models, values.originalModels)) delete patch.models;
+  if (typeof values.originalLabel === 'string' && patch.label === values.originalLabel) delete patch.label;
+  return { patch, changedGroups };
 }
 
 export function codeArtsAccountPath(id) {

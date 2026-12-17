@@ -118,7 +118,8 @@ func TestTokenStatsRepeatedSnapshotsAndRetryRecordOneCompletion(t *testing.T) {
 			up := newFakeUpstream(t, func(string) (int, string, bool) {
 				attempts++
 				if attempts == 1 {
-					return 500, `{"message":"temporary fixture failure"}`, false
+					// A retry needs proof of rejection. A 5xx can follow a completed inference.
+					return 401, `{"message":"authorization required"}`, false
 				}
 				return 200, wire, true
 			})

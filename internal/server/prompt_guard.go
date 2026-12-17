@@ -13,27 +13,29 @@ import (
 
 	"workbuddy2api/internal/promptguard"
 	"workbuddy2api/internal/provider"
-	workbuddyprovider "workbuddy2api/internal/providers/workbuddy"
 )
 
 func (h *Handler) preparePromptBody(doc map[string]any, r *http.Request) ([]byte, error) {
-	if h.cfg.PromptGuard == nil {
-		return h.cfg.Upstream.PrepareChatBody(doc)
-	}
 	resolved, err := h.resolveSession(doc, r)
 	if err != nil {
 		return nil, err
 	}
-	return (workbuddyprovider.Adapter{Client: h.cfg.Upstream}).Prepare(doc, func(d map[string]any) error {
-		return h.cfg.PromptGuard.ApplyIdentity(d, resolved.Identity, resolved.LegacyPrompt)
-	})
+	prepared, err := h.prepareProviderRequest(provider.WorkBuddy, doc, r, resolved)
+	return prepared.Body, err
 }
 
 func (h *Handler) prepareDiagnosticBody(doc map[string]any, item promptguard.Case) ([]byte, error) {
 	model, parseErr := provider.Parse(item.Model)
 	if parseErr == nil && model.Provider == provider.CodeArts {
-		at:=time.Now(); if item.Job!=nil { at=item.Job.Started }
-		if h.cfg.PromptGuard!=nil { if err:=h.cfg.PromptGuard.ApplyDiagnostic(doc,item.ID,at); err!=nil { return nil,err } }
+		at := time.Now()
+		if item.Job != nil {
+			at = item.Job.Started
+		}
+		if h.cfg.PromptGuard != nil {
+			if err := h.cfg.PromptGuard.ApplyDiagnostic(doc, item.ID, at); err != nil {
+				return nil, err
+			}
+		}
 		return json.Marshal(doc)
 	}
 	if parseErr != nil || model.Provider != provider.WorkBuddy {
